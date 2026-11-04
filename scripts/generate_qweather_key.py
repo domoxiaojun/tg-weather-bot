@@ -25,12 +25,18 @@ def public_key_fingerprint(public_pem: bytes) -> str:
     return hashlib.sha256(public_pem.decode().strip().encode()).hexdigest()
 
 
+class Options(argparse.Namespace):
+    out_dir: str = "secrets"
+    name: str = "qweather_ed25519"
+    force: bool = False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", default="secrets", help="where to write the key pair")
-    parser.add_argument("--name", default="qweather_ed25519", help="base filename")
-    parser.add_argument("--force", action="store_true", help="overwrite an existing key")
-    args = parser.parse_args()
+    _ = parser.add_argument("--out-dir", default="secrets", help="where to write the key pair")
+    _ = parser.add_argument("--name", default="qweather_ed25519", help="base filename")
+    _ = parser.add_argument("--force", action="store_true", help="overwrite an existing key")
+    args = parser.parse_args(namespace=Options())
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -52,9 +58,9 @@ def main() -> int:
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
-    private_path.write_bytes(private_pem)
+    _ = private_path.write_bytes(private_pem)
     os.chmod(private_path, stat.S_IRUSR | stat.S_IWUSR)  # 0600
-    public_path.write_bytes(public_pem)
+    _ = public_path.write_bytes(public_pem)
 
     print(public_pem.decode().strip())
     print()

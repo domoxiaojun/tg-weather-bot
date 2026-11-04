@@ -8,9 +8,31 @@ costs nothing and makes that recoverable.
 
 import pickle
 import shutil
+import os
 from pathlib import Path
 
 from loguru import logger
+
+
+def preserve_pre_migration_backup(path: str | Path) -> Path | None:
+    """Keep the original subscription format once, independently of rotation."""
+    source = Path(path)
+    if not source.exists():
+        return None
+    backup = source.with_suffix(source.suffix + ".pre-v2.bak")
+    try:
+        descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return backup
+    try:
+        with os.fdopen(descriptor, "wb") as destination, source.open("rb") as original:
+            shutil.copyfileobj(original, destination)
+            destination.flush()
+            os.fsync(destination.fileno())
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    return backup
 
 
 def _pickle_loads_cleanly(source: Path) -> bool:
@@ -28,7 +50,7 @@ def _pickle_loads_cleanly(source: Path) -> bool:
     except Exception as error:
         logger.error(
             f"持久化文件损坏，跳过备份轮转以保住现有备份: {source.name}: {error}。"
-            f"可用 .bak1..N 手动恢复。"
+            + "可用 .bak1..N 手动恢复。"
         )
         return False
 
@@ -56,9 +78,9 @@ def rotate_persistence_backups(path: str | Path, keep: int = 3) -> None:
         for index in range(keep - 1, 0, -1):
             older = source.with_suffix(source.suffix + f".bak{index}")
             if older.exists():
-                older.replace(source.with_suffix(source.suffix + f".bak{index + 1}"))
+                _ = older.replace(source.with_suffix(source.suffix + f".bak{index + 1}"))
 
-        shutil.copy2(source, source.with_suffix(source.suffix + ".bak1"))
+        _ = shutil.copy2(source, source.with_suffix(source.suffix + ".bak1"))
         logger.info(f"持久化文件已备份: {source.name} -> {source.name}.bak1（保留 {keep} 份）")
     except Exception as error:
         # A failed backup must never stop the bot from starting.

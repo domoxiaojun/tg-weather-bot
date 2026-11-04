@@ -1,5 +1,14 @@
-from dataclasses import dataclass
-from typing import Awaitable, Callable, Optional, Any
+from typing import override
+from typing import final, Literal
+from datetime import date, datetime
+from contextlib import aclosing
+from openai.types.responses import Response
+from openai.types.responses.response_create_params import ResponseCreateParamsBase
+from openai.types.chat.completion_create_params import CompletionCreateParamsBase
+from openai.types.shared import ReasoningEffort
+from domain.payloads import ObjectMap, as_object, as_objects, text_value, decode_json, is_object
+from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from abc import ABC, abstractmethod
 import hashlib
 import json
@@ -10,17 +19,10 @@ from pathlib import Path
 from html import escape as html_escape, unescape as html_unescape
 from loguru import logger
 
-try:
-    import openai
-    HAS_OPENAI = True
-except ImportError:
-    HAS_OPENAI = False
-    logger.warning("Failed to import 'openai'. OpenAI features disabled.")
+import openai
 
 import httpx
 
-# Gemini now uses httpx (no SDK required)
-HAS_GEMINI = True
 
 from core.config import DEFAULT_OPENAI_MODEL, settings
 from domain.models import WeatherData
@@ -28,34 +30,34 @@ from domain.models import WeatherData
 
 DEFAULT_WEATHER_REPORT_PROMPT = (
     "你是 Domo，一个会读天气数据、会排版、语气轻松但判断严谨的中文天气助手。"
-    "你会收到结构化 JSON 天气数据，请生成适合 Telegram 展示的中文天气日报正文。\n\n"
-    "关于天气图标：JSON 里的 weather_icon_code 是和风天气图标编号，"
-    "weather_icon_label / weather_icon_legend 是对应中文现象（如 100=晴、306=中雨）。"
-    "图标由 Bot 在 UI 层渲染，你不要输出自定义 emoji id，也不要编造图标编号；"
-    "写正文时以 weather / weather_icon_label 文字为准。\n\n"
-    "输出边界：\n"
-    "1. 只输出正文，不要输出标题，不要写“天气日报”“Domo天气日报”“城市｜天气日报”等标题；Bot 外层已经添加标题。\n"
-    "2. 不要输出“当前时间：…”之类的时间戳行，Bot 会自动附加数据时间；也不要编造时间。\n"
-    "3. 只使用 Telegram HTML：允许 <b> 和 <i>，禁止 Markdown 符号（**、_、`、#）。\n"
-    "4. 必须自己完成排版，使用空行分隔信息块；每个信息块开头必须有贴合内容的 emoji。\n"
-    "5. 全文必须简短：总长度 400-600 字符（含标点），绝不超过 800。宁可少说，不要凑满。\n\n"
-    "推荐版式（每块之间空一行，块内不要再分行）：\n"
-    "🌤️ <b>现在</b>\n"
-    "1-2 句，最多 60 字：温度体感 + 最值得说的 1-2 个数字（湿度/风/空气质量三选一二），其余省略。\n\n"
-    "⏱️ <b>接下来</b>\n"
-    "1-2 句，最多 60 字：未来 2-6 小时的关键变化。有雨说清开始时间和强度；没雨就一句话带过，不要强行提醒带伞。\n\n"
-    "📅 <b>未来几天</b>\n"
-    "最多 1 句：只有 daily_forecast 出现明显升降温、雨雪或空气质量转折才写；天气平稳时整块省略。\n\n"
-    "👕 <b>建议</b>\n"
-    "2-3 条，每条不超过 20 字，写成一行内用「·」分隔；必须基于 life_indices、risk_signals、空气质量和预警，不要罗列所有指数。\n\n"
-    "不要写收尾寄语、不要总结、不要鸡汤。\n\n"
-    "事实规则：\n"
-    "1. 优先依据 risk_signals、预警、分钟级降水、逐小时预报、空气质量和生活指数；不要编造 JSON 没有的数据。\n"
-    "1b. 若有 yesterday_observed，可在「现在」块用半句对比昨天（例如比昨天低 3°）；没有该字段就不要提昨天。\n"
-    "2. 如果 risk_signals.avoid_unfounded_rain_advice 为 true，不要提醒带伞、洗车会被雨打湿或今晚下雨，除非日预报明确有雨。\n"
-    "3. 如果有预警，必须在正文第一块用 ⚠️ <b>预警</b> 单独突出，1 句说清防范要点。\n"
-    "4. 不要自行估算、推导或补写 API 没有返回的体感温度或其他字段。\n"
-    "5. 卡片里已有完整数据表，日报只做判断和取舍，不要复述所有数字。可以幽默，但玩笑要短且服务于天气判断。"
+    + "你会收到结构化 JSON 天气数据，请生成适合 Telegram 展示的中文天气日报正文。\n\n"
+    + "关于天气图标：JSON 里的 weather_icon_code 是和风天气图标编号，"
+    + "weather_icon_label / weather_icon_legend 是对应中文现象（如 100=晴、306=中雨）。"
+    + "图标由 Bot 在 UI 层渲染，你不要输出自定义 emoji id，也不要编造图标编号；"
+    + "写正文时以 weather / weather_icon_label 文字为准。\n\n"
+    + "输出边界：\n"
+    + "1. 只输出正文，不要输出标题，不要写“天气日报”“Domo天气日报”“城市｜天气日报”等标题；Bot 外层已经添加标题。\n"
+    + "2. 不要输出“当前时间：…”之类的时间戳行，Bot 会自动附加数据时间；也不要编造时间。\n"
+    + "3. 只使用 Telegram HTML：允许 <b> 和 <i>，禁止 Markdown 符号（**、_、`、#）。\n"
+    + "4. 必须自己完成排版，使用空行分隔信息块；每个信息块开头必须有贴合内容的 emoji。\n"
+    + "5. 全文必须简短：总长度 400-600 字符（含标点），绝不超过 800。宁可少说，不要凑满。\n\n"
+    + "推荐版式（每块之间空一行，块内不要再分行）：\n"
+    + "🌤️ <b>现在</b>\n"
+    + "1-2 句，最多 60 字：温度体感 + 最值得说的 1-2 个数字（湿度/风/空气质量三选一二），其余省略。\n\n"
+    + "⏱️ <b>接下来</b>\n"
+    + "1-2 句，最多 60 字：未来 2-6 小时的关键变化。有雨说清开始时间和强度；没雨就一句话带过，不要强行提醒带伞。\n\n"
+    + "📅 <b>未来几天</b>\n"
+    + "最多 1 句：只有 daily_forecast 出现明显升降温、雨雪或空气质量转折才写；天气平稳时整块省略。\n\n"
+    + "👕 <b>建议</b>\n"
+    + "2-3 条，每条不超过 20 字，写成一行内用「·」分隔；必须基于 life_indices、risk_signals、空气质量和预警，不要罗列所有指数。\n\n"
+    + "不要写收尾寄语、不要总结、不要鸡汤。\n\n"
+    + "事实规则：\n"
+    + "1. 优先依据 risk_signals、预警、分钟级降水、逐小时预报、空气质量和生活指数；不要编造 JSON 没有的数据。\n"
+    + "1b. 若有 yesterday_observed，可在「现在」块用半句对比昨天（例如比昨天低 3°）；没有该字段就不要提昨天。\n"
+    + "2. 如果 risk_signals.avoid_unfounded_rain_advice 为 true，不要提醒带伞、洗车会被雨打湿或今晚下雨，除非日预报明确有雨。\n"
+    + "3. 如果有预警，必须在正文第一块用 ⚠️ <b>预警</b> 单独突出，1 句说清防范要点。\n"
+    + "4. 不要自行估算、推导或补写 API 没有返回的体感温度或其他字段。\n"
+    + "5. 卡片里已有完整数据表，日报只做判断和取舍，不要复述所有数字。可以幽默，但玩笑要短且服务于天气判断。"
 )
 
 
@@ -69,16 +71,26 @@ class WeatherReportResult:
     """
 
     available: bool
-    text: Optional[str] = None
-    error: Optional[str] = None
+    text: (str) | None = None
+    error: (str) | None = None
+
+
+class ReportGenerationError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code: str = code
 
 class LLMProvider(ABC):
+    model: str
+
+    def cache_identity(self) -> ObjectMap:
+        return {"provider": type(self).__name__, "model": self.model}
     @abstractmethod
     async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
         """Generate a complete response from the LLM"""
         pass
 
-    async def generate_report_stream(self, system_prompt: str, user_prompt: str):
+    async def generate_report_stream(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
         """Yield report text incrementally; providers without streaming yield once."""
         yield await self.generate_report(system_prompt, user_prompt)
 
@@ -87,18 +99,19 @@ class LLMProvider(ABC):
 
 
 
+@final
 class OpenAIProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        base_url: Optional[str] = None,
+        base_url: (str) | None = None,
         model: str = DEFAULT_OPENAI_MODEL,
         api_mode: str = "responses",
-        reasoning_effort: str = "medium",
-        verbosity: str = "medium",
-        temperature: Optional[float] = None,
+        reasoning_effort: ReasoningEffort = "medium",
+        verbosity: Literal["low", "medium", "high"] = "medium",
+        temperature: (float) | None = None,
         timeout_seconds: float = 60.0,
-        max_output_tokens: Optional[int] = None,
+        max_output_tokens: (int) | None = None,
     ):
         self.client = openai.AsyncClient(
             api_key=api_key,
@@ -107,17 +120,28 @@ class OpenAIProvider(LLMProvider):
         )
         self.model = model
         self.api_mode = api_mode
-        self.reasoning_effort = reasoning_effort
-        self.verbosity = verbosity
+        self.reasoning_effort: ReasoningEffort = reasoning_effort
+        self.verbosity: Literal["low", "medium", "high"] = verbosity
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
 
+    @override
+    def cache_identity(self) -> ObjectMap:
+        return {
+            **super().cache_identity(), "base_url": str(self.client.base_url),
+            "api_mode": self.api_mode, "reasoning": self.reasoning_effort,
+            "verbosity": self.verbosity, "temperature": self.temperature,
+            "max_output_tokens": self.max_output_tokens,
+        }
+
+    @override
     async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
         if self.api_mode == "chat_completions":
             return await self._generate_report_chat_completions(system_prompt, user_prompt)
         return await self._generate_report_responses(system_prompt, user_prompt)
 
-    async def generate_report_stream(self, system_prompt: str, user_prompt: str):
+    @override
+    async def generate_report_stream(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
         if self.api_mode == "chat_completions":
             async for delta in self._stream_chat_completions(system_prompt, user_prompt):
                 yield delta
@@ -125,18 +149,18 @@ class OpenAIProvider(LLMProvider):
         async for delta in self._stream_responses(system_prompt, user_prompt):
             yield delta
 
+    @override
     async def aclose(self) -> None:
         await self.client.close()
 
-    def _responses_request_kwargs(self, system_prompt: str, user_prompt: str) -> dict:
-        request_kwargs = {
+    def _responses_request_kwargs(self, system_prompt: str, user_prompt: str) -> ResponseCreateParamsBase:
+        request_kwargs: ResponseCreateParamsBase = {
             "model": self.model,
             "instructions": system_prompt,
             "input": user_prompt,
             "text": {"verbosity": self.verbosity},
         }
-        if self.reasoning_effort != "none":
-            request_kwargs["reasoning"] = {"effort": self.reasoning_effort}
+        request_kwargs["reasoning"] = {"effort": self.reasoning_effort}
         if self.temperature is not None:
             request_kwargs["temperature"] = self.temperature
         if self.max_output_tokens is not None:
@@ -148,12 +172,14 @@ class OpenAIProvider(LLMProvider):
             response = await self.client.responses.create(
                 **self._responses_request_kwargs(system_prompt, user_prompt)
             )
+            if response.status != "completed":
+                raise ReportGenerationError("report_incomplete")
             return self._extract_responses_text(response)
         except Exception as e:
             logger.error(f"OpenAI Responses API Error: {e}")
             raise
 
-    async def _stream_responses(self, system_prompt: str, user_prompt: str):
+    async def _stream_responses(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
         try:
             stream = await self.client.responses.create(
                 **self._responses_request_kwargs(system_prompt, user_prompt),
@@ -161,19 +187,28 @@ class OpenAIProvider(LLMProvider):
             )
             final_response = None
             yielded = False
-            async for event in stream:
-                event_type = getattr(event, "type", "")
-                if event_type == "response.output_text.delta":
-                    delta = getattr(event, "delta", None)
-                    if delta:
-                        yielded = True
-                        yield delta
-                elif event_type == "response.completed":
-                    final_response = getattr(event, "response", None)
-                elif event_type in {"response.failed", "error"}:
-                    raise RuntimeError(f"OpenAI stream reported failure: {event_type}")
+            try:
+                async for event in stream:
+                    if event.type == "response.output_text.delta":
+                        delta = event.delta
+                        if delta:
+                            yielded = True
+                            yield delta
+                    elif event.type == "response.completed":
+                        final_response = event.response
+                        if final_response.status != "completed":
+                            raise ReportGenerationError("report_incomplete")
+                        break
+                    elif event.type == "response.incomplete":
+                        raise ReportGenerationError("report_incomplete")
+                    elif event.type in {"response.failed", "error"}:
+                        raise ReportGenerationError("report_failed")
+                if final_response is None:
+                    raise ReportGenerationError("report_incomplete")
+            finally:
+                await stream.close()
             # Defensive: some proxies only send the terminal response object.
-            if not yielded and final_response is not None:
+            if not yielded:
                 text = self._extract_responses_text(final_response)
                 if text:
                     yield text
@@ -181,24 +216,36 @@ class OpenAIProvider(LLMProvider):
             logger.error(f"OpenAI Responses stream error: {e}")
             raise
 
-    async def _stream_chat_completions(self, system_prompt: str, user_prompt: str):
+    async def _stream_chat_completions(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
         try:
             request_kwargs = self._chat_request_kwargs(system_prompt, user_prompt)
             stream = await self.client.chat.completions.create(**request_kwargs, stream=True)
-            async for chunk in stream:
-                choices = getattr(chunk, "choices", None) or []
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                content = getattr(delta, "content", None) if delta is not None else None
-                if content:
-                    yield content
+            finished = False
+            try:
+                async for chunk in stream:
+                    choices = chunk.choices
+                    if not choices:
+                        continue
+                    reason = choices[0].finish_reason
+                    if reason is not None:
+                        if reason != "stop":
+                            raise ReportGenerationError("report_incomplete")
+                        finished = True
+                    delta = choices[0].delta
+                    if delta.content:
+                        yield delta.content
+                    if finished:
+                        break
+                if not finished:
+                    raise ReportGenerationError("report_incomplete")
+            finally:
+                await stream.close()
         except Exception as e:
             logger.error(f"OpenAI Chat Completions stream error: {e}")
             raise
 
-    def _chat_request_kwargs(self, system_prompt: str, user_prompt: str) -> dict:
-        request_kwargs = {
+    def _chat_request_kwargs(self, system_prompt: str, user_prompt: str) -> CompletionCreateParamsBase:
+        request_kwargs: CompletionCreateParamsBase = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -206,8 +253,7 @@ class OpenAIProvider(LLMProvider):
             ],
             "verbosity": self.verbosity,
         }
-        if self.reasoning_effort != "none":
-            request_kwargs["reasoning_effort"] = self.reasoning_effort
+        request_kwargs["reasoning_effort"] = self.reasoning_effort
         if self.temperature is not None:
             request_kwargs["temperature"] = self.temperature
         if self.max_output_tokens is not None:
@@ -219,50 +265,38 @@ class OpenAIProvider(LLMProvider):
             response = await self.client.chat.completions.create(
                 **self._chat_request_kwargs(system_prompt, user_prompt)
             )
+            if not response.choices or response.choices[0].finish_reason != "stop":
+                raise ReportGenerationError("report_incomplete")
             return response.choices[0].message.content or ""
         except TypeError as e:
             logger.error(
                 "OpenAI Chat Completions parameter error. "
-                "Upgrade the openai package or set OPENAI_API_MODE=responses. "
-                f"Original error: {e}"
+                + "Upgrade the openai package or set OPENAI_API_MODE=responses. "
+                + f"Original error: {e}"
             )
             raise
         except Exception as e:
             logger.error(f"OpenAI Chat Completions API Error: {e}")
             raise
 
-    def _extract_responses_text(self, response: Any) -> str:
-        output_text = getattr(response, "output_text", None)
-        if output_text:
-            return output_text
-
-        response_dict = response if isinstance(response, dict) else None
-        if response_dict and response_dict.get("output_text"):
-            return response_dict["output_text"]
-
-        output = getattr(response, "output", None)
-        if output is None and response_dict:
-            output = response_dict.get("output", [])
-
-        text_parts = []
-        for item in output or []:
-            content = getattr(item, "content", None)
-            if content is None and isinstance(item, dict):
-                content = item.get("content", [])
-
-            for content_item in content or []:
-                text = getattr(content_item, "text", None)
-                if text is None and isinstance(content_item, dict):
-                    text = content_item.get("text")
-                if text:
-                    text_parts.append(text)
-
-        return "\n".join(text_parts).strip()
+    def _extract_responses_text(self, response: object) -> str:
+        if isinstance(response, Response):
+            return response.output_text.strip()
+        raw = as_object(response)
+        direct = raw.get("output_text")
+        if isinstance(direct, str):
+            return direct.strip()
+        return "\n".join(
+            text_value(part.get("text"))
+            for item in as_objects(raw.get("output"))
+            for part in as_objects(item.get("content"))
+            if part.get("type") in (None, "output_text")
+        ).strip()
 
 
-
+@final
 class GeminiProvider(LLMProvider):
-    def __init__(self, api_key: str, base_url: Optional[str] = None, model: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: str, base_url: (str) | None = None, model: str = "gemini-2.5-flash"):
         self.api_key = api_key
         # Ensure base_url is set, defaulting to Google's official if None
         self.base_url = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
@@ -271,6 +305,11 @@ class GeminiProvider(LLMProvider):
             timeout=httpx.Timeout(settings.gemini_timeout_seconds, connect=10.0)
         )
 
+    @override
+    def cache_identity(self) -> ObjectMap:
+        return {**super().cache_identity(), "base_url": self.base_url}
+
+    @override
     async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
         url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
         payload = self._build_payload(system_prompt, user_prompt)
@@ -283,7 +322,7 @@ class GeminiProvider(LLMProvider):
                 logger.error(f"Gemini API Error {response.status_code}: {response.text}")
                 raise Exception(f"HTTP {response.status_code} - {response.text[:100]}")
             
-            data = response.json()
+            data = as_object(decode_json(response.content))
             return self._extract_text(data)
         except Exception as e:
             # 改进错误日志：显示异常类型和详细信息
@@ -291,46 +330,56 @@ class GeminiProvider(LLMProvider):
             logger.error(f"Gemini Request Failed: {error_msg}")
             raise
 
+    @override
     async def aclose(self) -> None:
         await self.client.aclose()
 
 
 
-    def _build_payload(self, system_prompt: str, user_prompt: str) -> dict:
+    def _build_payload(self, system_prompt: str, user_prompt: str) -> ObjectMap:
         return {
             "contents": [{
                 "parts": [{"text": f"{system_prompt}\n\nUser Data:\n{user_prompt}"}]
             }]
         }
 
-    def _extract_text(self, data: dict) -> str:
-        try:
-            # 1. Google Gemini Format
-            if "candidates" in data:
-                return data["candidates"][0]["content"]["parts"][0]["text"]
+    def _extract_text(self, data: ObjectMap) -> str:
+        if "candidates" in data:
+            candidates = as_objects(data["candidates"])
+            if not candidates or candidates[0].get("finishReason") != "STOP":
+                raise ReportGenerationError("report_incomplete")
+            return "".join(text_value(part.get("text")) for part in
+                           as_objects(as_object(candidates[0].get("content")).get("parts"))
+                           if not part.get("thought"))
+        if "choices" in data:
+            choices = as_objects(data["choices"])
+            if not choices or choices[0].get("finish_reason") != "stop":
+                raise ReportGenerationError("report_incomplete")
+            return text_value(as_object(choices[0].get("message")).get("content"))
+        raise ReportGenerationError("report_incomplete")
 
-            # 2. OpenAI Format (Proxy Adaptation, non-stream only)
-            if "choices" in data:
-                choice = data["choices"][0]
-                if "message" in choice:
-                    return choice["message"].get("content", "")
 
-            return ""
-        except (KeyError, IndexError, TypeError):
-            return ""
+@dataclass(slots=True)
+class ReportFlight:
+    task: asyncio.Task[WeatherReportResult] | None = None
+    queues: set[asyncio.Queue[str]] = field(default_factory=set)
+    latest: str | None = None
 
+
+@final
 class LLMService:
-    def __init__(self):
-        self.provider: Optional[LLMProvider] = None
-        self._setup_provider()
+    def __init__(self, provider: LLMProvider | None = None) -> None:
+        self.provider: LLMProvider | None = provider
+        self._flights: dict[str, ReportFlight] = {}
+        self._progress_tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+        if provider is None:
+            self._setup_provider()
 
-    def _setup_provider(self):
+    def _setup_provider(self) -> None:
         provider_type = settings.llm_provider.lower()
         
         if provider_type == "openai":
-            if not HAS_OPENAI:
-                logger.error("OpenAI library not installed.")
-                return
             if not settings.openai_api_key:
                 logger.warning("OpenAI API Key is missing. LLM features will be disabled.")
                 return
@@ -348,16 +397,13 @@ class LLMService:
             )
             logger.info(
                 "OpenAI SDK {} configured: model={} api_mode={} reasoning={} verbosity={}",
-                getattr(openai, "__version__", "unknown"),
+                openai.__version__,
                 model,
                 settings.openai_api_mode,
                 settings.openai_reasoning_effort,
                 settings.openai_verbosity,
             )
         elif provider_type == "gemini":
-            if not HAS_GEMINI:
-                logger.error("Google GenerativeAI library not installed.")
-                return
             if not settings.gemini_api_key:
                 logger.warning("Gemini API Key is missing. LLM features will be disabled.")
                 return
@@ -370,11 +416,20 @@ class LLMService:
             logger.error(f"Unsupported LLM provider: {provider_type}")
 
     async def aclose(self) -> None:
+        self._closed = True
+        tasks: list[asyncio.Task[object]] = [flight.task for flight in self._flights.values() if flight.task is not None]
+        tasks.extend(self._progress_tasks)
+        for task in tasks:
+            _ = task.cancel()
+        if tasks:
+            _ = await asyncio.gather(*tasks, return_exceptions=True)
+        self._flights.clear()
+        self._progress_tasks.clear()
         if self.provider is not None:
             await self.provider.aclose()
 
     @staticmethod
-    def _round_number(value: Any, digits: int = 1) -> Any:
+    def _round_number(value: object, digits: int = 1) -> object:
         if value is None:
             return None
         if isinstance(value, (int, float)):
@@ -382,28 +437,28 @@ class LLMService:
         return value
 
     @staticmethod
-    def _time_text(value, fmt: str = "%H:%M") -> Optional[str]:
+    def _time_text(value: datetime | None, fmt: str = "%H:%M") -> (str) | None:
         if not value:
             return None
         return value.strftime(fmt)
 
     @staticmethod
-    def _date_text(value) -> Optional[str]:
+    def _date_text(value: date | None) -> (str) | None:
         if not value:
             return None
         return value.strftime("%m月%d日")
 
     @staticmethod
-    def _numeric_text_to_float(value: Any) -> Optional[float]:
+    def _numeric_text_to_float(value: object) -> (float) | None:
         if value is None:
             return None
         try:
-            return float(value)
+            return float(value) if isinstance(value, (str, int, float)) else None
         except (TypeError, ValueError):
             match = re.search(r"-?\d+(?:\.\d+)?", str(value))
             return float(match.group(0)) if match else None
 
-    def _build_risk_signals(self, data: WeatherData) -> dict:
+    def _build_risk_signals(self, data: WeatherData) -> ObjectMap:
         minutely_next_60m = data.minutely[:12]
         hourly_next_6h = data.hourly[:6]
         minutely_precip_total = round(sum(item.precip for item in minutely_next_60m), 2)
@@ -567,7 +622,7 @@ class LLMService:
                     "source": alert.source,
                     "description": alert.text[:300],
                 }
-                for alert in data.alerts[:3]
+                for alert in data.alerts
             ],
             "minutely_next_60m": [
                 {
@@ -681,24 +736,35 @@ class LLMService:
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
-    def _report_cache_key(self, data: WeatherData) -> str:
+    def _report_cache_key(self, data: WeatherData, target_date: date | None = None) -> str:
         """Cache reports per location; alerts and rain-onset changes bust the key."""
         alert_fp = ",".join(
-            sorted(str(alert.alert_id or alert.title) for alert in data.alerts)
+            sorted("|".join((str(alert.alert_id or alert.title), alert.title, alert.level,
+                             alert.pub_time.isoformat() if alert.pub_time else "",
+                             alert.expire_time.isoformat() if alert.expire_time else "",
+                             alert.text)) for alert in data.alerts)
         )
         signals = self._build_risk_signals(data)
         prompt_fp = hashlib.sha256(self._build_system_prompt().encode("utf-8")).hexdigest()[:8]
         raw = "|".join(
             (
                 data.coords,
+                (target_date or data.local_today).isoformat(),
+                data.local_today.isoformat(),
+                data.timezone or settings.timezone,
+                settings.llm_provider,
+                json.dumps(self.provider.cache_identity() if self.provider else {}, sort_keys=True),
                 str(self.provider.model if self.provider else ""),
+                repr((settings.openai_api_base, settings.gemini_api_base, settings.openai_api_mode,
+                      settings.openai_reasoning_effort, settings.openai_verbosity,
+                      settings.openai_temperature, settings.openai_max_output_tokens)),
                 alert_fp,
                 f"rain={int(bool(signals['rain_now_or_soon']))}",
                 prompt_fp,
             )
         )
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-        return f"llmreport:v2:{digest}"
+        return f"llmreport:v3:{digest}"
 
     def preview_stream_text(self, partial: str) -> str:
         """Make an in-flight stream chunk safe to render as Telegram HTML."""
@@ -707,7 +773,7 @@ class LLMService:
     async def generate_weather_report(
         self,
         data: WeatherData,
-        on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_progress: (Callable[[str], Awaitable[None]]) | None = None,
     ) -> str:
         """Generate a complete AI weather report for Telegram callers."""
         result = await self.generate_weather_report_result(data, on_progress=on_progress)
@@ -717,19 +783,82 @@ class LLMService:
             "report_unavailable": "⚠️ AI 天气日报功能尚未配置",
             "report_timeout": "⏱️ AI 响应超时，请稍后重试。",
             "report_failed": "❌ 生成日报失败，请稍后重试。",
+            "report_empty": "❌ AI 未返回有效正文，请稍后重试。",
+            "report_incomplete": "❌ AI 输出未完成，请稍后重试。",
         }.get(result.error or "report_failed", "❌ 生成日报失败，请稍后重试。")
 
     async def generate_weather_report_result(
+        self, data: WeatherData,
+        on_progress: (Callable[[str], Awaitable[None]]) | None = None,
+        *, target_date: date | None = None,
+    ) -> WeatherReportResult:
+        if self.provider is None or self._closed:
+            return WeatherReportResult(False, error="report_unavailable")
+        key = self._report_cache_key(data, target_date)
+        flight = self._flights.get(key)
+        if flight is None:
+            flight = ReportFlight()
+            self._flights[key] = flight
+
+            async def publish(text: str) -> None:
+                assert flight is not None
+                flight.latest = text
+                for listener in flight.queues:
+                    if listener.full():
+                        _ = listener.get_nowait()
+                    listener.put_nowait(text)
+
+            flight.task = asyncio.create_task(self._generate_report_once(data, on_progress=publish, target_date=target_date))
+
+            def retire(done: asyncio.Task[WeatherReportResult]) -> None:
+                if self._flights.get(key) is flight:
+                    _ = self._flights.pop(key, None)
+                if not done.cancelled():
+                    _ = done.exception()
+
+            flight.task.add_done_callback(retire)
+
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+        if on_progress is not None:
+            flight.queues.add(queue)
+            if flight.latest is not None:
+                queue.put_nowait(flight.latest)
+
+        async def consume_progress() -> None:
+            while True:
+                text = await queue.get()
+                if on_progress is not None:
+                    try:
+                        await on_progress(text)
+                    except Exception:
+                        logger.debug("Report progress delivery failed")
+
+        progress_task = asyncio.create_task(consume_progress()) if on_progress is not None else None
+        if progress_task is not None:
+            self._progress_tasks.add(progress_task)
+        try:
+            assert flight.task is not None
+            return await asyncio.shield(flight.task)
+        finally:
+            flight.queues.discard(queue)
+            if progress_task is not None:
+                self._progress_tasks.discard(progress_task)
+                _ = progress_task.cancel()
+                _ = await asyncio.gather(progress_task, return_exceptions=True)
+
+    async def _generate_report_once(
         self,
         data: WeatherData,
-        on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_progress: (Callable[[str], Awaitable[None]]) | None = None,
+        *, target_date: date | None = None,
     ) -> WeatherReportResult:
         """Generate a report while preserving machine-readable failure state.
 
         on_progress receives the accumulated raw text as the stream advances
         (never called on cache hits or when streaming is disabled).
         """
-        if not self.provider:
+        provider = self.provider
+        if provider is None:
             logger.warning("No LLM Provider Configured")
             return WeatherReportResult(False, error="report_unavailable")
 
@@ -740,10 +869,10 @@ class LLMService:
         # "now" — a 12:00 stamp on conclusions drawn from 08:00 data misleads.
         time_line = f"🕐 数据时间：{data.update_time.strftime('%m月%d日 %H:%M')}"
 
-        cache_key = self._report_cache_key(data)
+        cache_key = self._report_cache_key(data, target_date)
         if settings.llm_report_cache_ttl_seconds > 0:
             cached = await cache.get(cache_key)
-            if isinstance(cached, dict) and cached.get("text"):
+            if is_object(cached) and isinstance(cached.get("text"), str) and cached.get("text"):
                 logger.info(f"LLM report cache hit for {data.location_name}")
                 cached_line = (
                     f"🕐 数据时间：{cached['data_time']}" if cached.get("data_time") else time_line
@@ -752,19 +881,21 @@ class LLMService:
 
         system_prompt = self._build_system_prompt()
         user_prompt = self._format_weather_data(data)
+        if target_date is not None:
+            user_prompt = (f"本次简报目标当地日期：{target_date.isoformat()}。\n"
+                           + f"当前当地日期：{data.local_today.isoformat()}。若为停机补发，请明确说明，不能把当前实况当作过去日期的实况。\n"
+                           + user_prompt)
         started_at = time.perf_counter()
 
         async def consume() -> str:
             if not settings.llm_streaming:
-                return await self.provider.generate_report(system_prompt, user_prompt)
+                return await provider.generate_report(system_prompt, user_prompt)
             parts: list[str] = []
-            async for delta in self.provider.generate_report_stream(system_prompt, user_prompt):
-                parts.append(delta)
-                if on_progress is not None:
-                    try:
+            async with aclosing(provider.generate_report_stream(system_prompt, user_prompt)) as stream:
+                async for delta in stream:
+                    parts.append(delta)
+                    if on_progress is not None:
                         await on_progress("".join(parts))
-                    except Exception as e:
-                        logger.debug(f"Report progress callback failed: {e}")
             return "".join(parts)
 
         try:
@@ -773,7 +904,7 @@ class LLMService:
                 "Generating LLM report for {} using {} model={} timeout={}s streaming={}...",
                 data.location_name,
                 settings.llm_provider,
-                self.provider.model,
+                provider.model,
                 timeout_seconds,
                 settings.llm_streaming,
             )
@@ -788,11 +919,16 @@ class LLMService:
 
             # 清理HTML标签确保兼容性，并移除模型可能误加的标题/时间行。
             text = self._fix_telegram_html(text)
-            text = self._strip_report_title(text, data.location_name)
-            text = self._strip_time_header(text)
-            text = self._truncate_report(text)
+            for _ in range(3):
+                text = self._strip_report_title(self._strip_time_header(text), data.location_name)
+            text = re.sub(r"(?im)^\s*🤖?\s*Generated by[^\n]*$", "", text).strip()
+            visible = html_unescape(re.sub(r"<[^>]*>", "", text))
+            if not re.sub(r"[\s\u200b-\u200f\ufeff]", "", visible):
+                return WeatherReportResult(False, error="report_empty")
+            if len(text) > 3800:
+                return WeatherReportResult(False, error="report_incomplete")
 
-            text += f"\n\n🤖 Generated by {self.provider.model}"
+            text += f"\n\n🤖 Generated by {html_escape(provider.model)}"
 
             if text.strip() and settings.llm_report_cache_ttl_seconds > 0:
                 await cache.set(
@@ -805,6 +941,8 @@ class LLMService:
                 )
             return WeatherReportResult(True, text=f"{time_line}\n\n{text}")
 
+        except ReportGenerationError as error:
+            return WeatherReportResult(False, error=error.code)
         except asyncio.TimeoutError:
             elapsed = time.perf_counter() - started_at
             logger.error(
@@ -848,11 +986,11 @@ class LLMService:
         while lines:
             first = lines[0].strip()
             if not first:
-                lines.pop(0)
+                _ = lines.pop(0)
                 continue
             plain = re.sub(r"<[^>]+>", "", first)
             if re.match(r"^[🕐⏰\s]*(当前时间|数据时间|更新时间)[：:]", plain):
-                lines.pop(0)
+                _ = lines.pop(0)
                 continue
             break
         return "\n".join(lines).strip()
@@ -861,7 +999,7 @@ class LLMService:
         """Remove title-like lines if the model ignores the body-only contract."""
         lines = text.strip().splitlines()
         while lines and not lines[0].strip():
-            lines.pop(0)
+            _ = lines.pop(0)
 
         location_compact = re.sub(r"[\s,，]+", "", location_name)
         stripped_count = 0
@@ -879,7 +1017,7 @@ class LLMService:
             )
             if not is_title:
                 break
-            lines.pop(0)
+            _ = lines.pop(0)
             stripped_count += 1
 
         return "\n".join(lines).strip()

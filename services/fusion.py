@@ -1,23 +1,34 @@
+from typing import final, cast
+from datetime import date, datetime
+from pydantic import BaseModel
+from collections.abc import Sequence
 import asyncio
-from typing import Optional
+
 
 from loguru import logger
 
 from adapters.caiyun import CaiyunAdapter
-from adapters.qweather import QWeatherAdapter, WeatherProfile
+from adapters.qweather import QWeatherAdapter, WeatherProfile, HourKey
 from core.config import settings
-from domain.models import WeatherData
+from domain.models import WeatherData, HourlyForecast, DailyForecast
+from domain.locations import GeoLocation, resolve_effective_location
 
 
+def model_field(model: BaseModel, name: str) -> object:
+    """Narrow Pydantic's dynamic field accessor at the merge boundary."""
+    return cast(object, getattr(model, name))
+
+
+@final
 class WeatherFusionService:
     """QWeather-first router with globally cached Caiyun enrichment."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.qweather = QWeatherAdapter()
         self.caiyun = CaiyunAdapter()
 
-    async def aclose(self):
-        await asyncio.gather(
+    async def aclose(self) -> None:
+        _ = await asyncio.gather(
             self.qweather.aclose(),
             self.caiyun.aclose(),
             return_exceptions=True,
@@ -28,14 +39,14 @@ class WeatherFusionService:
         return settings.enable_caiyun_api
 
     @staticmethod
-    def _hour_key(value):
+    def _hour_key(value: datetime) -> HourKey:
         """Build a timezone-safe key for matching provider hourly records."""
         if value.tzinfo is not None and value.utcoffset() is not None:
             return ("utc", int(value.timestamp() // 3600))
         return ("local", value.year, value.month, value.day, value.hour)
 
     @classmethod
-    def _enrich_hourly_feels_like(cls, qweather_hours, caiyun_hours) -> int:
+    def _enrich_hourly_feels_like(cls, qweather_hours: list[HourlyForecast], caiyun_hours: Sequence[HourlyForecast]) -> int:
         """Fill missing QWeather feels-like values with native Caiyun values only."""
         native_caiyun = {
             cls._hour_key(hour.time): hour
@@ -56,7 +67,7 @@ class WeatherFusionService:
         return enriched
 
     @classmethod
-    def _merge_hourly(cls, qweather_hours, caiyun_hours) -> int:
+    def _merge_hourly(cls, qweather_hours: list[HourlyForecast], caiyun_hours: Sequence[HourlyForecast]) -> int:
         """Merge hourly records by timestamp while preserving valid zeroes."""
         enriched_feels_like = cls._enrich_hourly_feels_like(
             qweather_hours,
@@ -66,7 +77,7 @@ class WeatherFusionService:
             cls._hour_key(hour.time): hour
             for hour in caiyun_hours
         }
-        qweather_keys = set()
+        qweather_keys: set[HourKey] = set()
         optional_fields = (
             "pop",
             "wind_speed",
@@ -86,8 +97,8 @@ class WeatherFusionService:
             if caiyun_hour is None:
                 continue
             for field in optional_fields:
-                if getattr(hour, field) is None and getattr(caiyun_hour, field) is not None:
-                    setattr(hour, field, getattr(caiyun_hour, field))
+                if model_field(hour, field) is None and model_field(caiyun_hour, field) is not None:
+                    setattr(hour, field, model_field(caiyun_hour, field))
                     hour.field_sources[field] = "caiyun"
                     if field == "aqi":
                         hour.aqi_code = caiyun_hour.aqi_code
@@ -109,9 +120,9 @@ class WeatherFusionService:
         return enriched_feels_like
 
     @staticmethod
-    def _merge_daily(qweather_days, caiyun_days) -> None:
+    def _merge_daily(qweather_days: list[DailyForecast], caiyun_days: Sequence[DailyForecast]) -> None:
         caiyun_by_date = {day.date.date(): day for day in caiyun_days}
-        qweather_dates = set()
+        qweather_dates: set[date] = set()
         optional_fields = (
             "temp_avg",
             "precip_probability",
@@ -138,8 +149,8 @@ class WeatherFusionService:
             if caiyun_day is None:
                 continue
             for field in optional_fields:
-                if getattr(day, field) is None and getattr(caiyun_day, field) is not None:
-                    setattr(day, field, getattr(caiyun_day, field))
+                if model_field(day, field) is None and model_field(caiyun_day, field) is not None:
+                    setattr(day, field, model_field(caiyun_day, field))
                     day.field_sources[field] = "caiyun"
                     if field == "aqi":
                         day.aqi_code = caiyun_day.aqi_code
@@ -148,7 +159,7 @@ class WeatherFusionService:
                         day.temp_avg_scope = caiyun_day.temp_avg_scope
                     if field in {"precip_day", "precip_night"}:
                         for suffix in ("kind", "window"):
-                            setattr(day, f"{field}_{suffix}", getattr(caiyun_day, f"{field}_{suffix}"))
+                            setattr(day, f"{field}_{suffix}", model_field(caiyun_day, f"{field}_{suffix}"))
             if day.precip is None and caiyun_day.precip is not None:
                 day.precip = caiyun_day.precip
                 day.precip_kind = caiyun_day.precip_kind
@@ -173,8 +184,8 @@ class WeatherFusionService:
             "now_radiation",
         )
         for field in optional_fields:
-            if getattr(qweather_data, field) is None and getattr(caiyun_data, field) is not None:
-                setattr(qweather_data, field, getattr(caiyun_data, field))
+            if model_field(qweather_data, field) is None and model_field(caiyun_data, field) is not None:
+                setattr(qweather_data, field, model_field(caiyun_data, field))
                 qweather_data.field_sources[field] = "caiyun"
         if qweather_data.now_precip is None and caiyun_data.now_precip is not None:
             qweather_data.now_precip = caiyun_data.now_precip
@@ -200,20 +211,20 @@ class WeatherFusionService:
         if qweather_air.aqi is None and not qweather_air.aqi_display and caiyun_air.aqi is not None:
             for field in ("aqi", "aqi_code", "aqi_name", "aqi_display", "category",
                           "primary", "description", "health_effect", "sensitive_advice"):
-                setattr(qweather_air, field, getattr(caiyun_air, field))
+                setattr(qweather_air, field, model_field(caiyun_air, field))
                 qweather_air.field_sources[field] = "caiyun"
             qweather_air.pollutant_sub_indexes.clear()
         for field in ("pm2p5", "pm10", "o3", "so2", "no2", "co"):
-            if getattr(qweather_air, field) is None and getattr(caiyun_air, field) is not None:
-                setattr(qweather_air, field, getattr(caiyun_air, field))
+            if model_field(qweather_air, field) is None and model_field(caiyun_air, field) is not None:
+                setattr(qweather_air, field, model_field(caiyun_air, field))
                 qweather_air.field_sources[field] = "caiyun"
-                qweather_air.pollutant_units.pop(field, None)
-                qweather_air.pollutant_sub_indexes.pop(field, None)
+                _ = qweather_air.pollutant_units.pop(field, None)
+                _ = qweather_air.pollutant_sub_indexes.pop(field, None)
                 if field in caiyun_air.pollutant_units:
                     qweather_air.pollutant_units[field] = caiyun_air.pollutant_units[field]
 
     @staticmethod
-    def _geo_location_name(loc_info: dict, fallback: str) -> str:
+    def _geo_location_name(loc_info: GeoLocation, fallback: str) -> str:
         name = loc_info.get("name") or fallback
         adm1 = loc_info.get("adm1")
         return f"{name}, {adm1}" if adm1 else name
@@ -284,7 +295,7 @@ class WeatherFusionService:
         *,
         profile: WeatherProfile = "full",
         refresh_qweather: bool = False,
-    ) -> Optional[WeatherData]:
+    ) -> (WeatherData) | None:
         """Fetch QWeather and globally cached Caiyun data for one location."""
         logger.info(f"Fusion: resolving QWeather location for '{location}'")
         loc_info = await self.qweather.get_geo_location(location)
@@ -300,13 +311,18 @@ class WeatherFusionService:
             logger.warning(f"Fusion: could not resolve location '{location}'")
             return None
 
-        coords = f"{loc_info['lon']},{loc_info['lat']}"
+        resolved = resolve_effective_location(
+            location, loc_info, grid_distance_km=settings.grid_weather_distance_km,
+            default_timezone=settings.timezone,
+        )
+        coords = resolved.coords
         qweather_task = asyncio.create_task(
             self.qweather.get_weather(
                 location,
                 profile=profile,
                 refresh_qweather=refresh_qweather,
                 loc_info=loc_info,
+                resolved=resolved,
             )
         )
 
@@ -326,13 +342,13 @@ class WeatherFusionService:
             caiyun_task,
             return_exceptions=True,
         )
-        if isinstance(qweather_result, Exception):
+        if isinstance(qweather_result, BaseException):
             logger.error(f"Fusion: QWeather failed with {type(qweather_result).__name__}")
             qweather_data = None
         else:
             qweather_data = qweather_result
 
-        if isinstance(caiyun_result, Exception):
+        if isinstance(caiyun_result, BaseException):
             logger.error(f"Fusion: Caiyun failed with {type(caiyun_result).__name__}")
             caiyun_data = None
         else:
@@ -340,7 +356,8 @@ class WeatherFusionService:
 
         if qweather_data is None:
             if caiyun_data is not None:
-                caiyun_data.location_name = self._geo_location_name(loc_info, location)
+                caiyun_data.location_name = resolved.name
+                caiyun_data.timezone = resolved.timezone
                 caiyun_data.coords = coords
                 logger.warning("Fusion: QWeather weather failed; returning native Caiyun fallback")
             return caiyun_data

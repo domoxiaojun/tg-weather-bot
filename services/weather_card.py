@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import io
 import os
-from typing import Iterable
+from collections.abc import Iterable
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -30,7 +30,7 @@ _FONT_CANDIDATES = (
 
 
 def _font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = list(_FONT_CANDIDATES)
+    candidates: list[str] = list(_FONT_CANDIDATES)
     if bold:
         candidates.insert(0, "/usr/share/fonts/opentype/bundled/ResourceHanRoundedCN-Bold.ttf")
         candidates.insert(1, "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")
@@ -44,7 +44,7 @@ def _font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFon
     return ImageFont.load_default()
 
 
-def _fmt(value, suffix: str = "") -> str:
+def _fmt(value: object, suffix: str = "") -> str:
     if value is None:
         return "—"
     if isinstance(value, float) and value.is_integer():
@@ -52,7 +52,7 @@ def _fmt(value, suffix: str = "") -> str:
     return f"{value}{suffix}"
 
 
-def _rows(data: WeatherData) -> list[tuple[str, str]]:
+def card_rows(data: WeatherData) -> list[tuple[str, str]]:
     day = data.get_current_daily_forecast()
     rows: list[tuple[str, str]] = []
     if day is not None:
@@ -96,7 +96,7 @@ def _rows(data: WeatherData) -> list[tuple[str, str]]:
     return rows
 
 
-def _wrapped_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> Iterable[str]:
+def _wrapped_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_width: int) -> Iterable[str]:
     current = ""
     for char in text:
         candidate = current + char
@@ -126,7 +126,7 @@ def render_weather_card(data: WeatherData) -> bytes:
     body_font = _font(27)
     small_font = _font(20)
     row_height = 76
-    rows = _rows(data)
+    rows = card_rows(data)
     measure_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     summary_lines: list[str] = []
     for paragraph in (data.summary or "").splitlines() or [""]:

@@ -1,14 +1,16 @@
+from typing import override
+from domain.payloads import ObjectMap, is_object, as_object, as_objects, as_list, optional_text, decode_json
+from typing import final
 import httpx
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone, tzinfo
 import time
-from typing import Any, Optional, Dict, List
 from zoneinfo import ZoneInfo
 from loguru import logger
 
 from core.config import settings
 from adapters.base import WeatherAdapter
 from domain.models import (
-    WeatherData, WarningAlert,
+    WeatherData, WarningAlert, WeatherProvider,
     HourlyForecast, DailyForecast, AirQuality, LifeIndex
 )
 
@@ -38,49 +40,50 @@ SKYCON_MAP = {
     "WIND": ("大风", "900"),
 }
 
+@final
 class CaiyunAdapter(WeatherAdapter):
     """
     Adapter for Caiyun Weather (Minute-level Expert & Comprehensive Data)
     API Docs: https://docs.caiyunapp.com/weather-api/v2.6/structure/realtime.html
     """
     
-    def __init__(self):
+    def __init__(self) -> None:
         self.token = settings.caiyun_api_token
         self.client = httpx.AsyncClient(timeout=10.0, http2=True)
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         await self.client.aclose()
     
-    def _get_skycon_info(self, skycon: Optional[str]) -> tuple[str, str]:
+    def _get_skycon_info(self, skycon: (str) | None) -> tuple[str, str]:
         if not skycon:
             return "", ""
         return SKYCON_MAP.get(skycon, (skycon, "❓"))
 
     @staticmethod
-    def _safe_float(value, default: float = 0.0) -> float:
+    def _safe_float(value: object, default: float = 0.0) -> float:
         try:
             if value is None or value == "":
                 return default
-            return float(value)
+            return float(value) if isinstance(value, (str, int, float)) else default
         except (TypeError, ValueError):
             return default
 
     @classmethod
-    def _optional_float(cls, value: Any) -> Optional[float]:
+    def _optional_float(cls, value: object) -> (float) | None:
         if value in (None, ""):
             return None
         try:
-            return float(value)
+            return float(value) if isinstance(value, (str, int, float)) else None
         except (TypeError, ValueError):
             return None
 
     @classmethod
-    def _optional_int(cls, value: Any) -> Optional[int]:
+    def _optional_int(cls, value: object) -> (int) | None:
         parsed = cls._optional_float(value)
         return int(round(parsed)) if parsed is not None else None
 
     @staticmethod
-    def _parse_datetime(value: Any) -> Optional[datetime]:
+    def _parse_datetime(value: object) -> (datetime) | None:
         if not value:
             return None
         try:
@@ -89,13 +92,9 @@ class CaiyunAdapter(WeatherAdapter):
             return None
 
     @staticmethod
-    def _series_map(items: Any, *, daily: bool = False) -> Dict[str, Dict[str, Any]]:
-        mapped: Dict[str, Dict[str, Any]] = {}
-        if not isinstance(items, list):
-            return mapped
-        for item in items:
-            if not isinstance(item, dict):
-                continue
+    def _series_map(items: object, *, daily: bool = False) -> dict[str, ObjectMap]:
+        mapped: dict[str, ObjectMap] = {}
+        for item in as_objects(items):
             raw_key = item.get("date") or item.get("datetime")
             if raw_key is None:
                 continue
@@ -104,26 +103,26 @@ class CaiyunAdapter(WeatherAdapter):
         return mapped
 
     @classmethod
-    def _percent_value(cls, value: Any) -> Optional[int]:
+    def _percent_value(cls, value: object) -> (int) | None:
         parsed = cls._optional_float(value)
         if parsed is None:
             return None
         return int(round(parsed * 100 if parsed <= 1 else parsed))
 
     @classmethod
-    def _hpa_value(cls, value: Any) -> Optional[float]:
+    def _hpa_value(cls, value: object) -> (float) | None:
         parsed = cls._optional_float(value)
         return parsed / 100 if parsed is not None else None
 
     @classmethod
-    def _probability_pct(cls, value) -> Optional[float]:
+    def _probability_pct(cls, value: object) -> (float) | None:
         if value in (None, ""):
             return None
         probability = cls._safe_float(value)
         return probability * 100 if probability <= 1 else probability
 
     @staticmethod
-    def _normalize_location(location: str) -> Optional[tuple[str, str]]:
+    def _normalize_location(location: str) -> (tuple[str, str]) | None:
         try:
             lon_text, lat_text = (part.strip() for part in location.split(",", 1))
             lon = float(lon_text)
@@ -139,7 +138,7 @@ class CaiyunAdapter(WeatherAdapter):
         return request_location, cache_location
 
     @staticmethod
-    def _requires_long_cooldown(status_code: Optional[int], error_text: str = "") -> bool:
+    def _requires_long_cooldown(status_code: (int) | None, error_text: str = "") -> bool:
         if status_code in {401, 403, 429}:
             return True
         normalized = error_text.lower()
@@ -152,7 +151,7 @@ class CaiyunAdapter(WeatherAdapter):
         self,
         key: str,
         *,
-        status_code: Optional[int] = None,
+        status_code: (int) | None = None,
         error_text: str = "",
     ) -> None:
         from utils.cache import cache
@@ -172,25 +171,25 @@ class CaiyunAdapter(WeatherAdapter):
         self,
         request_location: str,
         cache_location: str,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> (ObjectMap) | None:
         from utils.cache import cache
 
         cache_key = (
             f"caiyun:weather:v3:{cache_location}:metric-v2:"
-            f"h{settings.caiyun_hourly_steps}:d{settings.caiyun_daily_steps}:a1"
+            + f"h{settings.caiyun_hourly_steps}:d{settings.caiyun_daily_steps}:a1"
         )
         cooldown_key = f"{cache_key}:cooldown"
 
         cached = await cache.get(cache_key)
-        if isinstance(cached, dict):
+        if is_object(cached):
             logger.debug(f"Caiyun cache hit: {cache_location}")
-            return cached
+            return as_object(cached)
 
         if await cache.get(cooldown_key) is not None:
             logger.warning(f"Caiyun request skipped during failure cooldown: {cache_location}")
             return None
 
-        async def fetch_payload() -> Optional[Dict[str, Any]]:
+        async def fetch_payload() -> (ObjectMap) | None:
             # Another waiter may have established a cooldown before this loader
             # starts. Checking again avoids an unnecessary paid call.
             if await cache.get(cooldown_key) is not None:
@@ -208,8 +207,8 @@ class CaiyunAdapter(WeatherAdapter):
             started_at = time.perf_counter()
             try:
                 response = await self.client.get(url, params=params)
-                response.raise_for_status()
-                data = response.json()
+                _ = response.raise_for_status()
+                data = as_object(decode_json(response.content))
             except httpx.HTTPStatusError as error:
                 status_code = error.response.status_code
                 try:
@@ -238,21 +237,21 @@ class CaiyunAdapter(WeatherAdapter):
                 )
                 return None
 
-            if not isinstance(data, dict) or data.get("status") != "ok":
-                error_text = str(data.get("error", "")) if isinstance(data, dict) else "invalid response"
+            if data.get("status") != "ok":
+                error_text = str(data.get("error", ""))
                 await self._set_failure_cooldown(cooldown_key, error_text=error_text)
                 logger.warning(f"Caiyun API returned non-ok status for {cache_location}")
                 return None
 
-            result = data.get("result")
-            if not isinstance(result, dict) or not isinstance(result.get("realtime"), dict):
+            result = as_object(data.get("result"))
+            if not as_object(result.get("realtime")):
                 await self._set_failure_cooldown(cooldown_key)
                 logger.warning(f"Caiyun API response missing required blocks for {cache_location}")
                 return None
 
             elapsed = time.perf_counter() - started_at
-            hourly_count = len(result.get("hourly", {}).get("temperature", []))
-            daily_count = len(result.get("daily", {}).get("temperature", []))
+            hourly_count = len(as_list(as_object(result.get("hourly")).get("temperature")))
+            daily_count = len(as_list(as_object(result.get("daily")).get("temperature")))
             logger.info(
                 "Caiyun API success: location={} hourly={} daily={} elapsed={:.2f}s",
                 cache_location,
@@ -267,10 +266,10 @@ class CaiyunAdapter(WeatherAdapter):
             fetch_payload,
             ttl=settings.caiyun_cache_ttl_seconds,
         )
-        return payload if isinstance(payload, dict) else None
+        return as_object(payload) or None
 
     @staticmethod
-    def _target_timezone(data: Dict[str, Any]):
+    def _target_timezone(data: ObjectMap) -> tzinfo:
         timezone_name = data.get("timezone")
         if timezone_name:
             try:
@@ -279,8 +278,8 @@ class CaiyunAdapter(WeatherAdapter):
                 pass
         return timezone.utc
 
-    def _parse_alerts(self, result: Dict[str, Any], target_tz) -> List[WarningAlert]:
-        alerts: List[WarningAlert] = []
+    def _parse_alerts(self, result: ObjectMap, target_tz: tzinfo) -> list[WarningAlert]:
+        alerts: list[WarningAlert] = []
         level_map = {
             "00": "白色",
             "01": "蓝色",
@@ -288,10 +287,8 @@ class CaiyunAdapter(WeatherAdapter):
             "03": "橙色",
             "04": "红色",
         }
-        content = (result.get("alert") or {}).get("content", [])
-        for item in content if isinstance(content, list) else []:
-            if not isinstance(item, dict):
-                continue
+        content = as_objects(as_object(result.get("alert")).get("content"))
+        for item in content:
             code = str(item.get("code") or "")
             published = self._optional_float(item.get("pubtimestamp"))
             alerts.append(
@@ -312,15 +309,16 @@ class CaiyunAdapter(WeatherAdapter):
             )
         return alerts
 
-    def _parse_air_quality(self, raw: Any) -> Optional[AirQuality]:
-        if not isinstance(raw, dict):
+    def _parse_air_quality(self, raw: object) -> (AirQuality) | None:
+        raw = as_object(raw)
+        if not raw:
             return None
-        aqi_data = raw.get("aqi") or {}
-        description_data = raw.get("description") or {}
-        aqi = self._optional_int(aqi_data.get("chn") if isinstance(aqi_data, dict) else aqi_data)
+        aqi_data = raw.get("aqi")
+        description_data = raw.get("description")
+        aqi = self._optional_int(as_object(aqi_data).get("chn") if is_object(aqi_data) else aqi_data)
         description = (
-            str(description_data.get("chn") or "")
-            if isinstance(description_data, dict)
+            str(as_object(description_data).get("chn") or "")
+            if is_object(description_data)
             else str(description_data or "")
         )
         pollutant_values = {
@@ -350,14 +348,17 @@ class CaiyunAdapter(WeatherAdapter):
                 **({"aqi": "caiyun"} if aqi is not None else {}),
                 **({key: "caiyun" for key, value in pollutant_values.items() if value is not None}),
             },
-            **pollutant_values,
+            pm2p5=pollutant_values["pm2p5"], pm10=pollutant_values["pm10"],
+            o3=pollutant_values["o3"], so2=pollutant_values["so2"],
+            no2=pollutant_values["no2"], co=pollutant_values["co"],
         )
 
-    def _parse_hourly(self, hourly_data: Any) -> List[HourlyForecast]:
-        if not isinstance(hourly_data, dict):
+    def _parse_hourly(self, hourly_data: object) -> list[HourlyForecast]:
+        hourly_data = as_object(hourly_data)
+        if not hourly_data:
             return []
 
-        temperatures = hourly_data.get("temperature") or []
+        temperatures = as_objects(hourly_data.get("temperature"))
         series = {
             name: self._series_map(hourly_data.get(api_name, []))
             for name, api_name in {
@@ -372,14 +373,12 @@ class CaiyunAdapter(WeatherAdapter):
                 "radiation": "dswrf",
             }.items()
         }
-        air_quality = hourly_data.get("air_quality") or {}
-        aqi_map = self._series_map(air_quality.get("aqi", [])) if isinstance(air_quality, dict) else {}
-        pm25_map = self._series_map(air_quality.get("pm25", [])) if isinstance(air_quality, dict) else {}
+        air_quality = as_object(hourly_data.get("air_quality"))
+        aqi_map = self._series_map(air_quality.get("aqi", []))
+        pm25_map = self._series_map(air_quality.get("pm25", []))
 
-        forecasts: List[HourlyForecast] = []
-        for temperature in temperatures if isinstance(temperatures, list) else []:
-            if not isinstance(temperature, dict):
-                continue
+        forecasts: list[HourlyForecast] = []
+        for temperature in temperatures:
             key = str(temperature.get("datetime") or "")
             forecast_time = self._parse_datetime(key)
             temp_value = self._optional_float(temperature.get("value"))
@@ -403,12 +402,12 @@ class CaiyunAdapter(WeatherAdapter):
             humidity = self._percent_value(humidity_item.get("value"))
             cloud = self._percent_value(cloud_item.get("value"))
             aqi_raw = (aqi_map.get(key, {}) or {}).get("value")
-            if isinstance(aqi_raw, dict):
-                aqi_raw = aqi_raw.get("chn")
+            if is_object(aqi_raw):
+                aqi_raw = as_object(aqi_raw).get("chn")
             aqi = self._optional_int(aqi_raw)
             pm2p5 = self._optional_float((pm25_map.get(key, {}) or {}).get("value"))
 
-            field_sources = {
+            field_sources: dict[str, WeatherProvider] = {
                 "temperature": "caiyun",
                 **({"weather": "caiyun"} if skycon else {}),
                 **({"feels_like": "caiyun"} if feels_like is not None else {}),
@@ -445,11 +444,12 @@ class CaiyunAdapter(WeatherAdapter):
             )
         return forecasts
 
-    def _parse_daily(self, daily_data: Any, reference_date=None) -> List[DailyForecast]:
-        if not isinstance(daily_data, dict):
+    def _parse_daily(self, daily_data: object, reference_date: date | None = None) -> list[DailyForecast]:
+        daily_data = as_object(daily_data)
+        if not daily_data:
             return []
 
-        temperatures = daily_data.get("temperature") or []
+        temperatures = as_objects(daily_data.get("temperature"))
         series = {
             name: self._series_map(daily_data.get(api_name, []), daily=True)
             for name, api_name in {
@@ -469,14 +469,12 @@ class CaiyunAdapter(WeatherAdapter):
                 "wind_night": "wind_20h_32h",
             }.items()
         }
-        air_quality = daily_data.get("air_quality") or {}
-        aqi_map = self._series_map(air_quality.get("aqi", []), daily=True) if isinstance(air_quality, dict) else {}
-        pm25_map = self._series_map(air_quality.get("pm25", []), daily=True) if isinstance(air_quality, dict) else {}
+        air_quality = as_object(daily_data.get("air_quality"))
+        aqi_map = self._series_map(air_quality.get("aqi", []), daily=True)
+        pm25_map = self._series_map(air_quality.get("pm25", []), daily=True)
 
-        forecasts: List[DailyForecast] = []
-        for temperature in temperatures if isinstance(temperatures, list) else []:
-            if not isinstance(temperature, dict):
-                continue
+        forecasts: list[DailyForecast] = []
+        for temperature in temperatures:
             key = str(temperature.get("date") or "")[:10]
             forecast_date = self._parse_datetime(key)
             temp_min = self._optional_float(temperature.get("min"))
@@ -501,8 +499,8 @@ class CaiyunAdapter(WeatherAdapter):
             wind_day = series["wind_day"].get(key, {})
             wind_night = series["wind_night"].get(key, {})
             aqi_raw = (aqi_map.get(key, {}) or {}).get("avg")
-            if isinstance(aqi_raw, dict):
-                aqi_raw = aqi_raw.get("chn")
+            if is_object(aqi_raw):
+                aqi_raw = as_object(aqi_raw).get("chn")
 
             precip_value = self._optional_float(precip.get("avg"))
             forecasts.append(
@@ -530,17 +528,17 @@ class CaiyunAdapter(WeatherAdapter):
                     precip_night_kind="intensity",
                     precip_night_window="20–次日08时",
                     precip_night_probability=self._probability_pct(precip_night.get("probability")),
-                    sunrise=(astro.get("sunrise") or {}).get("time"),
-                    sunset=(astro.get("sunset") or {}).get("time"),
+                    sunrise=optional_text(as_object(astro.get("sunrise")).get("time")),
+                    sunset=optional_text(as_object(astro.get("sunset")).get("time")),
                     humidity=self._percent_value(humidity.get("avg")),
                     pressure=self._hpa_value(pressure.get("avg")),
                     cloud=self._percent_value(cloud.get("avg")),
                     vis=self._optional_float(visibility.get("avg")),
                     radiation=self._optional_float(radiation.get("avg")),
-                    wind_speed_day=self._optional_float(wind_day.get("avg", {}).get("speed") if isinstance(wind_day.get("avg"), dict) else wind_day.get("speed")),
-                    wind_direction_day_degrees=self._optional_float(wind_day.get("avg", {}).get("direction") if isinstance(wind_day.get("avg"), dict) else wind_day.get("direction")),
-                    wind_speed_night=self._optional_float(wind_night.get("avg", {}).get("speed") if isinstance(wind_night.get("avg"), dict) else wind_night.get("speed")),
-                    wind_direction_night_degrees=self._optional_float(wind_night.get("avg", {}).get("direction") if isinstance(wind_night.get("avg"), dict) else wind_night.get("direction")),
+                    wind_speed_day=self._optional_float(as_object(wind_day.get("avg")).get("speed") if isinstance(wind_day.get("avg"), dict) else wind_day.get("speed")),
+                    wind_direction_day_degrees=self._optional_float(as_object(wind_day.get("avg")).get("direction") if isinstance(wind_day.get("avg"), dict) else wind_day.get("direction")),
+                    wind_speed_night=self._optional_float(as_object(wind_night.get("avg")).get("speed") if isinstance(wind_night.get("avg"), dict) else wind_night.get("speed")),
+                    wind_direction_night_degrees=self._optional_float(as_object(wind_night.get("avg")).get("direction") if isinstance(wind_night.get("avg"), dict) else wind_night.get("direction")),
                     aqi=self._optional_int(aqi_raw),
                     aqi_code="chn",
                     pm2p5=self._optional_float((pm25_map.get(key, {}) or {}).get("avg")),
@@ -553,23 +551,23 @@ class CaiyunAdapter(WeatherAdapter):
             )
         return forecasts
 
-    def _parse_daily_indices(self, daily_data: Any) -> List[LifeIndex]:
-        if not isinstance(daily_data, dict):
+    def _parse_daily_indices(self, daily_data: object) -> list[LifeIndex]:
+        daily_data = as_object(daily_data)
+        if not daily_data:
             return []
-        life_index = daily_data.get("life_index") or {}
-        if not isinstance(life_index, dict):
-            return []
+        life_index = as_object(daily_data.get("life_index"))
         index_map = {
             "ultraviolet": ("5", "紫外线指数"),
             "carWashing": ("2", "洗车指数"),
             "dressing": ("3", "穿衣指数"),
             "coldRisk": ("9", "感冒指数"),
         }
-        indices: List[LifeIndex] = []
+        indices: list[LifeIndex] = []
         for key, (type_id, name) in index_map.items():
             raw = life_index.get(key)
-            item = raw[0] if isinstance(raw, list) and raw else raw
-            if not isinstance(item, dict):
+            items = as_list(raw)
+            item = as_object(items[0] if items else raw)
+            if not item:
                 continue
             indices.append(
                 LifeIndex(
@@ -586,20 +584,20 @@ class CaiyunAdapter(WeatherAdapter):
 
     def _parse_payload(
         self,
-        data: Dict[str, Any],
+        data: ObjectMap,
         location: str,
-    ) -> Optional[WeatherData]:
-        result = data.get("result") or {}
-        realtime = result.get("realtime") or {}
+    ) -> (WeatherData) | None:
+        result = as_object(data.get("result")) or {}
+        realtime = as_object(result.get("realtime"))
         now_temp = self._optional_float(realtime.get("temperature"))
         if now_temp is None:
             return None
 
         skycon = realtime.get("skycon")
         text, icon = self._get_skycon_info(str(skycon) if skycon else None)
-        local_precip = ((realtime.get("precipitation") or {}).get("local") or {})
+        local_precip = as_object(as_object(realtime.get("precipitation")).get("local"))
         realtime_precip = self._optional_float(local_precip.get("intensity"))
-        wind = realtime.get("wind") or {}
+        wind = as_object(realtime.get("wind"))
         hourly = self._parse_hourly(result.get("hourly"))
         summary = str(result.get("forecast_keypoint") or "")
         target_tz = self._target_timezone(data)
@@ -654,7 +652,8 @@ class CaiyunAdapter(WeatherAdapter):
             timezone=str(data.get("timezone") or "") or None,
         )
 
-    async def get_weather(self, location: str) -> Optional[WeatherData]:
+    @override
+    async def get_weather(self, location: str) -> (WeatherData) | None:
         """
         Get Caiyun Data.
         Location MUST be 'lon,lat' format for Caiyun.

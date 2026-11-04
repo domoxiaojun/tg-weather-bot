@@ -1,16 +1,20 @@
+from typing import override
 import json
 import os
 import re
 import unittest
 from pathlib import Path
 from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-os.environ.setdefault("BOT_TOKEN", "test-token")
-os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
+_ = os.environ.setdefault("BOT_TOKEN", "test-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from telegram import Chat, InputFile, Message
+from domain.payloads import ObjectMap, as_object, as_objects, as_list, is_object, is_list, text_value, decode_json
+from core.handlers.common import BotDependencies
+from core.handlers.weather import WeatherHandlers
+from tests.support import FakeWeather, FakeReports, TelegramHarness, await_arguments
 
 from core.handlers.callbacks import CallbackHandlers
 from core.handlers.messages import edit_weather_view, send_weather_view
@@ -25,7 +29,7 @@ from domain.models import (
 from services.chart_cache import PreparedChart, remember_chart_file_id
 from services.telegram_rich import rich
 from utils.formatter import INDICES_EMOJI, format_weather_response
-from core.scheduler import _derived_events
+from core.scheduler import derived_events
 from utils.rich_formatter import (
     build_alert_push_blocks,
     build_event_push_blocks,
@@ -116,41 +120,41 @@ def make_weather(index_count: int = 16) -> WeatherData:
     )
 
 
-def plain_text(value) -> str:
+def plain_text(value: object) -> str:
     if isinstance(value, str):
         return value
-    if isinstance(value, list):
+    if is_list(value):
         return "".join(plain_text(item) for item in value)
-    if isinstance(value, dict):
+    if is_object(value):
         if value.get("type") == "custom_emoji":
-            return value.get("alternative_text") or ""
+            return text_value(value.get("alternative_text"))
         return plain_text(value.get("text", ""))
     return ""
 
 
-def table_text(block: dict) -> list[list[str]]:
+def table_text(block: ObjectMap) -> list[list[str]]:
     return [
-        [plain_text(cell.get("text", "")) for cell in row]
-        for row in block.get("cells", [])
+        [plain_text(cell.get("text", "")) for cell in as_objects(row)]
+        for row in as_list(block.get("cells"))
     ]
 
 
-def _flatten_block_text(block: dict) -> str:
+def _flatten_block_text(block: ObjectMap) -> str:
     """Include custom_emoji alternative_text so layout asserts stay stable."""
-    def walk(value) -> str:
+    def walk(value: object) -> str:
         if isinstance(value, str):
             return value
-        if isinstance(value, list):
+        if is_list(value):
             return "".join(walk(item) for item in value)
-        if isinstance(value, dict):
+        if is_object(value):
             if value.get("type") == "custom_emoji":
-                return value.get("alternative_text") or ""
+                return text_value(value.get("alternative_text"))
             parts = [walk(value.get("text", "")), walk(value.get("summary", ""))]
             if value.get("type") == "table":
-                for row in value.get("cells") or []:
-                    for cell in row:
+                for row in as_list(value.get("cells")):
+                    for cell in as_objects(row):
                         parts.append(walk(cell.get("text", "")))
-            for nested in value.get("blocks") or []:
+            for nested in as_objects(value.get("blocks")):
                 parts.append(walk(nested))
             return "".join(parts)
         return ""
@@ -204,7 +208,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
             )
         extra_labels = [
             row[0]
-            for nested in blocks[extra_index].get("blocks") or []
+            for nested in as_objects(blocks[extra_index].get("blocks"))
             if nested.get("type") == "table"
             for row in table_text(nested)
         ]
@@ -214,7 +218,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
         # Life indices: collapsed details wrapping a two-column table.
         index_table = next(
             nested
-            for nested in blocks[index_details].get("blocks") or []
+            for nested in as_objects(blocks[index_details].get("blocks"))
             if nested.get("type") == "table"
         )
         index_rows = table_text(index_table)
@@ -225,7 +229,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
 
     def test_uv_value_carries_a_level_word(self):
         weather = make_weather()
-        weather.daily[0].uv_index = 11
+        weather.daily[0].uv_index = "11"
         weather.daily[0].sunrise = "05:52"
         weather.daily[0].sunset = "19:50"
         weather.yesterday = HistoricalDaySummary(
@@ -253,7 +257,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
         )
         index_table = next(
             nested
-            for nested in index_details.get("blocks") or []
+            for nested in as_objects(index_details.get("blocks"))
             if nested.get("type") == "table"
         )
         rows = table_text(index_table)
@@ -267,9 +271,9 @@ class WeatherCardLayoutTests(unittest.TestCase):
             for block in blocks
             if block.get("type") == "details" and "暴雨防御提醒" in _flatten_block_text(block)
         )
-        summary = alert["summary"]
-        self.assertTrue(any(isinstance(part, dict) and part.get("type") == "bold" for part in summary))
-        self.assertFalse(any(isinstance(part, dict) and part.get("type") == "marked" for part in summary))
+        summary = as_objects(alert["summary"])
+        self.assertTrue(any(is_object(part) and part.get("type") == "bold" for part in summary))
+        self.assertFalse(any(is_object(part) and part.get("type") == "marked" for part in summary))
 
     def test_indices_view_uses_two_column_table(self):
         blocks = build_indices_blocks(make_weather())
@@ -290,27 +294,25 @@ class WeatherCardLayoutTests(unittest.TestCase):
         try:
             html = (
                 "🟡 <b>预警</b>\n"
-                "注意暴雨。\n"
-                "☀️ <b>现在</b>\n"
-                "阴天。\n"
-                "⏱️ <b>接下来</b>\n"
-                "稍后有雨。\n"
+                + "注意暴雨。\n"
+                + "☀️ <b>现在</b>\n"
+                + "阴天。\n"
+                + "⏱️ <b>接下来</b>\n"
+                + "稍后有雨。\n"
             )
             weather = make_weather()
             weather.now_icon = "104"
             blocks = build_report_blocks(
                 html, title=f"🤖 {weather.location_name} 天气日报", weather=weather
             )
-            title = blocks[0]["text"]
+            title = as_objects(blocks[0]["text"])
             self.assertIsInstance(title, list)
             self.assertEqual(title[0]["type"], "custom_emoji")
             self.assertEqual(title[0]["custom_emoji_id"], "id-104")
 
-            def first_emoji(block):
-                text = block.get("text")
-                if isinstance(text, list) and text and isinstance(text[0], dict):
-                    return text[0]
-                return None
+            def first_emoji(block: ObjectMap) -> ObjectMap:
+                text = as_list(block.get("text"))
+                return as_object(text[0]) if text else {}
 
             alert_line = next(
                 b for b in blocks if b.get("type") == "paragraph" and first_emoji(b)
@@ -343,19 +345,20 @@ class WeatherCardLayoutTests(unittest.TestCase):
             weather.daily[0].sunset = "19:50"
             blocks = build_realtime_blocks(weather)
             core_table = next(block for block in blocks if block.get("type") == "table")
-            for row in core_table["cells"]:
-                label = row[0].get("text")
+            for raw_row in as_list(core_table["cells"]):
+                row = as_objects(raw_row)
+                label = as_list(row[0].get("text"))
                 self.assertIsInstance(label, list, f"标签必须是 RichText 段: {label}")
                 self.assertEqual(
-                    label[0].get("type"),
+                    as_object(label[0]).get("type"),
                     "custom_emoji",
                     f"标签首段必须是 custom emoji: {label}",
                 )
                 for segment in label:
-                    if isinstance(segment, dict):
+                    if is_object(segment):
                         continue
                     self.assertRegex(
-                        segment, r"^[ 　\w一-鿿/·]+$", f"标签混入系统 emoji: {segment}"
+                        text_value(segment), r"^[ 　\w一-鿿/·]+$", f"标签混入系统 emoji: {segment}"
                     )
 
             extra = next(
@@ -363,16 +366,16 @@ class WeatherCardLayoutTests(unittest.TestCase):
                 for block in blocks
                 if block.get("type") == "details" and "更多气象参数" in _flatten_block_text(block)
             )
-            self.assertTrue(extra["summary"][0].startswith("🔆 更多气象参数"))
+            self.assertTrue(text_value(as_list(extra["summary"])[0]).startswith("🔆 更多气象参数"))
             # Summary icons stay before text in the normal text flow, even
             # when the custom-emoji pack is enabled for the card body.
             for block in blocks:
                 if block.get("type") != "details":
                     continue
-                summary = block["summary"]
+                summary = as_list(block["summary"])
                 self.assertIsInstance(summary[0], str)
                 self.assertFalse(any(
-                    isinstance(part, dict) and part.get("type") == "custom_emoji"
+                    is_object(part) and part.get("type") == "custom_emoji"
                     for part in summary
                 ))
         finally:
@@ -381,18 +384,18 @@ class WeatherCardLayoutTests(unittest.TestCase):
     def test_report_tail_sections_collapse_and_footer_stays_outside(self):
         html = (
             "☀️ <b>现在</b>\n"
-            "36°C 多云。\n"
-            "⏱️ <b>接下来</b>\n"
-            "80 分钟后有小雨。\n"
-            "📅 <b>未来几天</b>\n"
-            "周三转雨。\n"
-            "👕 <b>建议</b>\n"
-            "薄长袖 · 带伞\n"
-            "🤖 Generated by test-model\n"
+            + "36°C 多云。\n"
+            + "⏱️ <b>接下来</b>\n"
+            + "80 分钟后有小雨。\n"
+            + "📅 <b>未来几天</b>\n"
+            + "周三转雨。\n"
+            + "👕 <b>建议</b>\n"
+            + "薄长袖 · 带伞\n"
+            + "🤖 Generated by test-model\n"
         )
         blocks = build_report_blocks(html, collapse_tail=True)
         fold = next(block for block in blocks if block.get("type") == "details")
-        self.assertEqual(fold["summary"][0], "🔭 ")
+        self.assertEqual(as_list(fold["summary"])[0], "🔭 ")
         fold_text = _flatten_block_text(fold)
         self.assertIn("未来几天", fold_text)
         self.assertIn("建议", fold_text)
@@ -420,6 +423,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
 
     def test_air_quality_table_has_three_columns_no_description(self):
         weather = make_weather()
+        assert weather.air_quality is not None
         weather.air_quality.pm2p5 = 12
         weather.air_quality.pm10 = 20
         blocks = build_realtime_blocks(weather)
@@ -429,7 +433,7 @@ class WeatherCardLayoutTests(unittest.TestCase):
             if block.get("type") == "details" and "空气质量" in _flatten_block_text(block)
         )
         aq_table = next(
-            nested for nested in air.get("blocks") or [] if nested.get("type") == "table"
+            nested for nested in as_objects(air.get("blocks")) if nested.get("type") == "table"
         )
         rows = table_text(aq_table)
         self.assertEqual(rows[0], ["污染物", "浓度", "分项指数"])
@@ -459,38 +463,40 @@ class RichSystemEmojiTests(unittest.TestCase):
     # Chrome with no weather-icon counterpart. 生活指数 entries (🚗 洗车、
     # 👕 穿衣、…) are content, not chrome, and the pack has no 洗车/穿衣 glyph,
     # so INDICES_EMOJI is whitelisted wholesale.
-    ALLOWED = {
+    ALLOWED: set[str] = {
         "🔺", "🔻", "➡️", "📍", "🕐", "🧭", "💡", "⏳", "👋", "📭", "✍️", "🤖", "ℹ️",
         *INDICES_EMOJI.values(),
     }
-    EMOJI_RE = re.compile(
+    EMOJI_RE: re.Pattern[str] = re.compile(
         r"[\U0001F300-\U0001FAFF☀-➿⬀-⯿⏰-⏺]️?"
     )
 
+    @override
     def setUp(self):
         # Pretend the whole QWeather pack is uploaded, so anything still
         # rendering as a literal emoji is genuinely chrome we chose to leave.
-        semantics = json.loads(
+        semantics = decode_json(
             Path("resources/weather_icon_semantics.json").read_text(encoding="utf-8")
         )
         set_custom_emoji_map_for_tests(
-            {code: f"id-{code}" for code in semantics["icons"]}
+            {code: f"id-{code}" for code in as_object(as_object(semantics)["icons"])}
         )
 
+    @override
     def tearDown(self):
         set_custom_emoji_map_for_tests(None)
 
-    def system_emoji_in(self, blocks) -> set[str]:
+    def system_emoji_in(self, blocks: object) -> set[str]:
         """Literal emoji left in block text, ignoring custom_emoji fallbacks."""
         found: set[str] = set()
 
-        def walk(value):
+        def walk(value: object) -> None:
             if isinstance(value, str):
                 found.update(self.EMOJI_RE.findall(value))
-            elif isinstance(value, list):
+            elif is_list(value):
                 for item in value:
                     walk(item)
-            elif isinstance(value, dict):
+            elif is_object(value):
                 if value.get("type") == "custom_emoji":
                     return  # alternative_text is the fallback, not chrome
                 for key in ("text", "summary", "caption", "credit"):
@@ -498,19 +504,20 @@ class RichSystemEmojiTests(unittest.TestCase):
                         # Native disclosure arrows share the summary line;
                         # enforce a text icon prefix instead of custom emoji.
                         summary = value[key]
-                        first = summary[0] if isinstance(summary, list) else summary
+                        first = as_list(summary)[0] if is_list(summary) else summary
                         self.assertIsInstance(first, str)
+                        assert isinstance(first, str)
                         if self.EMOJI_RE.search(first):
                             self.assertRegex(first, r"^(?:⚠️|🌫️|🔆|💡|🔭|📅) ")
                         self.assertNotIn('"type": "custom_emoji"', json.dumps(summary))
                         continue
                     walk(value.get(key))
-                for nested in value.get("blocks") or []:
+                for nested in as_objects(value.get("blocks")):
                     walk(nested)
-                for row in value.get("cells") or []:
-                    for cell_dict in row:
+                for row in as_list(value.get("cells")):
+                    for cell_dict in as_objects(row):
                         walk(cell_dict.get("text"))
-                for item in value.get("items") or []:
+                for item in as_objects(value.get("items")):
                     walk(item)
 
         walk(blocks)
@@ -540,9 +547,10 @@ class RichSystemEmojiTests(unittest.TestCase):
 
     def test_derived_event_titles_carry_an_icon_key(self):
         weather = make_weather()
+        assert weather.air_quality is not None
         weather.air_quality.aqi = 500
         weather.daily[0].temp_max = 40
-        events = _derived_events(weather)
+        events = derived_events(weather)
         self.assertTrue(events)
         for key, icon_key, title, _detail in events:
             self.assertIn(icon_key, UI_ICON_CODES, f"{key} 的图标 key 未注册")
@@ -552,273 +560,146 @@ class RichSystemEmojiTests(unittest.TestCase):
 
 
 class WeatherRichDeliveryTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg: TelegramHarness = TelegramHarness()
+
+    @override
+    async def asyncSetUp(self) -> None:
+        rich.reset()
+        await self.tg.start()
+
+    @override
+    async def asyncTearDown(self) -> None:
+        await self.tg.close()
         rich.reset()
 
     @staticmethod
     def sent_message() -> Message:
-        return Message(
-            message_id=101,
-            date=datetime(2026, 7, 27, 20, 19),
-            chat=Chat(id=42, type="private"),
-        )
+        return Message(message_id=101, date=datetime(2026, 7, 27), chat=Chat(42, "private"))
 
-    async def test_first_chart_upload_is_embedded_in_one_rich_message(self):
-        bot = SimpleNamespace(
-            do_api_request=AsyncMock(return_value=self.sent_message()),
-            send_message=AsyncMock(),
-        )
-        context = SimpleNamespace(bot=bot)
-        chart = PreparedChart(
-            chart_type="rain",
-            caption="逐小时降水",
-            png_bytes=b"\x89PNG\r\n\x1a\nchart",
-        )
-
-        with patch(
-            "core.handlers.messages.remember_chart_file_id", new=AsyncMock()
-        ) as remember:
-            await send_weather_view(context, 42, make_weather(), chart=chart)
-
-        bot.do_api_request.assert_awaited_once()
-        bot.send_message.assert_not_awaited()
-        endpoint = bot.do_api_request.await_args.args[0]
-        payload = bot.do_api_request.await_args.kwargs["api_kwargs"]
-        self.assertEqual(endpoint, "sendRichMessage")
+    async def test_first_chart_upload_is_embedded_in_one_rich_message(self) -> None:
+        api_call = AsyncMock(return_value=self.sent_message())
+        remember = AsyncMock()
+        chart = PreparedChart(chart_type="rain", caption="逐小时降水", png_bytes=b"chart")
+        with patch.object(type(self.tg.bot), "do_api_request", new=api_call), patch(
+            "core.handlers.messages.remember_chart_file_id", new=remember,
+        ):
+            _ = await send_weather_view(self.tg.context(), 42, make_weather(), chart=chart)
+        api_call.assert_awaited_once()
+        args, kwargs = await_arguments(api_call)
+        self.assertEqual(args[0], "sendRichMessage")
+        self.assertFalse(self.tg.payloads("sendMessage"))
+        payload = as_object(kwargs["api_kwargs"])
         self.assertIsInstance(payload["weather_chart"], InputFile)
-        photo = next(
-            block for block in payload["rich_message"]["blocks"] if block.get("type") == "photo"
-        )
-        self.assertEqual(photo["photo"]["media"], "attach://weather_chart")
+        photo = next(b for b in as_objects(as_object(payload["rich_message"])["blocks"]) if b.get("type") == "photo")
+        self.assertEqual(as_object(photo["photo"])["media"], "attach://weather_chart")
         remember.assert_awaited_once()
 
-    async def test_cached_chart_uses_file_id_without_attachment(self):
-        bot = SimpleNamespace(
-            do_api_request=AsyncMock(return_value=self.sent_message()),
-            send_message=AsyncMock(),
-        )
-        context = SimpleNamespace(bot=bot)
-        chart = PreparedChart(
-            chart_type="rain",
-            caption="逐小时降水",
-            file_id="cached-chart-file-id",
-        )
-
-        with patch("core.handlers.messages.remember_chart_file_id", new=AsyncMock()):
-            await send_weather_view(context, 42, make_weather(), chart=chart)
-
-        payload = bot.do_api_request.await_args.kwargs["api_kwargs"]
+    async def test_cached_chart_uses_file_id_without_attachment(self) -> None:
+        api_call = AsyncMock(return_value=self.sent_message())
+        chart = PreparedChart(chart_type="rain", caption="逐小时降水", file_id="cached-chart-file-id")
+        with patch.object(type(self.tg.bot), "do_api_request", new=api_call), patch(
+            "core.handlers.messages.remember_chart_file_id", new=AsyncMock(),
+        ):
+            _ = await send_weather_view(self.tg.context(), 42, make_weather(), chart=chart)
+        payload = as_object(await_arguments(api_call)[1]["api_kwargs"])
         self.assertNotIn("weather_chart", payload)
-        photo = next(
-            block for block in payload["rich_message"]["blocks"] if block.get("type") == "photo"
-        )
-        self.assertEqual(photo["photo"]["media"], "cached-chart-file-id")
+        photo = next(b for b in as_objects(as_object(payload["rich_message"])["blocks"]) if b.get("type") == "photo")
+        self.assertEqual(as_object(photo["photo"])["media"], "cached-chart-file-id")
 
-    async def test_uploaded_rich_photo_file_id_is_cached_from_raw_response(self):
-        message = SimpleNamespace(
-            photo=None,
-            api_kwargs={
-                "rich_message": {
-                    "blocks": [
-                        {
-                            "type": "photo",
-                            "photo": [
-                                {"file_id": "small"},
-                                {"file_id": "largest-rich-file-id"},
-                            ],
-                        }
-                    ]
-                }
-            },
+    async def test_uploaded_rich_photo_file_id_is_cached_from_raw_response(self) -> None:
+        message = Message(
+            101, datetime(2026, 7, 27), Chat(42, "private"),
+            api_kwargs={"rich_message": {"blocks": [{"type": "photo", "photo": [
+                {"file_id": "small"}, {"file_id": "largest-rich-file-id"},
+            ]}]}},
         )
-        with patch("services.chart_cache.cache.set", new=AsyncMock()) as cache_set:
+        saved = AsyncMock()
+        with patch("services.chart_cache.cache.set", new=saved):
             await remember_chart_file_id(make_weather(), "rain", message)
+        self.assertEqual(await_arguments(saved)[0][1], "largest-rich-file-id")
 
-        self.assertEqual(cache_set.await_args.args[1], "largest-rich-file-id")
-
-    async def test_rich_failure_falls_back_to_one_text_message(self):
-        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=5)))
-        context = SimpleNamespace(bot=bot)
-        chart = PreparedChart(
-            chart_type="rain",
-            caption="逐小时降水",
-            png_bytes=b"chart",
-        )
-        with patch.object(rich, "send_rich", new=AsyncMock(return_value=None)) as send_rich:
-            await send_weather_view(context, 42, make_weather(), chart=chart)
-
+    async def test_rich_failure_falls_back_to_one_text_message(self) -> None:
+        send_rich = AsyncMock(return_value=None)
+        with patch.object(rich, "send_rich", new=send_rich):
+            _ = await send_weather_view(self.tg.context(), 42, make_weather())
         send_rich.assert_awaited_once()
-        bot.send_message.assert_awaited_once()
+        self.assertEqual(len(self.tg.payloads("sendMessage")), 1)
 
-    async def test_edit_replaces_or_removes_embedded_chart_in_place(self):
-        context = SimpleNamespace(bot=SimpleNamespace())
-        weather = make_weather()
-        chart = PreparedChart(
-            chart_type="rain",
-            caption="逐小时降水",
-            png_bytes=b"chart",
-        )
-        with patch.object(rich, "edit_rich", new=AsyncMock(return_value=True)) as edit:
-            self.assertTrue(
-                await edit_weather_view(
-                    context,
-                    weather,
-                    chat_id=42,
-                    message_id=101,
-                    chart=chart,
-                )
-            )
-            with_chart = edit.await_args.kwargs
-            self.assertIn("weather_chart", with_chart["attachments"])
-            self.assertTrue(
-                any(block.get("type") == "photo" for block in with_chart["blocks"])
-            )
-
-            self.assertTrue(
-                await edit_weather_view(
-                    context,
-                    weather,
-                    chat_id=42,
-                    message_id=101,
-                    view_type="indices",
-                    chart=None,
-                )
-            )
-            without_chart = edit.await_args.kwargs
+    async def test_edit_replaces_or_removes_embedded_chart_in_place(self) -> None:
+        edit = AsyncMock(return_value=True)
+        chart = PreparedChart(chart_type="rain", caption="逐小时降水", png_bytes=b"chart")
+        with patch.object(rich, "edit_rich", new=edit):
+            self.assertTrue(await edit_weather_view(self.tg.context(), make_weather(), chat_id=42, message_id=101, chart=chart))
+            with_chart = await_arguments(edit)[1]
+            self.assertIn("weather_chart", as_object(with_chart["attachments"]))
+            self.assertTrue(any(b.get("type") == "photo" for b in as_objects(with_chart["blocks"])))
+            self.assertTrue(await edit_weather_view(self.tg.context(), make_weather(), chat_id=42, message_id=101, view_type="indices"))
+            without_chart = await_arguments(edit)[1]
             self.assertIsNone(without_chart["attachments"])
-            self.assertFalse(
-                any(block.get("type") == "photo" for block in without_chart["blocks"])
-            )
+            self.assertFalse(any(b.get("type") == "photo" for b in as_objects(without_chart["blocks"])))
 
 
 class WeatherCallbackChartTests(unittest.IsolatedAsyncioTestCase):
-    async def test_inline_chart_embeds_into_rich_message_not_a_photo(self):
-        """Inline 图表必须内嵌进 rich 消息，不能把消息变成 photo。
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg: TelegramHarness = TelegramHarness()
+        self.weather: WeatherData = make_weather()
+        self.deps: BotDependencies = BotDependencies(FakeWeather(self.weather), FakeReports())
 
-        editMessageMedia 会让消息变成 media 消息，而 Bot API 不允许把 media
-        编辑回文字 —— 那样「📝 文字天气」按钮就再也切不回去了。
-        """
-        weather = make_weather()
-        service = SimpleNamespace(get_fused_weather=AsyncMock(return_value=weather))
-        handler = CallbackHandlers(SimpleNamespace(weather_service=service))
-        query = SimpleNamespace(
-            message=None,
-            inline_message_id="inline-1",
-            answer=AsyncMock(),
-            edit_message_media=AsyncMock(),
-        )
-        update = SimpleNamespace(callback_query=query, effective_chat=None)
+    @override
+    async def asyncSetUp(self) -> None:
+        await self.tg.start()
 
-        with patch(
-            "core.handlers.callbacks.get_cached_chart_file_id",
-            new=AsyncMock(return_value="rain-file-id"),
-        ), patch(
-            "core.handlers.callbacks.edit_weather_view", new=AsyncMock(return_value=True)
-        ) as edit:
-            await handler._handle_chart(
-                update, SimpleNamespace(bot=SimpleNamespace()), ["chart", "116.68,23.46", "rain"]
+    @override
+    async def asyncTearDown(self) -> None:
+        await self.tg.close()
+
+    async def test_inline_chart_embeds_into_rich_message_not_a_photo(self) -> None:
+        edit = AsyncMock(return_value=True)
+        with patch("core.handlers.callbacks.get_cached_chart_file_id", new=AsyncMock(return_value="rain-file-id")), patch(
+            "core.handlers.callbacks.edit_weather_view", new=edit,
+        ):
+            await CallbackHandlers(self.deps).handle_callback(
+                self.tg.callback_update("chart|116.68,23.46|rain", inline=True), self.tg.context(None),
             )
-
         edit.assert_awaited_once()
-        kwargs = edit.await_args.kwargs
+        kwargs = await_arguments(edit)[1]
         self.assertEqual(kwargs["inline_message_id"], "inline-1")
-        self.assertEqual(kwargs["chart"].file_id, "rain-file-id")
-        # 关键：没有退化成 media 消息。
-        query.edit_message_media.assert_not_awaited()
+        chart = kwargs["chart"]
+        assert isinstance(chart, PreparedChart)
+        self.assertEqual(chart.file_id, "rain-file-id")
+        self.assertFalse(self.tg.payloads("editMessageMedia"))
 
-    async def test_inline_text_weather_button_edits_back_in_place(self):
-        """图表 → 文字天气的回程：inline 下就地编辑，不再弹 alert 死路。"""
-        weather = make_weather()
-        service = SimpleNamespace(get_fused_weather=AsyncMock(return_value=weather))
-        handler = CallbackHandlers(SimpleNamespace(weather_service=service))
-        query = SimpleNamespace(
-            message=None,
-            inline_message_id="inline-1",
-            answer=AsyncMock(),
-        )
-        update = SimpleNamespace(callback_query=query, effective_chat=None)
-
-        with patch(
-            "core.handlers.callbacks.edit_weather_view", new=AsyncMock(return_value=True)
-        ) as edit:
-            await handler._handle_weather_choice(
-                update,
-                SimpleNamespace(bot=SimpleNamespace()),
-                ["tq", "116.68,23.46", "default", "0", "0"],
+    async def test_inline_text_weather_button_edits_back_in_place(self) -> None:
+        edit = AsyncMock(return_value=True)
+        with patch("core.handlers.callbacks.edit_weather_view", new=edit):
+            await CallbackHandlers(self.deps).handle_callback(
+                self.tg.callback_update("tq|116.68,23.46|default|0|0", inline=True), self.tg.context(None),
             )
-
         edit.assert_awaited_once()
-        kwargs = edit.await_args.kwargs
+        kwargs = await_arguments(edit)[1]
         self.assertEqual(kwargs["inline_message_id"], "inline-1")
         self.assertEqual(kwargs["view_type"], "default")
-        # 回到文字视图时不带图。
         self.assertIsNone(kwargs.get("chart"))
-        # 不应再出现「无法发送文字天气」这类死路提示。
-        alerts = [
-            call.args[0]
-            for call in query.answer.await_args_list
-            if call.args and isinstance(call.args[0], str)
-        ]
-        self.assertFalse(any("无法" in text for text in alerts), alerts)
+        self.assertFalse(any("无法" in text_value(p.get("text")) for p in self.tg.payloads("answerCallbackQuery")))
 
-    async def test_view_switch_prepares_chart_and_edits_the_same_message(self):
-        weather = make_weather()
-        chart = PreparedChart(chart_type="daily", caption="逐日温度", file_id="daily-id")
-        service = SimpleNamespace(get_fused_weather=AsyncMock(return_value=weather))
-        weather_handlers = SimpleNamespace(prepare_auto_chart=AsyncMock(return_value=chart))
-        handler = CallbackHandlers(
-            SimpleNamespace(weather_service=service),
-            weather_handlers=weather_handlers,
-        )
-        query = SimpleNamespace(
-            message=SimpleNamespace(chat_id=42, message_id=101, caption=None),
-            inline_message_id=None,
-            answer=AsyncMock(),
-        )
-        update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=42))
+    async def test_view_switch_prepares_chart_and_edits_the_same_message(self) -> None:
+        await self.check_chart_callback("view", "daily")
 
-        with patch(
-            "core.handlers.callbacks.edit_weather_view", new=AsyncMock(return_value=True)
-        ) as edit:
-            await handler._handle_view_switch(
-                update,
-                SimpleNamespace(bot=SimpleNamespace()),
-                ["view", "116.68,23.46", "daily", "0", "7"],
-            )
+    async def test_refresh_prepares_chart_and_edits_the_same_message(self) -> None:
+        await self.check_chart_callback("refresh", "rain")
 
-        weather_handlers.prepare_auto_chart.assert_awaited_once_with(weather, "daily")
-        self.assertEqual(edit.await_args.kwargs["message_id"], 101)
-        self.assertEqual(edit.await_args.kwargs["chart"], chart)
-
-    async def test_refresh_prepares_chart_and_edits_the_same_message(self):
-        weather = make_weather()
-        chart = PreparedChart(chart_type="rain", caption="逐小时降水", file_id="rain-id")
-        service = SimpleNamespace(get_fused_weather=AsyncMock(return_value=weather))
-        weather_handlers = SimpleNamespace(prepare_auto_chart=AsyncMock(return_value=chart))
-        handler = CallbackHandlers(
-            SimpleNamespace(weather_service=service),
-            weather_handlers=weather_handlers,
-        )
-        query = SimpleNamespace(
-            message=SimpleNamespace(chat_id=42, message_id=101, caption=None),
-            inline_message_id=None,
-            answer=AsyncMock(),
-        )
-        update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=42))
-
-        with patch(
-            "core.handlers.callbacks.edit_weather_view", new=AsyncMock(return_value=True)
-        ) as edit:
-            await handler._handle_refresh(
-                update,
-                SimpleNamespace(bot=SimpleNamespace()),
-                ["refresh", "116.68,23.46", "rain", "0", "0"],
-            )
-
-        weather_handlers.prepare_auto_chart.assert_awaited_once_with(weather, "rain")
-        self.assertEqual(edit.await_args.kwargs["message_id"], 101)
-        self.assertEqual(edit.await_args.kwargs["chart"], chart)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def check_chart_callback(self, action: str, view: str) -> None:
+        chart = PreparedChart(chart_type="rain", caption="趋势图", file_id="chart-id")
+        prepare = AsyncMock(return_value=chart)
+        edit = AsyncMock(return_value=True)
+        handler = CallbackHandlers(self.deps, weather_handlers=WeatherHandlers(self.deps))
+        with patch.object(WeatherHandlers, "prepare_auto_chart", new=prepare), patch(
+            "core.handlers.callbacks.edit_weather_view", new=edit,
+        ):
+            await handler.handle_callback(self.tg.callback_update(f"{action}|116.68,23.46|{view}|0|7"), self.tg.context())
+        prepare.assert_awaited_once_with(self.weather, view)
+        self.assertEqual(await_arguments(edit)[1]["message_id"], 1)
+        self.assertEqual(await_arguments(edit)[1]["chart"], chart)

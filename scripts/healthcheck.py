@@ -1,34 +1,18 @@
 #!/usr/bin/env python
-"""Container healthcheck: is the token still valid and Telegram reachable?
+"""Check the bot process and job progress without calling Telegram."""
 
-This does not prove the polling loop is healthy, but it catches a revoked
-token, broken DNS/egress and a wedged container — the failures that otherwise
-look like "the bot is just quiet".
-"""
-
-import os
+from pathlib import Path
 import sys
 
-import httpx
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from services.health import check_health
 
 
 def main() -> int:
-    token = os.environ.get("BOT_TOKEN")
-    if not token:
-        print("BOT_TOKEN is not set")
-        return 1
-    try:
-        response = httpx.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
-        payload = response.json()
-    except Exception as error:
-        print(f"getMe failed: {type(error).__name__}: {error}")
-        return 1
-
-    if not payload.get("ok"):
-        print(f"getMe rejected: {payload.get('description')}")
-        return 1
-    print(f"ok: @{payload['result'].get('username')}")
-    return 0
+    healthy, reason = check_health(Path("data/health.json"))
+    print(reason)
+    return 0 if healthy else 1
 
 
 if __name__ == "__main__":

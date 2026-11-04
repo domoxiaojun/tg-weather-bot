@@ -8,14 +8,15 @@ runs as a CI step inside the built image rather than in the unit suite.
 import os
 import sys
 
-os.environ.setdefault("BOT_TOKEN", "ci-token")
-os.environ.setdefault("QWEATHER_API_KEY", "ci-key")
+_ = os.environ.setdefault("BOT_TOKEN", "ci-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "ci-key")
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
 from matplotlib import font_manager  # noqa: E402
 
 from domain.models import DailyForecast, HourlyForecast, WeatherData  # noqa: E402
+from utils.mpl_types import font_file
 from services.visualizer import Visualizer  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
@@ -69,7 +70,7 @@ _REQUIRED_FONT_FILES = (
 
 
 def main() -> int:
-    failures = []
+    failures: list[str] = []
 
     # Linux 镜像里应有 Regular + Bold；本机 macOS 可跳过路径检查。
     if sys.platform.startswith("linux"):
@@ -79,17 +80,14 @@ def main() -> int:
             else:
                 failures.append(
                     f"missing system font {path} — install fonts-noto-cjk "
-                    "(apt install fonts-noto-cjk fontconfig && fc-cache -f)"
+                    + "(apt install fonts-noto-cjk fontconfig && fc-cache -f)"
                 )
 
-    Visualizer._setup_style()
-    family = Visualizer._cjk_font_family
-    regular_w = Visualizer._weight_regular
-    bold_w = Visualizer._weight_bold
+    family, regular_w, bold_w = Visualizer.font_status()
     print(f"detected CJK family: {family!r} regular={regular_w} bold={bold_w}")
 
     # findfont falls back to DejaVu Sans when nothing can render the glyphs.
-    resolved = font_manager.findfont(
+    resolved = font_file(
         font_manager.FontProperties(family=["sans-serif"]), fallback_to_default=True
     )
     print(f"resolved sans-serif font: {resolved}")
@@ -101,7 +99,7 @@ def main() -> int:
     if family and regular_w == bold_w:
         print(
             f"note: regular and bold weights collapsed to {regular_w} "
-            "(single-face font; titles still render)"
+            + "(single-face font; titles still render)"
         )
 
     weather = build_weather()
@@ -119,7 +117,7 @@ def main() -> int:
     # Any glyph the chosen font cannot draw is a silent tofu box at runtime.
     if family:
         try:
-            path = font_manager.findfont(font_manager.FontProperties(family=[family]))
+            path = font_file(font_manager.FontProperties(family=[family]))
             from matplotlib.ft2font import FT2Font
 
             face = FT2Font(path)

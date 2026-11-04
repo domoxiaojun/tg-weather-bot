@@ -1,3 +1,10 @@
+from core.handlers.common import parse_weather_request
+from domain.locations import parse_coordinates
+from domain.models import WeatherData
+from core.handlers.common import last_location
+from adapters.qweather import profile_for_view
+from core.contexts import BotContext
+from typing import final
 import io
 from html import escape
 
@@ -11,7 +18,6 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.ext import ContextTypes
 
 from core.config import settings
 from core.handlers.common import (
@@ -23,6 +29,7 @@ from core.handlers.common import (
 )
 from core.handlers.messages import send_photo, send_text, send_weather_view
 from services.chart_cache import (
+    PreparedChart,
     CHART_PROFILES,
     get_cached_chart_file_id,
     get_chart_caption,
@@ -46,14 +53,14 @@ def _looks_like_coords(text: str) -> bool:
     if len(parts) != 2:
         return False
     try:
-        float(parts[0])
-        float(parts[1])
+        _ = float(parts[0])
+        _ = float(parts[1])
     except ValueError:
         return False
     return True
 
 
-def select_auto_chart_type(data, view_type: str) -> str | None:
+def select_auto_chart_type(data: WeatherData, view_type: str) -> str | None:
     """Choose the chart that best answers the current weather view.
 
     The default card carries no chart on purpose: a picture makes the message
@@ -62,6 +69,7 @@ def select_auto_chart_type(data, view_type: str) -> str | None:
     only when the user has already asked for that specific subject by
     switching the view.
     """
+    _ = data  # The chosen view determines which forecast chart to show.
     if not settings.enable_weather_plots:
         return None
     if view_type in ("default", "hourly", "indices"):
@@ -73,11 +81,12 @@ def select_auto_chart_type(data, view_type: str) -> str | None:
     return None
 
 
+@final
 class WeatherHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
 
-    async def prepare_auto_chart(self, data, view_type: str):
+    async def prepare_auto_chart(self, data: WeatherData, view_type: str) -> PreparedChart | None:
         """Prepare the chart embedded in the same rich weather message."""
         if not rich.supports(FEATURE_SEND):
             return None
@@ -90,12 +99,14 @@ class WeatherHandlers:
             logger.warning(f"Auto chart preparation failed, continuing with text weather: {error}")
             return None
 
-    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def start(self, update: Update, context: BotContext):
+        if update.effective_chat is None:
+            return
         """/start - 三行欢迎 + 快速开始按钮卡，不再是命令墙。"""
         from services.telegram_rich import FEATURE_SEND, bold, code, heading, paragraph, rich
 
         chat = update.effective_chat
-        last = (context.chat_data or {}).get("last_location") or {}
+        last = last_location(context.chat_data)
 
         # Quick-start card: the things a new user actually does next.
         if last.get("name"):
@@ -116,7 +127,7 @@ class WeatherHandlers:
             [styled_button("📖 使用指南", callback_data=f"help|{GUIDE_DEFAULT_PAGE}")],
         ])
 
-        if chat is not None and chat.type == ChatType.PRIVATE:
+        if chat and chat.type == ChatType.PRIVATE:
             # Message 1: how to query. (A reply keyboard cannot share a message
             # with inline buttons, hence the two-message split.)
             location_keyboard = ReplyKeyboardMarkup(
@@ -138,12 +149,12 @@ class WeatherHandlers:
                     reply_markup=location_keyboard,
                 )
             if intro_sent is None:
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "👋 你好，我是 <b>DomoWeather</b>。\n\n"
-                    "查天气：<b>直接发城市名</b>就行，比如 <code>北京</code> 或 <code>北京明天</code>；\n"
-                    "也可以点下面的按钮发送位置📍",
+                    + "查天气：<b>直接发城市名</b>就行，比如 <code>北京</code> 或 <code>北京明天</code>；\n"
+                    + "也可以点下面的按钮发送位置📍",
                     parse_mode=ParseMode.HTML,
                     reply_markup=location_keyboard,
                 )
@@ -157,7 +168,7 @@ class WeatherHandlers:
                     reply_markup=quick_keyboard,
                 )
             if quick_sent is None:
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "下雨提前叫我、每天早上一份 AI 简报——点这里开启：",
@@ -166,7 +177,7 @@ class WeatherHandlers:
             return
 
         group_sent = None
-        if chat is not None and rich.supports(FEATURE_SEND):
+        if rich.supports(FEATURE_SEND):
             group_sent = await rich.send_rich(
                 context.bot,
                 chat.id,
@@ -178,16 +189,16 @@ class WeatherHandlers:
                 reply_markup=quick_keyboard,
             )
         if group_sent is None:
-            await send_text(
+            _ = await send_text(
                 update,
                 context,
                 "👋 大家好，我是 <b>DomoWeather</b>。\n"
-                "查天气：<code>/tq 城市名</code>；订阅降雨提醒/早安简报点下面的按钮（群共享）。",
+                + "查天气：<code>/tq 城市名</code>；订阅降雨提醒/早安简报点下面的按钮（群共享）。",
                 parse_mode=ParseMode.HTML,
                 reply_markup=quick_keyboard,
             )
 
-    async def handle_unknown_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def handle_unknown_command(self, update: Update, context: BotContext):
         """私聊里打错的命令给出一条活路，而不是已读不回。"""
         message = update.effective_message
         text = (message.text or "").strip() if message else ""
@@ -196,45 +207,44 @@ class WeatherHandlers:
             context.args = text[3:].split()
             await self.handle_weather_request(update, context)
             return
-        await send_text(
+        _ = await send_text(
             update,
             context,
             "🤔 不认识这个命令。查天气可以<b>直接发城市名</b>（如 北京）；全部玩法见 /help",
             parse_mode=ParseMode.HTML,
         )
 
-    async def chart(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def chart(self, update: Update, context: BotContext):
+        if update.effective_chat is None:
+            return
         """/chart [城市] [daily|hourly|rain] -> 发送趋势图"""
         args = context.args
         if not args:
             # Same convention as bare /tq: fall back to the last queried city.
-            last = context.chat_data.get("last_location") if context.chat_data else None
+            last = last_location(context.chat_data)
             if last and last.get("coords"):
                 args = [last["coords"]]
             else:
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "⚠️ 用法：/chart 城市 [daily|hourly|rain]\n\n"
-                    "示例：\n"
-                    "• <code>/chart 北京</code> - 逐小时温度图\n"
-                    "• <code>/chart 上海 daily</code> - 逐日温度图\n"
-                    "• <code>/chart 广州 rain</code> - 逐小时降水概率",
+                    + "示例：\n"
+                    + "• <code>/chart 北京</code> - 逐小时温度图\n"
+                    + "• <code>/chart 上海 daily</code> - 逐日温度图\n"
+                    + "• <code>/chart 广州 rain</code> - 逐小时降水概率",
                     parse_mode=ParseMode.HTML,
                 )
                 return
 
         location, requested_chart_type = parse_chart_request(list(args))
         chart_type = normalize_chart_type(requested_chart_type)
-        if update.effective_chat is not None:
-            # Cold path takes seconds (geo + fetch + render + upload) with zero
-            # feedback otherwise; every other command already shows an action.
-            fire_and_forget(
-                context,
-                context.bot.send_chat_action(
-                    chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_PHOTO
-                ),
-            )
+        fire_and_forget(
+            context,
+            context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_PHOTO
+            ),
+        )
 
         profile = CHART_PROFILES[chart_type]
 
@@ -242,17 +252,17 @@ class WeatherHandlers:
             data = await self.deps.weather_service.get_fused_weather(location, profile=profile)
         except Exception as e:
             logger.error(f"获取天气数据失败: {e}")
-            await send_text(update, context, "❌ 系统繁忙，请稍后再试")
+            _ = await send_text(update, context, "❌ 系统繁忙，请稍后再试")
             return
 
         if not data:
-            await send_text(update, context, "⚠️ 未获取到天气数据，请检查城市名称")
+            _ = await send_text(update, context, "⚠️ 未获取到天气数据，请检查城市名称")
             return
 
         caption = get_chart_caption(data, chart_type)
         file_id = await get_cached_chart_file_id(data, chart_type)
         if file_id:
-            await context.bot.send_photo(
+            _ = await context.bot.send_photo(
                 chat_id=update.effective_chat.id,
                 photo=file_id,
                 caption=caption,
@@ -262,7 +272,7 @@ class WeatherHandlers:
 
         img_bytes = await render_chart_bytes_async(data, chart_type)
         if not img_bytes:
-            await send_text(
+            _ = await send_text(
                 update,
                 context,
                 f"⚠️ 暂无{caption.split(' ', 1)[-1]}数据。试试其他图表：",
@@ -280,7 +290,7 @@ class WeatherHandlers:
         if sent is not None:
             await remember_chart_file_id(data, chart_type, sent)
 
-    async def handle_weather_request(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def handle_weather_request(self, update: Update, context: BotContext):
         """Handle /tq and location weather requests."""
         message = update.effective_message
         if message is None:
@@ -297,20 +307,20 @@ class WeatherHandlers:
             location_query, view_type, start_day, limit = parse_location_and_view(list(context.args))
         else:
             # 无参数时回落到上次查询的城市，新用户才给用法提示。
-            last = context.chat_data.get("last_location") if context.chat_data else None
-            if isinstance(last, dict) and last.get("coords"):
+            last = last_location(context.chat_data)
+            if last["coords"]:
                 location_query = last["coords"]
             else:
                 location_keyboard = None
                 chat = update.effective_chat
-                if chat is not None and chat.type == ChatType.PRIVATE:
+                if chat and chat.type == ChatType.PRIVATE:
                     location_keyboard = ReplyKeyboardMarkup(
                         [[KeyboardButton("📍 发送我的位置", request_location=True)]],
                         resize_keyboard=True,
                         one_time_keyboard=True,
                         input_field_placeholder="直接发城市名，如：北京",
                     )
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "想查哪里？直接发城市名（如 北京），或点按钮发送位置📍",
@@ -319,7 +329,7 @@ class WeatherHandlers:
                 return
 
         if not location_query:
-            await send_text(update, context, "请提供城市名称或定位，例如：/tq 北京（也可以直接发送城市名）")
+            _ = await send_text(update, context, "请提供城市名称或定位，例如：/tq 北京（也可以直接发送城市名）")
             return
 
         # Feedback rides in the background — it must not delay the fetch.
@@ -331,18 +341,20 @@ class WeatherHandlers:
             if await self._offer_geo_choices(update, context, location_query, view_type, start_day, limit):
                 return
 
-        await self._send_weather(update, context, location_query, view_type, start_day, limit)
+        await self.send_weather(update, context, location_query, view_type, start_day, limit)
 
-    async def typhoon(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def typhoon(self, update: Update, context: BotContext):
         """/typhoon [城市] - 当前活跃台风，并判断对该地点的影响"""
         from services.telegram_rich import FEATURE_SEND, rich
         from services.typhoon import assess_storms, format_threat_summary
         from utils.rich_formatter import build_active_typhoon_blocks, build_typhoon_push_blocks
 
         if not settings.enable_typhoon_alerts:
-            await send_text(update, context, "⚠️ 台风功能已关闭（ENABLE_TYPHOON_ALERTS=false）。")
+            _ = await send_text(update, context, "⚠️ 台风功能已关闭（ENABLE_TYPHOON_ALERTS=false）。")
             return
 
+        if update.effective_chat is None:
+            return
         fire_and_forget(
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
@@ -351,24 +363,23 @@ class WeatherHandlers:
             storms = await self.deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
         except Exception as e:
             logger.error(f"Typhoon lookup failed: {e}")
-            await send_text(update, context, "❌ 台风数据获取失败，请稍后再试。")
+            _ = await send_text(update, context, "❌ 台风数据获取失败，请稍后再试。")
             return
 
         if not storms:
-            await send_text(
+            _ = await send_text(
                 update,
                 context,
                 f"🌀 当前 {settings.typhoon_basin} 洋盆没有活跃台风。\n"
-                "（和风天气目前仅提供西北太平洋 NP 洋盆数据）",
+                + "（和风天气目前仅提供西北太平洋 NP 洋盆数据）",
             )
             return
 
         # With a location we can say whether it actually reaches the user.
         location = join_location_args(list(context.args)) if context.args else None
         if not location and context.chat_data:
-            last = context.chat_data.get("last_location")
-            if isinstance(last, dict):
-                location = last.get("coords")
+            last = last_location(context.chat_data)
+            location = last["coords"] or None
 
         threats = []
         location_name = ""
@@ -380,7 +391,7 @@ class WeatherHandlers:
                 data = None
             if data is not None:
                 location_name = data.location_name
-                coords = self.deps.weather_service.qweather._parse_coords(data.coords)
+                coords = parse_coordinates(data.coords)
                 if coords is not None:
                     threats = assess_storms(storms, coords[0], coords[1])
 
@@ -393,11 +404,11 @@ class WeatherHandlers:
                     )
                     if sent is not None:
                         continue
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     f"🌀 <b>{escape(format_threat_summary(threat))}</b>\n"
-                    f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km",
+                    + f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km",
                     parse_mode=ParseMode.HTML,
                 )
             return
@@ -414,7 +425,7 @@ class WeatherHandlers:
         if location_name:
             lines.append(
                 f"\n对 {escape(location_name)} 暂无明显影响。"
-                f"订阅了降雨提醒的城市，台风逼近时会自动推送，无需手动查。"
+                + "订阅了降雨提醒的城市，台风逼近时会自动推送，无需手动查。"
             )
         else:
             lines.append("\n发送 /typhoon 城市 可判断对该地点的影响。")
@@ -426,27 +437,28 @@ class WeatherHandlers:
             )
             if sent is not None:
                 return
-        await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
+        _ = await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
 
-    async def tide(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def tide(self, update: Update, context: BotContext):
         """/tide [城市] - 最近潮汐站的当日高低潮"""
         from services.chart_cache import run_chart_render
         from services.telegram_rich import FEATURE_SEND, photo_block, rich
         from utils.rich_formatter import build_tide_blocks
 
         if not settings.enable_tide:
-            await send_text(update, context, "⚠️ 潮汐功能已关闭（ENABLE_TIDE=false）。")
+            _ = await send_text(update, context, "⚠️ 潮汐功能已关闭（ENABLE_TIDE=false）。")
             return
 
         location = join_location_args(list(context.args)) if context.args else None
         if not location and context.chat_data:
-            last = context.chat_data.get("last_location")
-            if isinstance(last, dict):
-                location = last.get("coords")
+            last = last_location(context.chat_data)
+            location = last["coords"] or None
         if not location:
-            await send_text(update, context, "请提供城市或位置，例如：/tide 青岛")
+            _ = await send_text(update, context, "请提供城市或位置，例如：/tide 青岛")
             return
 
+        if update.effective_chat is None:
+            return
         fire_and_forget(
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
@@ -455,20 +467,20 @@ class WeatherHandlers:
         try:
             loc_info = await qweather.get_geo_location(location)
             if not loc_info:
-                await send_text(update, context, f"❌ 找不到地点：{location}")
+                _ = await send_text(update, context, f"❌ 找不到地点：{location}")
                 return
             lon = float(loc_info["lon"])
             lat = float(loc_info["lat"])
             stations = await qweather.get_tide_stations(lon, lat)
         except Exception as e:
             logger.error(f"Tide station lookup failed: {e}")
-            await send_text(update, context, "❌ 潮汐站查询失败，请稍后再试。")
+            _ = await send_text(update, context, "❌ 潮汐站查询失败，请稍后再试。")
             return
 
         if not stations:
             name = loc_info.get("name", location)
             token = callback_location_token(name, f"{lon},{lat}")
-            await send_text(
+            _ = await send_text(
                 update,
                 context,
                 f"🌊 {name} 附近没有可用的潮汐站（数据只覆盖沿海主要港口）。",
@@ -489,7 +501,7 @@ class WeatherHandlers:
                 break
 
         if forecast is None:
-            await send_text(update, context, "🌊 最近的潮汐站暂无当日数据，请稍后再试。")
+            _ = await send_text(update, context, "🌊 最近的潮汐站暂无当日数据，请稍后再试。")
             return
 
         blocks = build_tide_blocks(forecast)
@@ -505,10 +517,10 @@ class WeatherHandlers:
                     photo=InputFile(io.BytesIO(chart), filename="tide.png"),
                     disable_notification=True,
                 )
-                photos = getattr(sent_photo, "photo", None)
+                photos = sent_photo.photo
                 if photos and settings.super_admin_id:
                     try:
-                        await sent_photo.delete()
+                        _ = await sent_photo.delete()
                     except Exception:
                         pass
                     blocks.insert(2, photo_block(photos[-1].file_id, "潮位曲线"))
@@ -522,16 +534,16 @@ class WeatherHandlers:
             lines.append(f"{item.time.strftime('%H:%M')} {label} {item.height:.2f} m")
         if not forecast.extremes:
             lines.append("该站当日没有高低潮数据")
-        await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
+        _ = await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
         if chart:
-            await send_photo(
+            _ = await send_photo(
                 update,
                 context,
                 photo=InputFile(io.BytesIO(chart), filename="tide.png"),
                 caption=f"🌊 {forecast.station.name} 潮位曲线",
             )
 
-    async def handle_private_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def handle_private_text(self, update: Update, context: BotContext):
         """私聊里直接发城市名即可查天气（支持"北京 明天"等参数写法）。"""
         message = update.effective_message
         if message is None or not message.text:
@@ -546,11 +558,11 @@ class WeatherHandlers:
     async def _offer_geo_choices(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        context: BotContext,
         location_query: str,
         view_type: str,
         start_day: int,
-        limit,
+        limit: int | None,
     ) -> bool:
         try:
             candidates = await self.deps.weather_service.qweather.get_geo_candidates(location_query)
@@ -563,7 +575,7 @@ class WeatherHandlers:
         if len(exact) < 2:
             return False
 
-        buttons = []
+        buttons: list[list[InlineKeyboardButton]] = []
         for candidate in exact[:4]:
             name = candidate.get("name") or query_text
             adm2 = candidate.get("adm2") or ""
@@ -571,7 +583,7 @@ class WeatherHandlers:
             region = "·".join(part for part in (adm2, adm1) if part and part != name)
             label = f"{name}（{region}）" if region else name
             try:
-                coords = f"{float(candidate['lon']):.2f},{float(candidate['lat']):.2f}"
+                coords = f"{float(candidate['lon']):.6f},{float(candidate['lat']):.6f}"
             except (KeyError, TypeError, ValueError):
                 continue
             buttons.append(
@@ -585,7 +597,7 @@ class WeatherHandlers:
         if len(buttons) < 2:
             return False
 
-        await send_text(
+        _ = await send_text(
             update,
             context,
             f"🔎 找到多个「{query_text}」，请选择：",
@@ -593,33 +605,35 @@ class WeatherHandlers:
         )
         return True
 
-    async def _send_weather(
+    async def send_weather(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        context: BotContext,
         location_query: str,
         view_type: str = "default",
         start_day: int = 0,
-        limit=None,
+        limit: int | None = None,
     ):
+        if update.effective_chat is None:
+            return
         fire_and_forget(
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
         )
 
         try:
-            profile = view_type if view_type in {"hourly", "daily", "rain", "indices"} else "full"
+            profile = profile_for_view(view_type)
             data = await self.deps.weather_service.get_fused_weather(
                 location_query,
                 profile=profile,
             )
         except Exception as e:
             logger.error(f"Error fetching weather: {e}")
-            await send_text(update, context, "❌ 系统繁忙，请稍后再试。")
+            _ = await send_text(update, context, "❌ 系统繁忙，请稍后再试。")
             return
 
         if not data:
-            last = (context.chat_data or {}).get("last_location") or {}
+            last = last_location(context.chat_data)
             not_found_keyboard = None
             if last.get("name"):
                 token = callback_location_token(last["name"], last.get("coords"))
@@ -628,7 +642,7 @@ class WeatherHandlers:
                         f"🌤 查{last['name']}", callback_data=f"tq|{token}|default|0|0"
                     )
                 ]])
-            await send_text(
+            _ = await send_text(
                 update,
                 context,
                 f"❌ 未找到「{location_query}」。\n试试完整城市名或加上省份，如：辽宁 朝阳",
@@ -642,13 +656,18 @@ class WeatherHandlers:
                 "name": data.location_name,
             }
 
+        if context.args and view_type == "daily":
+            _, local_view, local_start, local_limit = parse_weather_request(list(context.args), data)
+            if local_view == "daily":
+                start_day, limit = local_start, local_limit
+
         keyboard = get_weather_keyboard(location_query, coords=data.coords, view_type=view_type)
 
         try:
             chart = await self.prepare_auto_chart(data, view_type)
 
             # Rich blocks when the server supports them; MarkdownV2 otherwise.
-            await send_weather_view(
+            _ = await send_weather_view(
                 context,
                 update.effective_chat.id,
                 data,
@@ -662,7 +681,7 @@ class WeatherHandlers:
             logger.error(f"Reply failed: {e}")
             try:
                 token = callback_location_token(location_query, data.coords if data else None)
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "❌ 发送失败。",

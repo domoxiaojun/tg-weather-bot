@@ -1,59 +1,66 @@
+from typing import override
 import asyncio
 import base64
 import json
 import os
 import time
 import unittest
+from unittest.mock import patch
+from collections.abc import Callable, Awaitable
+from adapters.qweather import WeatherProfile
+from domain.payloads import as_object, text_value, decode_json
 from datetime import datetime
 
-os.environ.setdefault("BOT_TOKEN", "test-token")
-os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
+_ = os.environ.setdefault("BOT_TOKEN", "test-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from core.config import Settings, settings
 from domain.models import DailyForecast, WeatherData
 from services.external_api import MAX_HEADERS, ExternalWeatherApi
-from services.weather_card import _rows
+from services.weather_card import card_rows
 from services.llm import WeatherReportResult
 
 
 class _Weather:
-    def __init__(self, data):
-        self.data = data
-        self.calls = []
+    def __init__(self, data: WeatherData) -> None:
+        self.data: WeatherData = data
+        self.calls: list[tuple[str, WeatherProfile]] = []
 
-    async def get_fused_weather(self, location, profile):
+    async def get_fused_weather(self, location: str, *, profile: WeatherProfile = "full", refresh_qweather: bool = False) -> WeatherData | None:
+        _ = refresh_qweather
         self.calls.append((location, profile))
         return self.data if location == "潮安" else None
 
 
 class _LLM:
-    provider = object()
+    provider: object = object()
 
-    async def generate_weather_report(self, data):
-        return "📝 <b>今天</b> 有雨，出门带伞。"
-
-    async def generate_weather_report_result(self, data):
+    async def generate_weather_report_result(self, data: WeatherData, on_progress: Callable[[str], Awaitable[None]] | None = None) -> WeatherReportResult:
+        _ = data, on_progress
         return WeatherReportResult(True, text="📝 <b>今天</b> 有雨，出门带伞。")
 
 
 class _FailingLLM(_LLM):
-    async def generate_weather_report_result(self, data):
+    @override
+    async def generate_weather_report_result(self, data: WeatherData, on_progress: Callable[[str], Awaitable[None]] | None = None) -> WeatherReportResult:
+        _ = data, on_progress
         return WeatherReportResult(False, error="report_failed")
 
 
 class _SlowWeather(_Weather):
-    def __init__(self, data, delay=0.2):
+    def __init__(self, data: WeatherData, delay: float = 0.2) -> None:
         super().__init__(data)
-        self.delay = delay
-        self.started = asyncio.Event()
+        self.delay: float = delay
+        self.started: asyncio.Event = asyncio.Event()
 
-    async def get_fused_weather(self, location, profile):
+    @override
+    async def get_fused_weather(self, location: str, *, profile: WeatherProfile = "full", refresh_qweather: bool = False) -> WeatherData | None:
         self.started.set()
         await asyncio.sleep(self.delay)
-        return await super().get_fused_weather(location, profile)
+        return await super().get_fused_weather(location, profile=profile, refresh_qweather=refresh_qweather)
 
 
-def make_weather():
+def make_weather() -> WeatherData:
     stamp = datetime(2026, 8, 25, 10, 46)
     return WeatherData(
         location_name="潮安, 广东省",
@@ -79,16 +86,15 @@ def make_weather():
 
 
 class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
-    async def _request(self, api, request: str) -> tuple[int, bytes]:
-        server = await asyncio.start_server(
-            api._handle_client,
-            "127.0.0.1",
-            0,
-            limit=MAX_HEADERS,
-        )
-        api._server = server
-        api._stopping = False
-        port = server.sockets[0].getsockname()[1]
+    async def start_api(self, api: ExternalWeatherApi) -> int:
+        with patch.object(settings, "weather_api_enabled", True), patch.object(settings, "weather_api_port", 0), patch.object(settings, "weather_api_host", "127.0.0.1"):
+            await api.start()
+        port = api.listening_port
+        assert port is not None
+        return port
+
+    async def _request(self, api: ExternalWeatherApi, request: str) -> tuple[int, bytes]:
+        port = await self.start_api(api)
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(request.encode("ascii"))
         await writer.drain()
@@ -102,16 +108,16 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_weather_payload_contains_rich_card_and_report(self):
         weather = _Weather(make_weather())
         api = ExternalWeatherApi(weather, _LLM())
-        status, payload = await api._weather_payload("潮安", {"report", "image"})
+        status, payload = await api.weather_payload("潮安", {"report", "image"})
 
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["card"]["format"], "telegram-rich-blocks")
-        self.assertIn("fallback_text", payload["card"])
-        self.assertEqual(payload["report"]["available"], True)
-        self.assertTrue(payload["image"]["base64"])
-        json.dumps(payload, ensure_ascii=False)
-        self.assertEqual(base64.b64decode(payload["image"]["base64"])[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(as_object(payload["card"])[ "format"], "telegram-rich-blocks")
+        self.assertIn("fallback_text", as_object(payload["card"]))
+        self.assertEqual(as_object(payload["report"])[ "available"], True)
+        self.assertTrue(as_object(payload["image"])[ "base64"])
+        _ = json.dumps(payload, ensure_ascii=False)
+        self.assertEqual(base64.b64decode(text_value(as_object(payload["image"])["base64"]))[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(weather.calls, [("潮安", "full")])
 
     async def test_card_endpoint_uses_compact_profile(self):
@@ -123,7 +129,7 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
             status, body = await self._request(
                 api,
                 "GET /v1/weather/card.png?city=%E6%BD%AE%E5%AE%89 HTTP/1.1\r\n"
-                "Authorization: Bearer secret-token\r\n\r\n",
+                + "Authorization: Bearer secret-token\r\n\r\n",
             )
         finally:
             settings.weather_api_token = original
@@ -134,9 +140,9 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_only_json_uses_compact_profile(self):
         weather = _Weather(make_weather())
         api = ExternalWeatherApi(weather, _LLM())
-        status, payload = await api._weather_payload("潮安", {"image"})
+        status, payload = await api.weather_payload("潮安", {"image"})
         self.assertEqual(status, 200)
-        self.assertTrue(payload["image"]["base64"])
+        self.assertTrue(as_object(payload["image"])[ "base64"])
         self.assertEqual(weather.calls, [("潮安", "card")])
 
     async def test_real_http_auth_and_request_validation(self):
@@ -147,19 +153,19 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         try:
             status, body = await self._request(api, "GET /healthz HTTP/1.1\r\n\r\n")
             self.assertEqual(status, 200)
-            self.assertTrue(json.loads(body)["ok"])
+            self.assertTrue(as_object(decode_json(body))["ok"])
 
             status, body = await self._request(api, "GET /v1/weather?city=%E6%BD%AE%E5%AE%89 HTTP/1.1\r\n\r\n")
             self.assertEqual(status, 401)
-            self.assertEqual(json.loads(body)["error"], "unauthorized")
+            self.assertEqual(as_object(decode_json(body))["error"], "unauthorized")
 
             status, body = await self._request(
                 api,
                 "GET /v1/weather?city=%E6%BD%AE%E5%AE%89&include=unknown HTTP/1.1\r\n"
-                "Authorization: Bearer secret-token\r\n\r\n",
+                + "Authorization: Bearer secret-token\r\n\r\n",
             )
             self.assertEqual(status, 400)
-            self.assertEqual(json.loads(body)["error"], "invalid_include")
+            self.assertEqual(as_object(decode_json(body))["error"], "invalid_include")
         finally:
             settings.weather_api_token = original
 
@@ -175,18 +181,18 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             settings.weather_api_token = original
         self.assertEqual(status, 400)
-        self.assertEqual(json.loads(body)["error"], "headers_too_large")
+        self.assertEqual(as_object(decode_json(body))["error"], "headers_too_large")
 
     async def test_report_failure_is_not_marked_available(self):
         api = ExternalWeatherApi(_Weather(make_weather()), _FailingLLM())
-        status, payload = await api._weather_payload("潮安", {"report"})
+        status, payload = await api.weather_payload("潮安", {"report"})
         self.assertEqual(status, 200)
         self.assertEqual(payload["report"], {"available": False, "error": "report_failed", "text": None})
 
     def test_card_rows_preserve_precipitation_kind(self):
         weather = make_weather()
         weather.daily[0].precip_kind = "intensity"
-        self.assertIn(("降水", "6.1mm/h"), _rows(weather))
+        self.assertIn(("降水", "6.1mm/h"), card_rows(weather))
 
     async def test_request_timeout_and_shutdown_drain(self):
         weather = _SlowWeather(make_weather(), delay=0.2)
@@ -200,10 +206,10 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
             status, body = await self._request(
                 api,
                 "GET /v1/weather?city=%E6%BD%AE%E5%AE%89 HTTP/1.1\r\n"
-                "Authorization: Bearer secret-token\r\n\r\n",
+                + "Authorization: Bearer secret-token\r\n\r\n",
             )
             self.assertEqual(status, 408)
-            self.assertEqual(json.loads(body)["error"], "request_timeout")
+            self.assertEqual(as_object(decode_json(body))["error"], "request_timeout")
             self.assertLess(time.perf_counter() - started, 1.0)
         finally:
             settings.weather_api_timeout_seconds = original_timeout
@@ -214,18 +220,15 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         api = ExternalWeatherApi(weather, _LLM())
         original_token = settings.weather_api_token
         settings.weather_api_token = "secret-token"
-        server = await asyncio.start_server(api._handle_client, "127.0.0.1", 0, limit=MAX_HEADERS)
-        api._server = server
-        api._stopping = False
-        port = server.sockets[0].getsockname()[1]
+        port = await self.start_api(api)
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
             writer.write(
                 b"GET /v1/weather?city=%E6%BD%AE%E5%AE%89 HTTP/1.1\r\n"
-                b"Authorization: Bearer secret-token\r\n\r\n"
+                + b"Authorization: Bearer secret-token\r\n\r\n"
             )
             await writer.drain()
-            await weather.started.wait()
+            _ = await weather.started.wait()
             await api.stop()
             raw = await reader.read()
         finally:
@@ -233,11 +236,11 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
             await writer.wait_closed()
             settings.weather_api_token = original_token
         self.assertEqual(int(raw.split(b" ", 2)[1]), 200)
-        self.assertFalse(api._active_requests)
+        self.assertEqual(api.active_request_count, 0)
 
     async def test_unknown_city_is_not_found(self):
         api = ExternalWeatherApi(_Weather(make_weather()), _LLM())
-        status, payload = await api._weather_payload("北京", set())
+        status, payload = await api.weather_payload("北京", set())
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"], "city_not_found")
 
@@ -254,11 +257,11 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
     def test_probability_threshold_101_disables_probability_only_alerts(self):
         self.assertEqual(Settings.validate_rain_min_pop(101), 101)
         with self.assertRaises(ValueError):
-            Settings.validate_rain_min_pop(102)
+            _ = Settings.validate_rain_min_pop(102)
 
 
-def api_authorized(headers):
-    return ExternalWeatherApi._authorized(headers)
+def api_authorized(headers: dict[str, str]) -> bool:
+    return ExternalWeatherApi.authorized(headers)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import unittest
 
-os.environ.setdefault("BOT_TOKEN", "test-token")
-os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
+_ = os.environ.setdefault("BOT_TOKEN", "test-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from core.handlers.special_queries import extract_special_query
 
@@ -34,4 +34,4 @@ class ExtractSpecialQueryTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()

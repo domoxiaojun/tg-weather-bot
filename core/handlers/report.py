@@ -1,3 +1,8 @@
+from core.contexts import BotContext
+from typing import final
+from collections.abc import Callable, Awaitable
+from domain.models import WeatherData
+from core.handlers.common import last_location
 import re
 import time
 from html import escape
@@ -5,7 +10,6 @@ from html import escape
 from loguru import logger
 from telegram import Update
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.ext import ContextTypes
 
 from core.config import settings
 from core.handlers.common import BotDependencies, fire_and_forget, join_location_args
@@ -23,41 +27,44 @@ def plain_stream_preview(text: str) -> str:
     return re.sub(r"</?[a-zA-Z][^<>]*>", "", text)
 
 
+@final
 class ReportHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
 
-    def _make_stream_editor(self, edit_func, title: str, min_interval: float = 2.0):
+    def _make_stream_editor(self, edit_func: Callable[[str], Awaitable[object]], title: str, min_interval: float = 2.0) -> Callable[[str], Awaitable[None]]:
         """Build a throttled on_progress callback that live-edits one message.
 
         Telegram rate-limits message edits, so partial output is flushed at
         most every min_interval seconds; chunks are HTML-sanitized first.
         """
-        state = {"last_time": 0.0, "last_text": ""}
+        last_time = 0.0
+        last_text = ""
         svc = self.deps.llm_service
 
-        async def on_progress(partial: str):
+        async def on_progress(partial: str) -> None:
             now = time.monotonic()
-            if now - state["last_time"] < min_interval:
+            nonlocal last_time, last_text
+            if now - last_time < min_interval:
                 return
             preview = svc.preview_stream_text(partial)
-            if not preview or preview == state["last_text"]:
+            if not preview or preview == last_text:
                 return
-            state["last_time"] = now
-            state["last_text"] = preview
+            last_time = now
+            last_text = preview
             try:
-                await edit_func(f"{title}\n\n{preview} ⏳")
+                _ = await edit_func(f"{title}\n\n{preview} ⏳")
             except Exception as e:
                 logger.debug(f"Stream edit failed: {e}")
 
         return on_progress
 
-    async def report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def report(self, update: Update, context: BotContext):
         """Handle /report command for AI-generated summary."""
         if not context.args:
-            last = (context.chat_data or {}).get("last_location") or {}
+            last = last_location(context.chat_data)
             if not last.get("coords"):
-                await send_text(
+                _ = await send_text(
                     update, context, "请提供城市名称，例如：<code>/report 北京</code>", parse_mode=ParseMode.HTML
                 )
                 return
@@ -70,9 +77,11 @@ class ReportHandlers:
             fire_and_forget(context, message.set_reaction("👀"))
 
         if not self.deps.llm_service.provider:
-            await send_text(update, context, "⚠️ AI 天气日报功能尚未配置。")
+            _ = await send_text(update, context, "⚠️ AI 天气日报功能尚未配置。")
             return
 
+        if update.effective_chat is None:
+            return
         fire_and_forget(
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
@@ -81,7 +90,7 @@ class ReportHandlers:
         try:
             weather_data = await self.deps.weather_service.get_fused_weather(location, profile="full")
             if not weather_data:
-                await send_text(update, context, f"❌ 未找到城市：{location}")
+                _ = await send_text(update, context, f"❌ 未找到城市：{location}")
                 return
             await self.send_report_for_weather(update, context, weather_data)
         except Exception as e:
@@ -92,7 +101,7 @@ class ReportHandlers:
                 from utils.formatter import callback_location_token, styled_button
 
                 token = callback_location_token(location)
-                await send_text(
+                _ = await send_text(
                     update,
                     context,
                     "❌ 生成日报失败。",
@@ -107,8 +116,8 @@ class ReportHandlers:
     async def _stream_via_rich_draft(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        weather_data,
+        context: BotContext,
+        weather_data: WeatherData,
         title_html: str,
         plain_title: str,
     ) -> bool:
@@ -165,7 +174,7 @@ class ReportHandlers:
         )
         if await rich.send_rich(context.bot, chat.id, blocks=blocks) is not None:
             return True
-        await send_text(
+        _ = await send_text(
             update,
             context,
             f"{title_html}\n\n{report_text}",
@@ -176,8 +185,8 @@ class ReportHandlers:
     async def send_report_for_weather(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        weather_data,
+        context: BotContext,
+        weather_data: WeatherData,
     ):
         """Send a streaming AI report into the chat (shared by /report and buttons)."""
         title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
@@ -195,7 +204,7 @@ class ReportHandlers:
         on_progress = None
         if placeholder is not None:
             async def edit_placeholder(text_html: str):
-                await placeholder.edit_text(text_html, parse_mode=ParseMode.HTML)
+                _ = await placeholder.edit_text(text_html, parse_mode=ParseMode.HTML)
 
             on_progress = self._make_stream_editor(edit_placeholder, title)
 
@@ -222,25 +231,27 @@ class ReportHandlers:
             ):
                 return
             try:
-                await placeholder.edit_text(final_html, parse_mode=ParseMode.HTML)
+                _ = await placeholder.edit_text(final_html, parse_mode=ParseMode.HTML)
             except Exception as e:
                 if "Message is not modified" in str(e):
                     return
                 logger.warning(f"HTML edit failed, using plain text: {e}")
                 try:
-                    await placeholder.edit_text(final_plain)
+                    _ = await placeholder.edit_text(final_plain)
                 except Exception as edit_error:
                     logger.error(f"Report final edit failed: {edit_error}")
-                    await send_text(update, context, final_plain, parse_mode=None)
+                    _ = await send_text(update, context, final_plain, parse_mode=None)
         else:
             try:
-                await send_text(update, context, final_html, parse_mode=ParseMode.HTML)
+                _ = await send_text(update, context, final_html, parse_mode=ParseMode.HTML)
             except Exception as e:
                 logger.warning(f"HTML parsing failed, using plain text: {e}")
-                await send_text(update, context, final_plain, parse_mode=None)
+                _ = await send_text(update, context, final_plain, parse_mode=None)
 
-    async def handle_chosen_inline_result(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def handle_chosen_inline_result(self, update: Update, context: BotContext):
         """Generate AI reports after the user chooses an inline AI placeholder."""
+        if update.chosen_inline_result is None:
+            return
         result_id = update.chosen_inline_result.result_id
         inline_message_id = update.chosen_inline_result.inline_message_id
 
@@ -258,14 +269,14 @@ class ReportHandlers:
         try:
             weather_data = await self.deps.weather_service.get_fused_weather(location, profile="full")
             if not weather_data:
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text=f"❌ 获取数据失败：{location}",
                 )
                 return
 
             if not self.deps.llm_service.provider:
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text="⚠️ LLM 服务未配置，无法生成日报。",
                 )
@@ -274,7 +285,7 @@ class ReportHandlers:
             title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
 
             async def edit_inline(text_html: str):
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text=text_html,
                     parse_mode=ParseMode.HTML,
@@ -299,7 +310,7 @@ class ReportHandlers:
             ):
                 return
             try:
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text=f"{title}\n\n{report_text}",
                     parse_mode=ParseMode.HTML,
@@ -308,7 +319,7 @@ class ReportHandlers:
                 if "Message is not modified" in str(e):
                     return
                 logger.warning(f"HTML parsing failed in inline mode, using plain text: {e}")
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text=f"🤖 {weather_data.location_name} 天气日报\n\n{report_text}",
                     parse_mode=None,
@@ -316,7 +327,7 @@ class ReportHandlers:
         except Exception as e:
             logger.error(f"Async inline generation failed: {e}")
             try:
-                await context.bot.edit_message_text(
+                _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
                     text="❌ 生成失败，请稍后重试。",
                 )

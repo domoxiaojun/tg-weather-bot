@@ -27,14 +27,13 @@ services:
       - redis
     networks:
       - weather_net
-    # Verifies the token still works and Telegram is reachable. It does not
-    # prove the polling loop is healthy, but it catches revoked tokens,
-    # DNS/egress breakage and a wedged container.
+    # Read the atomic process heartbeat and scheduler progress snapshot.
+    # Provider failures are recorded as degraded, separately from a stalled loop.
     healthcheck:
-      test: ["CMD", "python", "scripts/healthcheck.py"]
-      interval: 5m
+      test: ["CMD", "uv", "run", "--frozen", "--no-dev", "python", "scripts/healthcheck.py"]
+      interval: 30s
       timeout: 15s
-      retries: 3
+      retries: 1
       start_period: 30s
     logging:
       driver: json-file

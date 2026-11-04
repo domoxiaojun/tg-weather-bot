@@ -17,20 +17,26 @@ Wire format verified against the Bot API 10.3 specification (2026-08-24):
 ``sendRichMessageDraft`` is a private-chat-only 30-second preview that must be
 followed by ``sendRichMessage`` to persist the result.
 """
+from typing import final
 
 import itertools
 import warnings
-from typing import Any, Optional, Union
+from collections.abc import Sequence
+from typing import cast
+from domain.payloads import ObjectMap, as_object, is_object
 
 from loguru import logger
-from telegram import InputFile, Message, SentGuestMessage
+from telegram import Bot, InputFile, Message, SentGuestMessage, TelegramObject
 from telegram.error import BadRequest, EndPointNotFound, Forbidden
 from telegram.warnings import PTBUserWarning
 
 from core.config import settings
+from domain.telegram_types import ReplyMarkup
 
 # A RichText is a plain string, a list of RichText, or a typed dict.
-RichText = Union[str, list, dict]
+type RichText = str | Sequence[RichText] | ObjectMap
+type RichBlock = ObjectMap
+type RichRow = Sequence[RichText]
 
 # Capability keys tracked independently: one broken surface must not silently
 # disable the others.
@@ -40,9 +46,6 @@ FEATURE_DRAFT = "send_rich_message_draft"
 FEATURE_INLINE = "inline_rich_message"
 FEATURE_GUEST = "guest_rich_message"
 FEATURE_EPHEMERAL = "ephemeral_message"
-
-# A wrong payload is deterministic, so a couple of 400s mean "stop trying".
-_BAD_REQUEST_LIMIT = 3
 
 _draft_ids = itertools.count(1)
 
@@ -56,28 +59,28 @@ def next_draft_id() -> int:
 # RichText helpers
 # --------------------------------------------------------------------------- #
 
-def bold(text: RichText) -> dict:
+def bold(text: RichText) -> RichBlock:
     return {"type": "bold", "text": text}
 
 
-def italic(text: RichText) -> dict:
+def italic(text: RichText) -> RichBlock:
     return {"type": "italic", "text": text}
 
 
-def code(text: RichText) -> dict:
+def code(text: RichText) -> RichBlock:
     return {"type": "code", "text": text}
 
 
-def marked(text: RichText) -> dict:
+def marked(text: RichText) -> RichBlock:
     """Highlighted text — useful for warnings and peaks."""
     return {"type": "marked", "text": text}
 
 
-def link(text: RichText, url: str) -> dict:
+def link(text: RichText, url: str) -> RichBlock:
     return {"type": "url", "text": text, "url": url}
 
 
-def custom_emoji(custom_emoji_id: str, alternative_text: str = "▪️") -> dict:
+def custom_emoji(custom_emoji_id: str, alternative_text: str = "▪️") -> RichBlock:
     """Bot API 10.1 ``RichTextCustomEmoji``.
 
     ``alternative_text`` is shown on clients that cannot render the pack.
@@ -95,53 +98,53 @@ def custom_emoji(custom_emoji_id: str, alternative_text: str = "▪️") -> dict
 # Block builders (pure — unit-testable without network)
 # --------------------------------------------------------------------------- #
 
-def paragraph(text: RichText) -> dict:
+def paragraph(text: RichText) -> RichBlock:
     return {"type": "paragraph", "text": text}
 
 
-def heading(text: RichText, size: int = 3) -> dict:
+def heading(text: RichText, size: int = 3) -> RichBlock:
     """Section heading; size 1 is largest, 6 smallest."""
     return {"type": "heading", "text": text, "size": max(1, min(6, int(size)))}
 
 
-def divider() -> dict:
+def divider() -> RichBlock:
     return {"type": "divider"}
 
 
-def footer(text: RichText) -> dict:
+def footer(text: RichText) -> RichBlock:
     return {"type": "footer", "text": text}
 
 
-def thinking(text: RichText) -> dict:
+def thinking(text: RichText) -> RichBlock:
     """Block designed for in-progress AI output."""
     return {"type": "thinking", "text": text}
 
 
 
 
-def blockquote(blocks: list, credit: Optional[RichText] = None) -> dict:
-    block = {"type": "blockquote", "blocks": blocks}
+def blockquote(blocks: Sequence[RichBlock], credit: (RichText) | None = None) -> RichBlock:
+    block: RichBlock = {"type": "blockquote", "blocks": blocks}
     if credit is not None:
         block["credit"] = credit
     return block
 
 
-def details(summary: RichText, blocks: list, *, is_open: bool = False) -> dict:
+def details(summary: RichText, blocks: Sequence[RichBlock], *, is_open: bool = False) -> RichBlock:
     """Collapsible section — keeps long views scrollable."""
-    block = {"type": "details", "summary": summary, "blocks": blocks}
+    block: RichBlock = {"type": "details", "summary": summary, "blocks": blocks}
     if is_open:
         block["is_open"] = True
     return block
 
 
-def _as_blocks(item: Any) -> list:
+def _as_blocks(item: RichText) -> list[RichBlock]:
     """Accept a block, a list of blocks, or bare RichText for list items."""
-    if isinstance(item, dict) and "type" in item and item["type"] in _BLOCK_TYPES:
+    if is_object(item) and "type" in item and str(item["type"]) in _BLOCK_TYPES:
         return [item]
-    if isinstance(item, list) and item and all(
-        isinstance(entry, dict) and entry.get("type") in _BLOCK_TYPES for entry in item
-    ):
-        return item
+    if isinstance(item, Sequence) and not isinstance(item, str) and item:
+        blocks = [as_object(entry) for entry in item]
+        if all(str(block.get("type")) in _BLOCK_TYPES for block in blocks):
+            return blocks
     return [paragraph(item)]
 
 
@@ -170,13 +173,13 @@ _BLOCK_TYPES = {
 }
 
 
-def bullet_list(items: list) -> dict:
+def bullet_list(items: Sequence[RichText]) -> RichBlock:
     return {"type": "list", "items": [{"blocks": _as_blocks(item)} for item in items]}
 
 
-def expandable_blockquote(text: RichText, *, credit: Optional[RichText] = None) -> dict:
+def expandable_blockquote(text: RichText, *, credit: (RichText) | None = None) -> RichBlock:
     """Build a Bot API 10.3 expandable quotation block."""
-    block = {"type": "expandable_blockquote", "text": text}
+    block: RichBlock = {"type": "expandable_blockquote", "text": text}
     if credit is not None:
         block["credit"] = credit
     return block
@@ -187,16 +190,16 @@ def expandable_blockquote(text: RichText, *, credit: Optional[RichText] = None) 
 
 
 def cell(
-    text: Optional[RichText] = None,
+    text: (RichText) | None = None,
     *,
     is_header: bool = False,
     align: str = "left",
     valign: str = "middle",
-    colspan: Optional[int] = None,
-    rowspan: Optional[int] = None,
-) -> dict:
+    colspan: (int) | None = None,
+    rowspan: (int) | None = None,
+) -> RichBlock:
     """Table cell. ``align``/``valign`` are required by the API, so they default."""
-    entry: dict = {"align": align, "valign": valign}
+    entry: ObjectMap = {"align": align, "valign": valign}
     if text is not None:
         entry["text"] = text
     if is_header:
@@ -209,24 +212,24 @@ def cell(
 
 
 def table(
-    rows: list,
+    rows: Sequence[RichRow],
     *,
-    headers: Optional[list] = None,
-    aligns: Optional[list] = None,
+    headers: RichRow | None = None,
+    aligns: Sequence[str] | None = None,
     bordered: bool = False,
     striped: bool = False,
     compact: bool = True,
-    caption: Optional[RichText] = None,
-) -> dict:
+    caption: (RichText) | None = None,
+) -> RichBlock:
     """Build a table from raw text rows.
 
     ``rows`` is a list of rows, each a list of RichText (or pre-built cells).
     ``aligns`` optionally gives a per-column alignment.
     """
-    def build_row(values: list, is_header: bool) -> list:
-        built = []
+    def build_row(values: RichRow, is_header: bool) -> list[ObjectMap]:
+        built: list[ObjectMap] = []
         for index, value in enumerate(values):
-            if isinstance(value, dict) and "align" in value:
+            if is_object(value) and "align" in value:
                 built.append(value)
                 continue
             align = "left"
@@ -237,12 +240,12 @@ def table(
             built.append(cell(value, is_header=is_header, align=align))
         return built
 
-    cells = []
+    cells: list[list[ObjectMap]] = []
     if headers:
         cells.append(build_row(headers, True))
     cells.extend(build_row(row, False) for row in rows)
 
-    block: dict = {"type": "table", "cells": cells}
+    block: ObjectMap = {"type": "table", "cells": cells}
     if bordered:
         block["is_bordered"] = True
     if striped:
@@ -257,17 +260,17 @@ def table(
 
 def photo_block(
     media: str,
-    caption: Optional[RichText] = None,
-    credit: Optional[RichText] = None,
-) -> dict:
+    caption: (RichText) | None = None,
+    credit: (RichText) | None = None,
+) -> RichBlock:
     """Embed an already-uploaded photo (file_id) inside a rich message.
 
     This is what lets a chart and a long text body live in one message instead
     of being split by Telegram's 1024-character caption limit.
     """
-    block: dict = {"type": "photo", "photo": {"type": "photo", "media": media}}
+    block: ObjectMap = {"type": "photo", "photo": {"type": "photo", "media": media}}
     if caption is not None:
-        block_caption: dict = {"text": caption}
+        block_caption: ObjectMap = {"text": caption}
         if credit is not None:
             block_caption["credit"] = credit
         block["caption"] = block_caption
@@ -276,12 +279,12 @@ def photo_block(
 
 def rich_message(
     *,
-    blocks: Optional[list] = None,
-    html: Optional[str] = None,
-    markdown: Optional[str] = None,
-    media: Optional[list] = None,
+    blocks: Sequence[RichBlock] | None = None,
+    html: (str) | None = None,
+    markdown: (str) | None = None,
+    media: Sequence[ObjectMap] | None = None,
     skip_entity_detection: bool = True,
-) -> dict:
+) -> RichBlock:
     """Assemble an InputRichMessage payload.
 
     Exactly one content source must be given: ``blocks``, ``html`` or
@@ -291,7 +294,7 @@ def rich_message(
     if len(provided) != 1:
         raise ValueError(f"rich_message needs exactly one of blocks/html/markdown, got {provided}")
 
-    payload: dict = {}
+    payload: ObjectMap = {}
     if blocks:
         payload["blocks"] = blocks
     elif html:
@@ -308,10 +311,10 @@ def rich_message(
 
 def input_rich_message_content(
     *,
-    blocks: Optional[list] = None,
-    html: Optional[str] = None,
-    markdown: Optional[str] = None,
-) -> dict:
+    blocks: Sequence[RichBlock] | None = None,
+    html: (str) | None = None,
+    markdown: (str) | None = None,
+) -> RichBlock:
     """Build Bot API 10.1 ``InputRichMessageContent`` for query results.
 
     PTB 22.8 does not type this object yet, but its TelegramObject serializer
@@ -321,26 +324,24 @@ def input_rich_message_content(
     return {"rich_message": rich_message(blocks=blocks, html=html, markdown=markdown)}
 
 
-def _api_dict(value: Any) -> Any:
+def _api_dict(value: object) -> object:
     """Convert PTB TelegramObjects while leaving already-raw payloads intact."""
-    converter = getattr(value, "to_dict", None)
-    return converter() if callable(converter) else value
+    return cast(object, value.to_dict()) if isinstance(value, TelegramObject) else value
 
 
 # --------------------------------------------------------------------------- #
 # Transport
 # --------------------------------------------------------------------------- #
 
+@final
 class RichMessenger:
     """Issues rich/ephemeral calls and remembers what the server rejects."""
 
     def __init__(self) -> None:
         self._unsupported: set[str] = set()
-        self._strikes: dict[str, int] = {}
 
     def reset(self) -> None:
         self._unsupported.clear()
-        self._strikes.clear()
 
     @property
     def rich_enabled(self) -> bool:
@@ -378,46 +379,58 @@ class RichMessenger:
             return
         message = str(error)
         if isinstance(error, BadRequest):
-            # A rejected payload is deterministic: stop after a few strikes so
-            # we do not pay a failed round trip on every single message.
-            strikes = self._strikes.get(feature, 0) + 1
-            self._strikes[feature] = strikes
-            logger.warning(f"Rich call rejected ({feature}, strike {strikes}/{_BAD_REQUEST_LIMIT}): {message}")
-            if strikes >= _BAD_REQUEST_LIMIT:
-                self._disable(feature, f"repeated Bad Request: {message}")
+            # Some proxies report unsupported methods/parameters as HTTP 400.
+            # Match explicit protocol statements only; parse/chat/empty-text
+            # errors are request-local and must never disable a capability.
+            field = "ephemeral_message_parameters" if feature == FEATURE_EPHEMERAL else "rich_message"
+            normalized = message.casefold().removeprefix("bad request:").strip()
+            if normalized in {
+                "method not found", "unknown method", "method is not supported",
+                f"{field} is not supported", f"unsupported parameter: {field}",
+                f"unknown parameter: {field}",
+            }:
+                self._disable(feature, "server explicitly rejects the method or protocol")
+                return
+            # Payload/chat errors say nothing about server-wide capabilities.
+            logger.warning(f"Rich payload rejected ({feature}): {message}")
             return
         logger.warning(f"Rich call failed transiently ({feature}): {type(error).__name__}: {message}")
 
-    async def _call(self, bot, endpoint: str, payload: dict, feature: str, *, return_type=None):
+    async def _call(
+        self, bot: Bot, endpoint: str, payload: ObjectMap, feature: str,
+        *, return_type: type[TelegramObject] | None = None,
+    ) -> object:
         try:
             # PTB warns when do_api_request is used for an endpoint it wraps
             # (editMessageText); the wrapped signature cannot express
             # rich_message without a text, so the warning is expected here.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", PTBUserWarning)
-                return await bot.do_api_request(endpoint, api_kwargs=payload, return_type=return_type)
+                return cast(object, await bot.do_api_request(endpoint, api_kwargs=payload, return_type=return_type))
         except Exception as error:  # noqa: BLE001 - classified below, never re-raised
+            if feature == FEATURE_EDIT and isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
+                return True
             self._handle_error(feature, error)
             return None
 
     async def send_rich(
         self,
-        bot,
-        chat_id,
+        bot: Bot,
+        chat_id: int | str,
         *,
-        blocks: Optional[list] = None,
-        html: Optional[str] = None,
-        reply_markup=None,
-        disable_notification: Optional[bool] = None,
-        message_thread_id: Optional[int] = None,
-        reply_parameters: Optional[dict] = None,
-        attachments: Optional[dict[str, InputFile]] = None,
-        ephemeral_message_parameters: Optional[dict] = None,
-    ) -> Optional[Message]:
+        blocks: Sequence[RichBlock] | None = None,
+        html: (str) | None = None,
+        reply_markup: ReplyMarkup | None = None,
+        disable_notification: (bool) | None = None,
+        message_thread_id: (int) | None = None,
+        reply_parameters: ObjectMap | None = None,
+        attachments: (dict[str, InputFile]) | None = None,
+        ephemeral_message_parameters: ObjectMap | None = None,
+    ) -> (Message) | None:
         """Send a rich message; returns None when the caller should fall back."""
         if not self.supports(FEATURE_SEND):
             return None
-        payload: dict = {
+        payload: ObjectMap = {
             "chat_id": chat_id,
             "rich_message": rich_message(blocks=blocks, html=html),
         }
@@ -441,20 +454,20 @@ class RichMessenger:
 
     async def edit_rich(
         self,
-        bot,
+        bot: Bot,
         *,
-        chat_id=None,
-        message_id: Optional[int] = None,
-        inline_message_id: Optional[str] = None,
-        blocks: Optional[list] = None,
-        html: Optional[str] = None,
-        reply_markup=None,
-        attachments: Optional[dict[str, InputFile]] = None,
+        chat_id: int | str | None = None,
+        message_id: (int) | None = None,
+        inline_message_id: (str) | None = None,
+        blocks: Sequence[RichBlock] | None = None,
+        html: (str) | None = None,
+        reply_markup: ReplyMarkup | None = None,
+        attachments: (dict[str, InputFile]) | None = None,
     ) -> bool:
         """Replace a message's content with rich content. False → fall back."""
         if not self.supports(FEATURE_EDIT):
             return False
-        payload: dict = {"rich_message": rich_message(blocks=blocks, html=html)}
+        payload: ObjectMap = {"rich_message": rich_message(blocks=blocks, html=html)}
         if inline_message_id is not None:
             payload["inline_message_id"] = inline_message_id
         else:
@@ -469,12 +482,12 @@ class RichMessenger:
 
     async def stream_draft(
         self,
-        bot,
+        bot: Bot,
         chat_id: int,
         draft_id: int,
         *,
-        blocks: Optional[list] = None,
-        html: Optional[str] = None,
+        blocks: Sequence[RichBlock] | None = None,
+        html: (str) | None = None,
     ) -> bool:
         """Stream a partial rich message (private chats only, 30s preview).
 
@@ -483,7 +496,7 @@ class RichMessenger:
         """
         if not self.supports(FEATURE_DRAFT):
             return False
-        payload = {
+        payload: ObjectMap = {
             "chat_id": chat_id,
             "draft_id": draft_id,
             "rich_message": rich_message(blocks=blocks, html=html),
@@ -493,14 +506,14 @@ class RichMessenger:
 
     async def answer_inline_query(
         self,
-        bot,
+        bot: Bot,
         inline_query_id: str,
-        results: list,
+        results: Sequence[object],
         *,
         cache_time: int = 300,
         is_personal: bool = False,
-        next_offset: Optional[str] = None,
-        button=None,
+        next_offset: (str) | None = None,
+        button: object = None,
     ) -> bool:
         """Answer an inline query containing ``InputRichMessageContent``.
 
@@ -511,7 +524,7 @@ class RichMessenger:
         """
         if not self.supports(FEATURE_INLINE):
             return False
-        payload: dict = {
+        payload: ObjectMap = {
             "inline_query_id": inline_query_id,
             "results": [_api_dict(result) for result in results],
             "cache_time": cache_time,
@@ -524,11 +537,11 @@ class RichMessenger:
         result = await self._call(bot, "answerInlineQuery", payload, FEATURE_INLINE)
         return result is True
 
-    async def answer_guest_query(self, bot, guest_query_id: str, result) -> bool:
+    async def answer_guest_query(self, bot: Bot, guest_query_id: str, result: object) -> bool:
         """Answer one Guest Mode summon with a rich inline-query result."""
         if not self.supports(FEATURE_GUEST):
             return False
-        payload = {
+        payload: ObjectMap = {
             "guest_query_id": guest_query_id,
             "result": _api_dict(result),
         }
@@ -543,15 +556,15 @@ class RichMessenger:
 
     async def send_ephemeral(
         self,
-        bot,
-        chat_id,
+        bot: Bot,
+        chat_id: int | str,
         text: str,
         receiver_user_id: int,
         *,
-        parse_mode: Optional[str] = None,
-        reply_markup=None,
-        callback_query_id: Optional[str] = None,
-    ) -> Optional[Message]:
+        parse_mode: (str) | None = None,
+        reply_markup: ReplyMarkup | None = None,
+        callback_query_id: (str) | None = None,
+    ) -> (Message) | None:
         """Send a group message only one user can see. None → fall back.
 
         Telegram restricts this to group/supergroup chats and does not
@@ -563,9 +576,10 @@ class RichMessenger:
         # sendMessage is already typed by PTB, so the 10.3 parameters ride
         # along via api_kwargs — that keeps rate limiting and Defaults intact.
         # Bot API 10.3 replaces the old top-level fields with this object.
-        extra: dict = {"ephemeral_message_parameters": {"receiver_user_id": receiver_user_id}}
+        parameters: ObjectMap = {"receiver_user_id": receiver_user_id}
         if callback_query_id:
-            extra["ephemeral_message_parameters"]["callback_query_id"] = callback_query_id
+            parameters["callback_query_id"] = callback_query_id
+        extra: ObjectMap = {"ephemeral_message_parameters": parameters}
         try:
             return await bot.send_message(
                 chat_id=chat_id,

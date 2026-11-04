@@ -5,33 +5,53 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    name: Compile & lint
+    name: Tests and static checks
     runs-on: ubuntu-latest
+    env:
+      BOT_TOKEN: 123:ci-placeholder-token
+      BOT_MODE: polling
+      QWEATHER_AUTH_MODE: api_key
+      QWEATHER_API_KEY: ci-key
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      CAIYUN_API_TOKEN: ""
+      REDIS_URL: redis://127.0.0.1:1/0
+      WEATHER_API_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.11.8"
           enable-cache: true
 
       - name: Create environment
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -r requirements.txt
-          uv pip install --python .venv/bin/python ruff
+          uv sync --frozen --extra assets
+
+      - name: Verify exported requirements
+        run: uv export --frozen --no-dev --no-emit-project --no-header | diff - requirements.txt
 
       - name: Compile all
-        run: uv run --python .venv/bin/python python -m compileall -q adapters core domain services utils scripts main.py
+        run: uv run --frozen python -m compileall -q adapters core domain services utils scripts tests main.py
 
       - name: Unit tests
-        run: uv run --python .venv/bin/python python -m unittest discover -s tests -v
+        run: uv run --frozen python -m unittest discover -s tests -v
 
       - name: Ruff (F,E9)
-        run: uv run --python .venv/bin/python ruff check --select F,E9 .
+        run: uv run --frozen ruff check --select F,E9 .
+
+      - name: Type check all code and tests
+        run: uv run --frozen --extra assets basedpyright --warnings
 
       - name: Whitespace check
         run: git diff --check HEAD
@@ -48,7 +68,7 @@ jobs:
       # Chinese tofu boxes only reproduce on Linux, so assert font resolution
       # inside the real image rather than trusting the dev machine.
       - name: Verify CJK font resolution and chart rendering
-        run: docker run --rm tg-weather-bot:ci python scripts/check_cjk_font.py
+        run: docker run --rm tg-weather-bot:ci uv run --frozen --no-dev python scripts/check_cjk_font.py
 
       - name: Verify application factory wiring
         run: |
@@ -56,4 +76,4 @@ jobs:
             -e BOT_TOKEN=123:ci-placeholder-token \
             -e QWEATHER_API_KEY=ci-key \
             tg-weather-bot:ci \
-            python -c "from core.bot import create_app; create_app(); print('factory OK')"
+            uv run --frozen --no-dev python -c "from core.bot import create_app; create_app(); print('factory OK')"

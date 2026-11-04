@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Literal
+from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 # --- Enums & Literals ---
@@ -32,7 +32,7 @@ _UNCLASSIFIED_WARNING_LEVELS = {
 }
 
 
-def normalize_warning_level(value: Any) -> str:
+def normalize_warning_level(value: object) -> str:
     """Convert provider alert enums to a stable Chinese display label."""
     if value is None:
         return ""
@@ -48,44 +48,44 @@ class MinutelyPrecipitation(BaseModel):
     """Minute-level precipitation data"""
     time: datetime
     precip: float = Field(..., description="Precipitation in mm")
-    probability: Optional[float] = Field(None, description="Probability of precipitation (0-1)")
-    precip_type: Optional[str] = Field(None, description="Precipitation type, e.g. rain or snow")
+    probability: (float) | None = Field(default=None, description="Probability of precipitation (0-1)")
+    precip_type: (str) | None = Field(default=None, description="Precipitation type, e.g. rain or snow")
     precip_kind: PrecipitationKind = "amount"
-    interval_minutes: Optional[int] = 5
+    interval_minutes: (int) | None = 5
     source: WeatherProvider = "qweather"
 
 class HourlyForecast(BaseModel):
     """Hourly weather forecast"""
     time: datetime
     temp: float
-    feels_like: Optional[float] = Field(None, description="Feels-like temperature in Celsius")
+    feels_like: (float) | None = Field(default=None, description="Feels-like temperature in Celsius")
     feels_like_estimated: bool = Field(
-        False,
+        default=False,
         description="Legacy safety marker; estimated values must not be displayed",
     )
-    feels_like_source: Optional[FeelsLikeSource] = None
+    feels_like_source: (FeelsLikeSource) | None = None
     text: str
     icon: str
-    pop: Optional[float] = Field(None, description="Probability of Precipitation (%)")
-    precip: Optional[float] = None
-    precip_kind: Optional[PrecipitationKind] = None
-    precip_source: Optional[WeatherProvider] = None
+    pop: (float) | None = Field(default=None, description="Probability of Precipitation (%)")
+    precip: (float) | None = None
+    precip_kind: (PrecipitationKind) | None = None
+    precip_source: (WeatherProvider) | None = None
     wind_dir: str = ""
     wind_scale: str = ""
-    wind_speed: Optional[float] = Field(None, description="Wind speed in km/h")
-    wind_direction_degrees: Optional[float] = None
-    humidity: Optional[int] = None
-    pressure: Optional[float] = None
-    cloud: Optional[int] = None
-    dew: Optional[float] = None
-    uv_index: Optional[float] = None
-    visibility: Optional[float] = None
-    radiation: Optional[float] = Field(None, description="Downward shortwave radiation in W/m²")
-    aqi: Optional[float] = None
+    wind_speed: (float) | None = Field(default=None, description="Wind speed in km/h")
+    wind_direction_degrees: (float) | None = None
+    humidity: (int) | None = None
+    pressure: (float) | None = None
+    cloud: (int) | None = None
+    dew: (float) | None = None
+    uv_index: (float) | None = None
+    visibility: (float) | None = None
+    radiation: (float) | None = Field(default=None, description="Downward shortwave radiation in W/m²")
+    aqi: (float) | None = None
     aqi_code: str = ""
     aqi_display: str = ""
-    pm2p5: Optional[float] = None
-    field_sources: Dict[str, WeatherProvider] = Field(default_factory=dict)
+    pm2p5: (float) | None = None
+    field_sources: dict[str, WeatherProvider] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def discard_estimated_feels_like(self):
@@ -105,44 +105,44 @@ class DailyForecast(BaseModel):
     icon_day: str
     text_night: str
     icon_night: str
-    temp_avg: Optional[float] = None
-    temp_avg_scope: Optional[Literal["remaining_day", "full_day"]] = None
-    precip: Optional[float] = None
-    precip_kind: Optional[PrecipitationKind] = None
-    precip_source: Optional[WeatherProvider] = None
-    precip_probability: Optional[float] = None
-    precip_day: Optional[float] = None
-    precip_day_kind: Optional[PrecipitationKind] = None
-    precip_day_window: Optional[str] = None
-    precip_day_probability: Optional[float] = None
-    precip_night: Optional[float] = None
-    precip_night_kind: Optional[PrecipitationKind] = None
-    precip_night_window: Optional[str] = None
-    precip_night_probability: Optional[float] = None
-    humidity: Optional[int] = None
-    vis: Optional[float] = None # Visibility
-    uv_index: Optional[str] = None
-    pressure: Optional[float] = None
-    cloud: Optional[int] = None
-    radiation: Optional[float] = None
-    sunrise: Optional[str] = None
-    sunset: Optional[str] = None
-    moon_phase: Optional[str] = None
-    moon_rise: Optional[str] = None
-    moon_set: Optional[str] = None
-    wind_dir_day: Optional[str] = None
-    wind_scale_day: Optional[str] = None
-    wind_speed_day: Optional[float] = None
-    wind_direction_day_degrees: Optional[float] = None
-    wind_dir_night: Optional[str] = None
-    wind_scale_night: Optional[str] = None
-    wind_speed_night: Optional[float] = None
-    wind_direction_night_degrees: Optional[float] = None
-    aqi: Optional[float] = None
+    temp_avg: (float) | None = None
+    temp_avg_scope: (Literal["remaining_day", "full_day"]) | None = None
+    precip: (float) | None = None
+    precip_kind: (PrecipitationKind) | None = None
+    precip_source: (WeatherProvider) | None = None
+    precip_probability: (float) | None = None
+    precip_day: (float) | None = None
+    precip_day_kind: (PrecipitationKind) | None = None
+    precip_day_window: (str) | None = None
+    precip_day_probability: (float) | None = None
+    precip_night: (float) | None = None
+    precip_night_kind: (PrecipitationKind) | None = None
+    precip_night_window: (str) | None = None
+    precip_night_probability: (float) | None = None
+    humidity: (int) | None = None
+    vis: (float) | None = None # Visibility
+    uv_index: (str) | None = None
+    pressure: (float) | None = None
+    cloud: (int) | None = None
+    radiation: (float) | None = None
+    sunrise: (str) | None = None
+    sunset: (str) | None = None
+    moon_phase: (str) | None = None
+    moon_rise: (str) | None = None
+    moon_set: (str) | None = None
+    wind_dir_day: (str) | None = None
+    wind_scale_day: (str) | None = None
+    wind_speed_day: (float) | None = None
+    wind_direction_day_degrees: (float) | None = None
+    wind_dir_night: (str) | None = None
+    wind_scale_night: (str) | None = None
+    wind_speed_night: (float) | None = None
+    wind_direction_night_degrees: (float) | None = None
+    aqi: (float) | None = None
     aqi_code: str = ""
     aqi_display: str = ""
-    pm2p5: Optional[float] = None
-    field_sources: Dict[str, WeatherProvider] = Field(default_factory=dict)
+    pm2p5: (float) | None = None
+    field_sources: dict[str, WeatherProvider] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def restore_legacy_period_units(self):
@@ -158,25 +158,25 @@ class DailyForecast(BaseModel):
         return self
 
 class AirQuality(BaseModel):
-    aqi: Optional[float] = None
+    aqi: (float) | None = None
     aqi_code: str = ""
     aqi_name: str = ""
     aqi_display: str = ""
-    pollutant_units: Dict[str, str] = Field(default_factory=dict)
-    pollutant_sub_indexes: Dict[str, str] = Field(default_factory=dict)
+    pollutant_units: dict[str, str] = Field(default_factory=dict)
+    pollutant_sub_indexes: dict[str, str] = Field(default_factory=dict)
     health_effect: str = ""
     sensitive_advice: str = ""
     category: str  # e.g., "Good", "Moderate"
     primary: str = ""
-    pm2p5: Optional[float] = None
-    pm10: Optional[float] = None
-    o3: Optional[float] = None
-    so2: Optional[float] = None
-    no2: Optional[float] = None
-    co: Optional[float] = None
+    pm2p5: (float) | None = None
+    pm10: (float) | None = None
+    o3: (float) | None = None
+    so2: (float) | None = None
+    no2: (float) | None = None
+    co: (float) | None = None
     description: str = ""
     source: WeatherProvider = "qweather"
-    field_sources: Dict[str, WeatherProvider] = Field(default_factory=dict)
+    field_sources: dict[str, WeatherProvider] = Field(default_factory=dict)
 
     @property
     def display_value(self) -> str:
@@ -192,13 +192,13 @@ class WarningAlert(BaseModel):
     text: str
     pub_time: datetime
     source: str = "Unknown"
-    status: Optional[str] = None
-    alert_id: Optional[str] = None
-    expire_time: Optional[datetime] = None
+    status: (str) | None = None
+    alert_id: (str) | None = None
+    expire_time: (datetime) | None = None
 
     @field_validator("level", mode="before")
     @classmethod
-    def normalize_level(cls, value: Any) -> str:
+    def normalize_level(cls, value: object) -> str:
         return normalize_warning_level(value)
 
 class LifeIndex(BaseModel):
@@ -207,8 +207,8 @@ class LifeIndex(BaseModel):
     name: str  # e.g., "运动指数"
     category: str # e.g., "适宜"
     text: str = ""
-    date: Optional[datetime] = None
-    value: Optional[str] = None
+    date: (datetime) | None = None
+    value: (str) | None = None
     source: WeatherProvider = "qweather"
 
 
@@ -221,11 +221,11 @@ class HistoricalDaySummary(BaseModel):
     LocationID-only, so this is a small snapshot rather than a full forecast.
     """
     date: datetime
-    temp_max: Optional[float] = None
-    temp_min: Optional[float] = None
-    humidity: Optional[int] = None
-    precip: Optional[float] = None
-    pressure: Optional[float] = None
+    temp_max: (float) | None = None
+    temp_min: (float) | None = None
+    humidity: (int) | None = None
+    precip: (float) | None = None
+    pressure: (float) | None = None
     source: WeatherProvider = "qweather"
 
 
@@ -233,9 +233,9 @@ class TideStation(BaseModel):
     """A tide station from GeoAPI POI lookup (type=TSTA)."""
     id: str
     name: str
-    lat: Optional[float] = None
-    lon: Optional[float] = None
-    distance_km: Optional[float] = None
+    lat: (float) | None = None
+    lon: (float) | None = None
+    distance_km: (float) | None = None
 
 
 class TideExtreme(BaseModel):
@@ -249,19 +249,19 @@ class TideForecast(BaseModel):
     """One day of tide data for one station."""
     station: TideStation
     date: datetime
-    extremes: List[TideExtreme] = Field(default_factory=list)
-    hourly: List[tuple] = Field(default_factory=list)  # (datetime, height_m)
+    extremes: list[TideExtreme] = Field(default_factory=list)
+    hourly: list[tuple[datetime, float]] = Field(default_factory=list)
     source: WeatherProvider = "qweather"
 
 
 class TyphoonWindRadius(BaseModel):
     """Wind-circle radius per quadrant, in km."""
-    ne: Optional[float] = None
-    se: Optional[float] = None
-    sw: Optional[float] = None
-    nw: Optional[float] = None
+    ne: (float) | None = None
+    se: (float) | None = None
+    sw: (float) | None = None
+    nw: (float) | None = None
 
-    def for_bearing(self, bearing: float) -> Optional[float]:
+    def for_bearing(self, bearing: float) -> (float) | None:
         """Radius in the quadrant a location falls into, measured from north."""
         quadrant = int((bearing % 360) // 90)
         return (self.ne, self.se, self.sw, self.nw)[quadrant]
@@ -269,18 +269,18 @@ class TyphoonWindRadius(BaseModel):
 
 class TyphoonPoint(BaseModel):
     """One observed or forecast position of a tropical cyclone."""
-    time: Optional[datetime] = None
+    time: (datetime) | None = None
     lat: float
     lon: float
     type: str = ""
-    pressure: Optional[float] = None
-    wind_speed: Optional[float] = None
-    move_dir: Optional[str] = None
-    move_speed: Optional[float] = None
+    pressure: (float) | None = None
+    wind_speed: (float) | None = None
+    move_dir: (str) | None = None
+    move_speed: (float) | None = None
     # 30/50/64 knots ≈ Beaufort 7 / 10 / 12 wind circles
-    radius30: Optional[TyphoonWindRadius] = None
-    radius50: Optional[TyphoonWindRadius] = None
-    radius64: Optional[TyphoonWindRadius] = None
+    radius30: (TyphoonWindRadius) | None = None
+    radius50: (TyphoonWindRadius) | None = None
+    radius64: (TyphoonWindRadius) | None = None
 
 
 class TropicalStorm(BaseModel):
@@ -290,9 +290,9 @@ class TropicalStorm(BaseModel):
     basin: str = ""
     year: str = ""
     is_active: bool = True
-    now: Optional[TyphoonPoint] = None
-    track: List[TyphoonPoint] = Field(default_factory=list)
-    forecast: List[TyphoonPoint] = Field(default_factory=list)
+    now: (TyphoonPoint) | None = None
+    track: list[TyphoonPoint] = Field(default_factory=list)
+    forecast: list[TyphoonPoint] = Field(default_factory=list)
 
     @property
     def display_name(self) -> str:
@@ -313,48 +313,48 @@ class WeatherData(BaseModel):
     
     # Realtime
     now_temp: float
-    now_feels_like: Optional[float] = None
+    now_feels_like: (float) | None = None
     now_text: str
     now_icon: str
     now_wind_dir: str = ""
     now_wind_scale: str = ""
-    now_wind_speed: Optional[float] = None
-    now_wind_direction_degrees: Optional[float] = None
-    now_humidity: Optional[int] = None
-    now_precip: Optional[float] = None
-    now_precip_kind: Optional[PrecipitationKind] = None
-    now_precip_source: Optional[WeatherProvider] = None
-    now_pressure: Optional[float] = None # hPa
-    now_vis: Optional[float] = None # km (New)
-    now_cloud: Optional[int] = None
-    now_radiation: Optional[float] = None
+    now_wind_speed: (float) | None = None
+    now_wind_direction_degrees: (float) | None = None
+    now_humidity: (int) | None = None
+    now_precip: (float) | None = None
+    now_precip_kind: (PrecipitationKind) | None = None
+    now_precip_source: (WeatherProvider) | None = None
+    now_pressure: (float) | None = None # hPa
+    now_vis: (float) | None = None # km (New)
+    now_cloud: (int) | None = None
+    now_radiation: (float) | None = None
     
     # Key Summary (The "Headline")
     summary: str = "" 
     
     # Air Quality
-    air_quality: Optional[AirQuality] = None
+    air_quality: (AirQuality) | None = None
     
     # Forecasts
-    minutely: List[MinutelyPrecipitation] = Field(default_factory=list)
-    hourly: List[HourlyForecast] = Field(default_factory=list)
-    daily: List[DailyForecast] = Field(default_factory=list)
+    minutely: list[MinutelyPrecipitation] = Field(default_factory=list)
+    hourly: list[HourlyForecast] = Field(default_factory=list)
+    daily: list[DailyForecast] = Field(default_factory=list)
     
     # Alerts
-    alerts: List[WarningAlert] = Field(default_factory=list)
+    alerts: list[WarningAlert] = Field(default_factory=list)
     
     # Indices
-    indices: List[LifeIndex] = Field(default_factory=list)
+    indices: list[LifeIndex] = Field(default_factory=list)
 
     # Observed summary for yesterday (Time Machine), for day-over-day context
-    yesterday: Optional[HistoricalDaySummary] = None
+    yesterday: (HistoricalDaySummary) | None = None
     # Nearby air-quality monitoring stations reported alongside current AQI
-    air_stations: List[str] = Field(default_factory=list)
+    air_stations: list[str] = Field(default_factory=list)
 
-    field_sources: Dict[str, WeatherProvider] = Field(default_factory=dict)
-    provider_summaries: Dict[WeatherProvider, str] = Field(default_factory=dict)
-    timezone: Optional[str] = None
-    attributions: List[str] = Field(default_factory=list)
+    field_sources: dict[str, WeatherProvider] = Field(default_factory=dict)
+    provider_summaries: dict[WeatherProvider, str] = Field(default_factory=dict)
+    timezone: (str) | None = None
+    attributions: list[str] = Field(default_factory=list)
 
     
     # Context
@@ -363,14 +363,31 @@ class WeatherData(BaseModel):
     @property
     def local_update_date(self) -> date:
         """Local calendar date carried by the provider update timestamp."""
+        if self.update_time.tzinfo is not None:
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+            from core.config import settings
+            try:
+                return self.update_time.astimezone(ZoneInfo(self.timezone or settings.timezone)).date()
+            except ZoneInfoNotFoundError:
+                pass
         return self.update_time.date()
+
+    @property
+    def local_today(self) -> date:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        from core.config import settings
+        try:
+            zone = ZoneInfo(self.timezone or settings.timezone)
+        except ZoneInfoNotFoundError:
+            zone = ZoneInfo(settings.timezone)
+        return datetime.now(zone).date()
 
     def get_daily_forecasts(
         self,
         *,
         start_day: int = 0,
-        limit: Optional[int] = None,
-    ) -> List[DailyForecast]:
+        limit: (int) | None = None,
+    ) -> list[DailyForecast]:
         """Return non-stale daily forecasts relative to the provider update date."""
         target_date = self.local_update_date + timedelta(days=max(0, start_day))
         forecasts = sorted(
@@ -381,12 +398,18 @@ class WeatherData(BaseModel):
             return forecasts
         return forecasts[:max(0, limit)]
 
-    def get_current_daily_forecast(self) -> Optional[DailyForecast]:
+    def get_daily_range(self, *, start_day: int = 0, limit: int = 15) -> list[DailyForecast]:
+        """An explicit query is a calendar range, never shifted to a later day."""
+        first = self.local_update_date + timedelta(days=start_day)
+        end = first + timedelta(days=max(0, limit))
+        return sorted((day for day in self.daily if first <= day.date.date() < end), key=lambda day: day.date)
+
+    def get_current_daily_forecast(self) -> (DailyForecast) | None:
         """Select today's forecast, or the first future forecast when today is absent."""
         forecasts = self.get_daily_forecasts(limit=1)
         return forecasts[0] if forecasts else None
 
-    def get_upcoming_hours(self, hours: int = 6) -> List[HourlyForecast]:
+    def get_upcoming_hours(self, hours: int = 6) -> list[HourlyForecast]:
         """Select forecast timestamps in [update_time, update_time + hours).
 
         Aware values compare by instant. Mixed naive/aware timestamps cannot
@@ -407,7 +430,7 @@ class WeatherData(BaseModel):
             return None, None
         return [m.time for m in self.minutely], [m.precip for m in self.minutely]
 
-    def get_hourly_temp_plot_data(self):
+    def get_hourly_temp_plot_data(self) -> tuple[list[datetime], list[float], list[str]]:
         """返回逐小时温度数据 (times, temps, icons)"""
         if not self.hourly:
             return [], [], []
@@ -416,7 +439,7 @@ class WeatherData(BaseModel):
         icons = [h.icon for h in self.hourly]
         return times, temps, icons
 
-    def get_hourly_feels_like_plot_data(self):
+    def get_hourly_feels_like_plot_data(self) -> tuple[list[datetime], list[float | None], list[bool]]:
         """返回逐小时体感温度和旧估算标记 (times, feels_like, estimated_flags)"""
         if not self.hourly:
             return [], [], []
@@ -425,7 +448,7 @@ class WeatherData(BaseModel):
         estimated_flags = [h.feels_like_estimated for h in self.hourly]
         return times, feels_like, estimated_flags
 
-    def get_daily_temp_plot_data(self):
+    def get_daily_temp_plot_data(self) -> tuple[list[datetime], list[float], list[float]]:
         """返回逐日最高/最低温度数据 (dates, max_temps, min_temps)"""
         forecasts = self.get_daily_forecasts()
         if not forecasts:
@@ -435,7 +458,7 @@ class WeatherData(BaseModel):
         min_temps = [d.temp_min for d in forecasts]
         return dates, max_temps, min_temps
 
-    def get_hourly_rain_plot_data(self):
+    def get_hourly_rain_plot_data(self) -> tuple[list[datetime], list[float], list[float]]:
         """返回逐小时降水概率和降水量 (times, pops, precips)"""
         if not self.hourly:
             return [], [], []

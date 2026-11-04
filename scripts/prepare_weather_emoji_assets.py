@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import httpx
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -37,18 +38,12 @@ OUT_DIR = ROOT / "data" / "weather_emoji_assets"
 SIZE = 100
 
 
-def _require_cairosvg():
+def _require_cairosvg() -> None:
     try:
-        import cairosvg  # type: ignore
-        from PIL import Image  # type: ignore
+        import cairosvg
+        _ = cairosvg.svg2png
     except ImportError as exc:
-        raise SystemExit(
-            "Missing cairosvg/Pillow. Install after confirmation:\n"
-            "  brew install cairo pkg-config\n"
-            "  uv pip install --python .venv/bin/python cairosvg\n"
-            f"(import error: {exc})"
-        ) from exc
-    return cairosvg, Image
+        raise SystemExit("Install optional assets dependencies with: uv sync --frozen --extra assets") from exc
 
 
 def colorize_svg(svg_bytes: bytes, color: str) -> bytes:
@@ -64,7 +59,8 @@ def colorize_svg(svg_bytes: bytes, color: str) -> bytes:
 
 
 def rasterise_svg(svg_bytes: bytes, *, color: str, size: int = SIZE) -> bytes:
-    cairosvg, Image = _require_cairosvg()
+    _require_cairosvg()
+    import cairosvg
     colored = colorize_svg(svg_bytes, color)
     png = cairosvg.svg2png(
         bytestring=colored,
@@ -97,14 +93,21 @@ def download_svg(client: httpx.Client, code: str, *, prefer_fill: bool) -> tuple
     raise RuntimeError(f"HTTP {last_status} for icon {code}")
 
 
+class Options(argparse.Namespace):
+    codes: str = ""
+    out: Path = OUT_DIR
+    outline: bool = False
+    skip_existing: bool = False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codes", default="", help="Comma-separated codes (default: UPLOAD_ICON_CODES)")
-    parser.add_argument("--out", type=Path, default=OUT_DIR)
-    parser.add_argument("--prefer-fill", action="store_true", default=True, help="Prefer *-fill.svg shapes")
-    parser.add_argument("--outline", action="store_true", help="Use outline SVG instead of fill")
-    parser.add_argument("--skip-existing", action="store_true")
-    args = parser.parse_args(argv)
+    _ = parser.add_argument("--codes", default="", help="Comma-separated codes (default: UPLOAD_ICON_CODES)")
+    _ = parser.add_argument("--out", type=Path, default=OUT_DIR)
+    _ = parser.add_argument("--prefer-fill", action="store_true", default=True, help="Prefer *-fill.svg shapes")
+    _ = parser.add_argument("--outline", action="store_true", help="Use outline SVG instead of fill")
+    _ = parser.add_argument("--skip-existing", action="store_true")
+    args = parser.parse_args(argv, namespace=Options())
     prefer_fill = not args.outline
 
     codes = (
@@ -135,8 +138,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 svg, name = download_svg(client, code, prefer_fill=prefer_fill)
                 png = rasterise_svg(svg, color=color)
-                dest.write_bytes(png)
-                numbered.write_bytes(png)
+                _ = dest.write_bytes(png)
+                _ = numbered.write_bytes(png)
                 order_lines.append(f"{index:02d} | {code} | {label} | {color} | {numbered.name} ({name})")
                 print(f"ok  {index:03d} {code} {label} {color} ← {name} ({len(png)} B)")
                 ok += 1
@@ -144,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAIL {index:03d} {code}: {exc}", file=sys.stderr)
                 fail += 1
 
-    (args.out / "ORDER.txt").write_text("\n".join(order_lines) + "\n", encoding="utf-8")
+    _ = (args.out / "ORDER.txt").write_text("\n".join(order_lines) + "\n", encoding="utf-8")
     # Human checklist
     checklist = ROOT / "data" / "weather_emoji_order.md"
     md = [
@@ -158,10 +161,10 @@ def main(argv: list[str] | None = None) -> int:
     for index, code in enumerate(codes, start=1):
         md.append(
             f"| {index} | `{code}` | {WEATHER_ICON_LABELS.get(code, code)} | "
-            f"{WEATHER_ICONS.get(code, '❓')} | `{color_for_icon_code(code)}` |"
+            + f"{WEATHER_ICONS.get(code, '❓')} | `{color_for_icon_code(code)}` |"
         )
     md.append("")
-    checklist.write_text("\n".join(md), encoding="utf-8")
+    _ = checklist.write_text("\n".join(md), encoding="utf-8")
     print(f"\ndone: {ok} written, {skip} skipped, {fail} failed → {args.out}")
     return 1 if fail else 0
 

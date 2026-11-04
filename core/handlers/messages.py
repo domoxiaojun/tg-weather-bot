@@ -1,13 +1,17 @@
+from core.contexts import BotContext
 import io
-from typing import Any, Optional
+
 
 from loguru import logger
-from telegram import InputFile, Update
+from telegram import InputFile, Update, Message, InlineKeyboardMarkup
+from typing import Unpack
+from domain.telegram_types import TextOptions, PhotoOptions
+from domain.payloads import ObjectMap
+from domain.models import WeatherData
 from telegram.constants import ChatType, ParseMode
-from telegram.ext import ContextTypes
 
 from services.chart_cache import PreparedChart, remember_chart_file_id
-from services.telegram_rich import FEATURE_EPHEMERAL, FEATURE_SEND, photo_block, rich
+from services.telegram_rich import FEATURE_EPHEMERAL, FEATURE_SEND, RichBlock, photo_block, rich
 from utils.formatter import format_weather_response
 from utils.rich_formatter import build_weather_blocks
 
@@ -16,9 +20,9 @@ _WEATHER_CHART_ATTACHMENT = "weather_chart"
 
 
 def _embed_weather_chart(
-    blocks: list,
-    chart: Optional[PreparedChart],
-) -> tuple[list, Optional[dict[str, InputFile]]]:
+    blocks: list[RichBlock],
+    chart: (PreparedChart) | None,
+) -> tuple[list[RichBlock], (dict[str, InputFile]) | None]:
     """Insert one chart block and prepare an optional multipart attachment."""
     if chart is None:
         return blocks, None
@@ -47,11 +51,11 @@ def _embed_weather_chart(
     ], attachments
 
 
-def _chat_id(update: Update):
+def _chat_id(update: Update) -> int | None:
     return update.effective_chat.id if update.effective_chat else None
 
 
-async def send_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs: Any):
+async def send_text(update: Update, context: BotContext, text: str, **kwargs: Unpack[TextOptions]) -> Message | None:
     """Send a message to the chat without replying to the original message."""
     chat_id = _chat_id(update)
     if chat_id is None:
@@ -59,7 +63,7 @@ async def send_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: st
     return await context.bot.send_message(chat_id=chat_id, text=text, **kwargs)
 
 
-async def send_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, photo: bytes | InputFile | str, **kwargs: Any):
+async def send_photo(update: Update, context: BotContext, photo: bytes | InputFile | str, **kwargs: Unpack[PhotoOptions]) -> Message | None:
     """Send a photo to the chat without replying to the original message."""
     chat_id = _chat_id(update)
     if chat_id is None:
@@ -73,10 +77,10 @@ async def send_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, photo: 
 
 async def send_personal_text(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
+    context: BotContext,
     text: str,
-    **kwargs: Any,
-):
+    **kwargs: Unpack[TextOptions],
+) -> Message | None:
     """Send a reply only the requesting user needs to see.
 
     In groups this becomes a Bot API 10.3 ephemeral message so personal
@@ -84,18 +88,18 @@ async def send_personal_text(
     everyone. Private chats and unsupported servers fall back to a normal send.
     """
     chat = update.effective_chat
-    user = getattr(update, "effective_user", None)
+    user = update.effective_user
     if chat is None:
         return None
 
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and user is not None:
-        callback_query = getattr(update, "callback_query", None)
+        callback_query = update.callback_query
         callback_query_id = callback_query.id if callback_query else None
         # Bot API 10.3 supports rich ephemeral messages. They keep the
         # private-in-group semantics while making subscription/help cards
         # easier to scan on mobile; plain ephemeral remains the fallback.
         if rich.supports(FEATURE_SEND) and kwargs.get("parse_mode") == ParseMode.HTML:
-            params = {"receiver_user_id": user.id}
+            params: ObjectMap = {"receiver_user_id": user.id}
             if callback_query_id:
                 params["callback_query_id"] = callback_query_id
             sent = await rich.send_rich(
@@ -118,16 +122,16 @@ async def send_personal_text(
 
 
 async def send_weather_view(
-    context: ContextTypes.DEFAULT_TYPE,
-    chat_id,
-    data,
+    context: BotContext,
+    chat_id: int | str,
+    data: WeatherData,
     *,
     view_type: str = "default",
-    days: Optional[int] = None,
+    days: (int) | None = None,
     start_day: int = 0,
-    reply_markup=None,
-    message_thread_id: Optional[int] = None,
-    chart: Optional[PreparedChart] = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    message_thread_id: (int) | None = None,
+    chart: (PreparedChart) | None = None,
 ):
     """Send a weather view as rich blocks, falling back to MarkdownV2 text."""
     if rich.supports(FEATURE_SEND):
@@ -161,17 +165,17 @@ async def send_weather_view(
 
 
 async def edit_weather_view(
-    context: ContextTypes.DEFAULT_TYPE,
-    data,
+    context: BotContext,
+    data: WeatherData,
     *,
-    chat_id=None,
-    message_id: Optional[int] = None,
-    inline_message_id: Optional[str] = None,
+    chat_id: int | str | None = None,
+    message_id: (int) | None = None,
+    inline_message_id: (str) | None = None,
     view_type: str = "default",
-    days: Optional[int] = None,
+    days: (int) | None = None,
     start_day: int = 0,
-    reply_markup=None,
-    chart: Optional[PreparedChart] = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    chart: (PreparedChart) | None = None,
 ) -> bool:
     """Edit a message to a weather view. Returns False if the caller must retry
     with the plain-text path (the rich attempt already fell back internally)."""

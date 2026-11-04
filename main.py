@@ -1,3 +1,11 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+from collections.abc import Callable
+
+if TYPE_CHECKING:
+    from loguru import Record
+
 import sys
 from datetime import timedelta, timezone
 
@@ -6,7 +14,8 @@ from loguru import logger
 try:
     import uvloop
 
-    uvloop.install()
+    install = cast(Callable[[], None], getattr(uvloop, "install"))
+    install()
 except ImportError:
     uvloop = None
 
@@ -19,17 +28,17 @@ from core.config import settings
 _CST = timezone(timedelta(hours=8), name="CST")
 
 
-def _stamp_cst(record):
+def _stamp_cst(record: Record) -> None:
     record["time"] = record["time"].astimezone(_CST)
 
 
 logger.remove()
-logger.configure(patcher=_stamp_cst)
-logger.add(sys.stderr, level=settings.log_level.upper())
+_ = logger.configure(patcher=_stamp_cst)
+_ = logger.add(sys.stderr, level=settings.log_level.upper())
 
 # File sink follows LOG_LEVEL too (owner decision 2026-07-27): one knob
 # controls both sinks instead of a hardcoded DEBUG black box.
-logger.add(
+_ = logger.add(
     "logs/weather_bot.log",
     rotation="10 MB",
     retention="10 days",

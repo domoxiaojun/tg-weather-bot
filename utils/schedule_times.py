@@ -1,9 +1,13 @@
 """Time-of-day parsing helpers shared by config validation and the scheduler."""
 from datetime import time as dtime
-from typing import Optional
 
 
-def parse_brief_time(value) -> Optional[tuple]:
+
+type ClockTime = tuple[int, int]
+type QuietWindow = tuple[ClockTime, ClockTime]
+
+
+def parse_brief_time(value: object) -> ClockTime | None:
     """Parse HH:MM; returns (hour, minute) or None."""
     if not isinstance(value, str):
         return None
@@ -17,7 +21,7 @@ def parse_brief_time(value) -> Optional[tuple]:
     return None
 
 
-def parse_quiet_hours(value) -> Optional[tuple]:
+def parse_quiet_hours(value: object) -> QuietWindow | None:
     """Parse "HH:MM-HH:MM" into (start, end) time tuples; None if unset/invalid.
 
     An empty string disables quiet hours. Start == end is rejected (would
@@ -35,7 +39,7 @@ def parse_quiet_hours(value) -> Optional[tuple]:
     return start, end
 
 
-def is_within_quiet_hours(now: dtime, window: tuple) -> bool:
+def is_within_quiet_hours(now: dtime, window: QuietWindow) -> bool:
     """Check a time against a quiet window; supports ranges crossing midnight."""
     (start_h, start_m), (end_h, end_m) = window
     start = dtime(start_h, start_m)

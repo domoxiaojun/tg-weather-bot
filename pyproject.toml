@@ -6,11 +6,30 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-# Runtime dependencies remain canonical in requirements.txt (Docker uses it directly).
+dependencies = [
+    "python-telegram-bot[all]==22.8",
+    "pydantic==2.13.4",
+    "pydantic-settings==2.14.2",
+    "httpx[http2,brotli]==0.28.1",
+    "matplotlib==3.11.1",
+    "pillow==12.3.0",
+    "redis==8.0.1",
+    "loguru==0.7.3",
+    "cryptography==49.0.0",
+    "python-dotenv==1.2.2",
+    "numpy==2.5.1",
+    "scipy==1.18.0",
+    "openai==2.48.0",
+    "uvloop==0.22.1 ; sys_platform != 'win32'",
+]
+
+[project.optional-dependencies]
+assets = ["cairosvg==2.9.0"]
 
 [dependency-groups]
 dev = [
-    "ruff>=0.8",
+    "ruff==0.16.0",
+    "basedpyright==1.40.2",
 ]
 
 [tool.ruff]
@@ -20,3 +39,11 @@ line-length = 120
 [tool.ruff.lint]
 # Project convention: check logic errors and syntax errors only.
 select = ["F", "E9"]
+
+[tool.basedpyright]
+include = ["main.py", "adapters", "core", "domain", "services", "utils", "scripts", "tests"]
+typeCheckingMode = "recommended"
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+stubPath = "typings"

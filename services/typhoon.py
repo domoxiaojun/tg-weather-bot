@@ -9,7 +9,7 @@ that report no radii.
 from dataclasses import dataclass
 from datetime import datetime
 from math import asin, atan2, cos, degrees, radians, sin, sqrt
-from typing import List, Optional
+
 
 from loguru import logger
 
@@ -63,8 +63,8 @@ class StormThreat:
     level: str          # 红色 / 橙色 / 黄色 / "" (watch only)
     wind_label: str     # e.g. "10级风圈"
     inside_circle: bool
-    closest_point: Optional[TyphoonPoint]
-    closest_time: Optional[datetime]
+    closest_point: (TyphoonPoint) | None
+    closest_time: (datetime) | None
 
     @property
     def key(self) -> str:
@@ -75,12 +75,12 @@ class StormThreat:
         return f"typhoon:{self.storm.id}:watch{bucket}"
 
 
-def _circle_hit(point: TyphoonPoint, lon: float, lat: float):
+def _circle_hit(point: TyphoonPoint, lon: float, lat: float) -> tuple[str, str, float] | None:
     """Innermost wind circle containing the location, if any."""
     gap = distance_km(point.lon, point.lat, lon, lat)
     heading = bearing_deg(point.lon, point.lat, lon, lat)
     for attribute, wind_label, level in WIND_CIRCLE_TIERS:
-        radius = getattr(point, attribute, None)
+        radius = {"radius64": point.radius64, "radius50": point.radius50, "radius30": point.radius30}[attribute]
         if radius is None:
             continue
         reach = radius.for_bearing(heading)
@@ -89,9 +89,9 @@ def _circle_hit(point: TyphoonPoint, lon: float, lat: float):
     return None
 
 
-def assess_storm(storm: TropicalStorm, lon: float, lat: float) -> Optional[StormThreat]:
+def assess_storm(storm: TropicalStorm, lon: float, lat: float) -> (StormThreat) | None:
     """Assess one storm against a location, or None when it is irrelevant."""
-    points: List[TyphoonPoint] = []
+    points: list[TyphoonPoint] = []
     if storm.now is not None:
         points.append(storm.now)
     points.extend(storm.forecast)
@@ -136,9 +136,9 @@ def assess_storm(storm: TropicalStorm, lon: float, lat: float) -> Optional[Storm
     )
 
 
-def assess_storms(storms: List[TropicalStorm], lon: float, lat: float) -> List[StormThreat]:
+def assess_storms(storms: list[TropicalStorm], lon: float, lat: float) -> list[StormThreat]:
     """Threatening storms, most severe first."""
-    threats = []
+    threats: list[StormThreat] = []
     for storm in storms:
         try:
             threat = assess_storm(storm, lon, lat)
@@ -153,7 +153,7 @@ def assess_storms(storms: List[TropicalStorm], lon: float, lat: float) -> List[S
     return threats
 
 
-def hours_until(point_time: Optional[datetime]) -> Optional[float]:
+def hours_until(point_time: (datetime) | None) -> (float) | None:
     """Hours from now to a forecast point, or None if it has no timestamp."""
     if point_time is None:
         return None

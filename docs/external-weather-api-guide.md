@@ -117,10 +117,10 @@ GET /healthz
 返回：
 
 ```json
-{"ok": true, "service": "weather-api"}
+{"ok": true, "service": "weather-api", "status": "ok"}
 ```
 
-它只表示 HTTP 服务正在监听，不代表和风天气、彩云天气或 LLM 一定可用。
+在 Bot 中运行时，它读取进程每 30 秒原子写入的 `data/health.json`。心跳超过 90 秒，或启用任务超过 `max(两倍调度间隔, 300秒)` 无进展时返回 HTTP 503 与 `ok=false`。供应商请求失败单独显示 `status="degraded"`，仍返回 200；详细任务时间及状态见本地健康快照。它不调用 Telegram `getMe`，不代表真实供应商或消息投递一定可用。
 
 ### 2. 天气数据 + 图片 + AI 总结（推荐）
 
@@ -185,9 +185,17 @@ curl --fail-with-body \
 {"report": {"available": false, "error": "report_unavailable", "text": null}}
 ```
 
-如果 AI 未配置、超时或供应商失败，`report.available` 都会是 `false`，并分别带有
-`report_unavailable`、`report_timeout` 或 `report_failed`。聊天 Agent 应该继续发送天气图片，
-而不是把整次请求判定为失败。
+`available/text/error` 结构保持不变。仅在供应商明确完成且清洗后的正文非空时返回 `available=true`；署名、标题和时间戳不能单独算作有效正文。失败时 `available=false`、`text=null`，错误分类如下：
+
+| error | 含义 |
+| --- | --- |
+| `report_unavailable` | 未配置可用 LLM，或服务正在关闭 |
+| `report_timeout` | 超过生成时限 |
+| `report_failed` | 供应商请求或生成失败 |
+| `report_empty` | 清洗后没有有效正文 |
+| `report_incomplete` | 输出截断、异常结束或流 EOF 前未收到完成事件 |
+
+以上失败结果不写入成功缓存，Telegram 和此 API 使用相同判定。外部聊天 Agent 可继续发送已获得的天气图片，并自行决定是否告知 AI 不可用。Bot 的定时简报遵循独立投递约定：失败时向原订阅聊天/话题汇报，送达后当天结束，不自动补普通天气或重新生成。
 
 ## 四、聊天 Agent 的调用函数
 

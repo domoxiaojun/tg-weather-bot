@@ -1,4 +1,6 @@
-from typing import Optional
+from typing import ClassVar, Literal
+from urllib.parse import urlsplit
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, field_validator, model_validator
 
@@ -10,7 +12,7 @@ class Settings(BaseSettings):
     Application Configuration using Pydantic Settings.
     Reads from environment variables and .env file.
     """
-    model_config = SettingsConfigDict(
+    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
         env_file=".env", 
         env_file_encoding="utf-8",
         extra="ignore",
@@ -19,26 +21,26 @@ class Settings(BaseSettings):
 
     # Bot
     bot_token: str = Field(..., description="Telegram Bot Token")
-    super_admin_id: Optional[int] = Field(None, description="Admin User ID for critical alerts")
+    super_admin_id: (int) | None = Field(default=None, description="Admin User ID for critical alerts")
     
     # Weather APIs
     # Either an API key or a full JWT credential set must be present; the
     # model validator below enforces that.
-    qweather_api_key: Optional[str] = Field(None, description="HeFeng Weather API Key")
+    qweather_api_key: (str) | None = Field(default=None, description="HeFeng Weather API Key")
     qweather_auth_mode: str = Field(
-        "auto",
+        default="auto",
         description="QWeather auth: 'auto' (JWT when configured, else API key), 'jwt', or 'api_key'",
     )
-    qweather_jwt_private_key: Optional[str] = Field(
-        None, description="Ed25519 private key (PKCS8 PEM); \\n escapes are accepted"
+    qweather_jwt_private_key: (str) | None = Field(
+        default=None, description="Ed25519 private key (PKCS8 PEM); \\n escapes are accepted"
     )
-    qweather_jwt_private_key_file: Optional[str] = Field(
-        None, description="Path to the Ed25519 private key PEM file"
+    qweather_jwt_private_key_file: (str) | None = Field(
+        default=None, description="Path to the Ed25519 private key PEM file"
     )
-    qweather_jwt_kid: Optional[str] = Field(None, description="QWeather credential ID (JWT 'kid')")
-    qweather_jwt_sub: Optional[str] = Field(None, description="QWeather project ID (JWT 'sub')")
+    qweather_jwt_kid: (str) | None = Field(default=None, description="QWeather credential ID (JWT 'kid')")
+    qweather_jwt_sub: (str) | None = Field(default=None, description="QWeather project ID (JWT 'sub')")
     qweather_jwt_ttl_seconds: int = Field(
-        900, description="JWT lifetime in seconds; QWeather allows at most 86400"
+        default=900, description="JWT lifetime in seconds; QWeather allows at most 86400"
     )
 
     @field_validator("qweather_auth_mode")
@@ -67,34 +69,34 @@ class Settings(BaseSettings):
         if self.qweather_auth_mode == "jwt" and not has_jwt:
             raise ValueError(
                 "qweather_auth_mode=jwt requires qweather_jwt_private_key (or _file), "
-                "qweather_jwt_kid and qweather_jwt_sub"
+                + "qweather_jwt_kid and qweather_jwt_sub"
             )
         if self.qweather_auth_mode == "api_key" and not self.qweather_api_key:
             raise ValueError("qweather_auth_mode=api_key requires qweather_api_key")
         if not self.qweather_api_key and not has_jwt:
             raise ValueError(
                 "QWeather needs credentials: set QWEATHER_API_KEY, or the JWT trio "
-                "QWEATHER_JWT_PRIVATE_KEY/_FILE + QWEATHER_JWT_KID + QWEATHER_JWT_SUB"
+                + "QWEATHER_JWT_PRIVATE_KEY/_FILE + QWEATHER_JWT_KID + QWEATHER_JWT_SUB"
             )
         return self
-    qweather_api_host: str = Field("https://api.qweather.com", description="QWeather API root host")
-    qweather_daily_days: str = Field("15d", description="QWeather daily forecast range: 3d, 7d, 10d, 15d, 30d")
-    qweather_hourly_hours: str = Field("72h", description="QWeather hourly forecast range: 24h, 72h, 168h")
+    qweather_api_host: str = Field(default="https://api.qweather.com", description="QWeather API root host")
+    qweather_daily_days: str = Field(default="15d", description="QWeather daily forecast range: 3d, 7d, 10d, 15d, 30d")
+    qweather_hourly_hours: str = Field(default="72h", description="QWeather hourly forecast range: 24h, 72h, 168h")
     # All 16 Chinese life indices: the renderers already group every type and
     # QWeather is free, so requesting a subset only hid data from users.
     qweather_indices_types: str = Field(
-        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16",
+        default="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16",
         description="QWeather life index type ids (China supports 1-16)",
     )
-    qweather_enable_minutely: bool = Field(True, description="Enable QWeather minutely precipitation")
-    qweather_indices_days: str = Field("3d", description="QWeather life index range: 1d or 3d")
+    qweather_enable_minutely: bool = Field(default=True, description="Enable QWeather minutely precipitation")
+    qweather_indices_days: str = Field(default="3d", description="QWeather life index range: 1d or 3d")
     # Also acts as the kill switch: a very large value keeps every request on
     # city weather, so a separate enable flag would be redundant.
     grid_weather_distance_km: float = Field(
-        15.0,
+        default=15.0,
         description="Switch to grid weather when the geocoded city is farther than this from the requested coordinates; set very large to always use city weather",
     )
-    enable_tide: bool = Field(True, description="Enable /tide (GeoAPI POI type=TSTA + /v7/ocean/tide)")
+    enable_tide: bool = Field(default=True, description="Enable /tide (GeoAPI POI type=TSTA + /v7/ocean/tide)")
 
     @field_validator("qweather_indices_days")
     @classmethod
@@ -110,98 +112,98 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("grid_weather_distance_km must be greater than 0")
         return value
-    caiyun_api_token: Optional[str] = Field(None, description="Caiyun Weather API Token")
-    caiyun_cache_ttl_seconds: int = Field(3600, description="Caiyun successful response cache TTL")
-    caiyun_failure_cooldown_seconds: int = Field(60, description="Caiyun temporary failure cooldown")
-    caiyun_hourly_steps: int = Field(72, description="Caiyun hourly forecast steps")
-    caiyun_daily_steps: int = Field(15, description="Caiyun daily forecast steps")
+    caiyun_api_token: (str) | None = Field(default=None, description="Caiyun Weather API Token")
+    caiyun_cache_ttl_seconds: int = Field(default=3600, description="Caiyun successful response cache TTL")
+    caiyun_failure_cooldown_seconds: int = Field(default=60, description="Caiyun temporary failure cooldown")
+    caiyun_hourly_steps: int = Field(default=72, description="Caiyun hourly forecast steps")
+    caiyun_daily_steps: int = Field(default=15, description="Caiyun daily forecast steps")
 
     
     # Infrastructure
-    redis_url: str = Field("redis://localhost:6379/0", description="Redis Connection URL")
+    redis_url: str = Field(default="redis://localhost:6379/0", description="Redis Connection URL")
 
     # Internal HTTP API for a separate chat/agent bot.  It is disabled by
     # default and binds to loopback so enabling it does not accidentally
     # publish the weather provider or LLM credentials to the public internet.
-    weather_api_enabled: bool = Field(False, description="Enable the token-protected internal weather API")
-    weather_api_host: str = Field("127.0.0.1", description="Internal weather API bind address")
-    weather_api_port: int = Field(8080, description="Internal weather API listen port")
-    weather_api_token: Optional[str] = Field(None, description="Bearer token for internal weather API callers")
-    weather_api_timeout_seconds: float = Field(45.0, description="Maximum wall-clock time for one internal weather API request")
-    weather_api_max_concurrency: int = Field(4, description="Maximum concurrent internal weather API requests")
+    weather_api_enabled: bool = Field(default=False, description="Enable the token-protected internal weather API")
+    weather_api_host: str = Field(default="127.0.0.1", description="Internal weather API bind address")
+    weather_api_port: int = Field(default=8080, description="Internal weather API listen port")
+    weather_api_token: (str) | None = Field(default=None, description="Bearer token for internal weather API callers")
+    weather_api_timeout_seconds: float = Field(default=45.0, description="Maximum wall-clock time for one internal weather API request")
+    weather_api_max_concurrency: int = Field(default=4, description="Maximum concurrent internal weather API requests")
     
     # Logging
-    log_level: str = Field("INFO", description="Logging Level")
+    log_level: str = Field(default="INFO", description="Logging Level")
     
     # Feature Flags
-    enable_caiyun_api: bool = Field(False, description="Enable Caiyun as an optional rain enhancement source")
-    enable_caiyun_minutely: bool = Field(False, description="Deprecated alias for ENABLE_CAIYUN_API")
+    enable_caiyun_api: bool = Field(default=False, description="Enable Caiyun as an optional rain enhancement source")
+    enable_caiyun_minutely: bool = Field(default=False, description="Deprecated alias for ENABLE_CAIYUN_API")
     enable_weather_plots: bool = True
-    enable_rain_alerts: bool = Field(True, description="Enable scheduled rain alert checks")
-    enable_daily_brief: bool = Field(True, description="Enable scheduled daily brief pushes")
+    enable_rain_alerts: bool = Field(default=True, description="Enable scheduled rain alert checks")
+    enable_daily_brief: bool = Field(default=True, description="Enable scheduled daily brief pushes")
     enable_rich_messages: bool = Field(
-        True,
+        default=True,
         description="Use Bot API 10.1/10.2 rich messages (tables, collapsible details); falls back to MarkdownV2/HTML automatically",
     )
     enable_ephemeral_messages: bool = Field(
-        True,
+        default=True,
         description="Use Bot API 10.2 ephemeral messages for personal replies in group chats",
     )
     enable_rich_report_streaming: bool = Field(
-        True,
+        default=True,
         description="Stream AI reports with sendRichMessageDraft in private chats (native animated preview)",
     )
     enable_guest_mode: bool = Field(
-        True,
+        default=True,
         description=(
             "Handle Telegram Guest Mode summons with answerGuestQuery; "
-            "the bot must also be enabled under BotFather MiniApp > Guest Mode"
+            + "the bot must also be enabled under BotFather MiniApp > Guest Mode"
         ),
     )
     enable_custom_weather_emoji: bool = Field(
-        True,
+        default=True,
         description=(
             "Render QWeather icon codes as Telegram custom emoji when a map "
-            "file is present; falls back to Unicode emoji. Lookup order: "
-            "WEATHER_CUSTOM_EMOJI_MAP_PATH, data/weather_custom_emoji.json, "
-            "resources/weather_custom_emoji.json (bundled). Bot owner needs "
-            "Premium for private/group/supergroup (Bot API 9.4)."
+            + "file is present; falls back to Unicode emoji. Lookup order: "
+            + "WEATHER_CUSTOM_EMOJI_MAP_PATH, data/weather_custom_emoji.json, "
+            + "resources/weather_custom_emoji.json (bundled). Bot owner needs "
+            + "Premium for private/group/supergroup (Bot API 9.4)."
         ),
     )
     weather_custom_emoji_map_path: str = Field(
-        "data/weather_custom_emoji.json",
+        default="data/weather_custom_emoji.json",
         description=(
             "Preferred JSON map of QWeather icon code → custom_emoji_id "
-            "(relative paths are resolved from the project root). If missing, "
-            "falls back to resources/weather_custom_emoji.json shipped in the image."
+            + "(relative paths are resolved from the project root). If missing, "
+            + "falls back to resources/weather_custom_emoji.json shipped in the image."
         ),
     )
 
     # Scheduling
-    timezone: str = Field("Asia/Shanghai", description="Timezone for scheduled pushes (daily brief)")
-    rain_alert_cooldown_hours: float = Field(4.0, description="Minimum hours between rain alerts per chat+location")
+    timezone: str = Field(default="Asia/Shanghai", description="Timezone for scheduled pushes (daily brief)")
+    rain_alert_cooldown_hours: float = Field(default=4.0, description="Minimum hours between rain alerts per chat+location")
     rain_alert_quiet_hours: str = Field(
-        "23:00-07:00",
+        default="23:00-07:00",
         description="Quiet window (HH:MM-HH:MM in TIMEZONE) during which rain checks pause; empty disables",
     )
-    max_subscriptions_per_chat: int = Field(3, description="Max subscribed cities per chat per subscription type")
-    rain_check_interval_minutes: int = Field(30, description="Minutes between scheduled rain checks")
+    max_subscriptions_per_chat: int = Field(default=3, description="Max subscribed cities per chat per subscription type")
+    rain_check_interval_minutes: int = Field(default=30, description="Minutes between scheduled rain checks")
     # Trace precipitation used to trigger the same alert as a downpour. Values
     # are mm/h after normalising each source's unit (see rate_mm_per_hour).
     # Reference: 小雨 <2.5 · 中雨 2.5-8 · 大雨 8-16 · 暴雨 >=16 mm/h
     rain_alert_min_rate_mm_h: float = Field(
-        1.0,
+        default=1.0,
         description=(
             "Rate (mm/h) below which rain is treated as trace for the default "
-            "'一般降雨' level. The other two per-subscription levels are fixed: "
-            "'全部降雨' is 0 and '仅大雨' is 8."
+            + "'一般降雨' level. The other two per-subscription levels are fixed: "
+            + "'全部降雨' is 0 and '仅大雨' is 8."
         ),
     )
     rain_alert_min_pop_pct: float = Field(
-        60.0,
+        default=60.0,
         description=(
             "Probability (%) high enough to alert on its own even without a "
-            "forecast amount; 101 disables that channel. '仅大雨' never uses it."
+            + "forecast amount; 101 disables that channel. '仅大雨' never uses it."
         ),
     )
 
@@ -218,35 +220,35 @@ class Settings(BaseSettings):
         if not 0 <= value <= 101:
             raise ValueError("rain_alert_min_pop_pct must be between 0 and 101 (101 disables probability-only alerts)")
         return value
-    enable_alert_push: bool = Field(True, description="Push official weather warnings to rain-alert subscribers")
-    alert_check_interval_minutes: int = Field(10, description="Minutes between official warning / derived event checks")
+    enable_alert_push: bool = Field(default=True, description="Push official weather warnings to rain-alert subscribers")
+    alert_check_interval_minutes: int = Field(default=10, description="Minutes between official warning / derived event checks")
     alert_quiet_hours_exempt_levels: str = Field(
-        "红色,橙色",
+        default="红色,橙色",
         description="Warning levels that ignore quiet hours (life-safety); comma separated, empty means none",
     )
     enable_typhoon_alerts: bool = Field(
-        True,
+        default=True,
         description="Push tropical cyclone alerts to rain-alert subscribers (QWeather supports basin NP only)",
     )
-    typhoon_basin: str = Field("NP", description="Tropical cyclone basin; QWeather currently only supports NP")
+    typhoon_basin: str = Field(default="NP", description="Tropical cyclone basin; QWeather currently only supports NP")
     typhoon_watch_distance_km: float = Field(
-        500.0,
+        default=500.0,
         description="Distance at which a storm with no reported wind circles still triggers a watch notice",
     )
     enable_derived_event_alerts: bool = Field(
-        True,
+        default=True,
         description="Also alert on derived events: air quality deterioration, extreme temperature, strong wind",
     )
-    aqi_alert_threshold: int = Field(150, description="AQI at or above which an air-quality alert fires")
-    high_temp_alert_threshold: float = Field(35.0, description="Daily high (°C) at or above which a heat alert fires")
-    low_temp_alert_threshold: float = Field(-5.0, description="Daily low (°C) at or below which a cold alert fires")
-    wind_alert_scale_threshold: int = Field(6, description="Wind scale at or above which a wind alert fires")
+    aqi_alert_threshold: int = Field(default=150, description="AQI at or above which an air-quality alert fires")
+    high_temp_alert_threshold: float = Field(default=35.0, description="Daily high (°C) at or above which a heat alert fires")
+    low_temp_alert_threshold: float = Field(default=-5.0, description="Daily low (°C) at or below which a cold alert fires")
+    wind_alert_scale_threshold: int = Field(default=6, description="Wind scale at or above which a wind alert fires")
     daily_brief_catchup_hours: float = Field(
-        2.0,
+        default=2.0,
         description="Send a missed daily brief if the bot comes back within this window; 0 disables catch-up",
     )
-    enable_rate_limiter: bool = Field(True, description="Use PTB's AIORateLimiter to respect Telegram flood limits")
-    persistence_backup_count: int = Field(3, description="Rotated copies of the persistence file kept at startup; 0 disables")
+    enable_rate_limiter: bool = Field(default=True, description="Use PTB's AIORateLimiter to respect Telegram flood limits")
+    persistence_backup_count: int = Field(default=3, description="Rotated copies of the persistence file kept at startup; 0 disables")
 
     @field_validator("typhoon_watch_distance_km")
     @classmethod
@@ -296,7 +298,7 @@ class Settings(BaseSettings):
 
     @field_validator("rain_alert_quiet_hours", mode="before")
     @classmethod
-    def validate_rain_alert_quiet_hours(cls, value):
+    def validate_rain_alert_quiet_hours(cls, value: object) -> object:
         if value is None:
             return ""
         if isinstance(value, str):
@@ -317,29 +319,29 @@ class Settings(BaseSettings):
         return value
 
     # LLM Service
-    llm_provider: str = Field("openai", description="LLM Provider: 'openai' or 'gemini'")
-    llm_model: Optional[str] = Field(None, description="Legacy fallback model name")
-    openai_api_key: Optional[str] = Field(None, description="OpenAI API Key")
-    openai_api_base: Optional[str] = Field(None, description="OpenAI API Base URL")
-    openai_model: Optional[str] = Field(None, description="OpenAI model name")
-    openai_api_mode: str = Field("responses", description="OpenAI API mode: 'responses' or 'chat_completions'")
-    openai_reasoning_effort: str = Field("medium", description="OpenAI reasoning effort")
-    openai_verbosity: str = Field("medium", description="OpenAI response verbosity")
-    openai_temperature: Optional[float] = Field(None, description="Optional OpenAI temperature")
-    openai_timeout_seconds: float = Field(60.0, description="OpenAI HTTP request timeout in seconds")
-    openai_max_output_tokens: Optional[int] = Field(None, description="Optional OpenAI max output tokens for weather reports; empty = provider default")
-    gemini_api_key: Optional[str] = Field(None, description="Google Gemini API Key")
-    gemini_api_base: Optional[str] = Field(None, description="Google Gemini API Base URL")
-    gemini_model: Optional[str] = Field(None, description="Google Gemini model name")
-    gemini_timeout_seconds: float = Field(60.0, description="Gemini HTTP request timeout in seconds")
-    llm_report_timeout_seconds: float = Field(60.0, description="AI weather report generation timeout in seconds")
-    llm_streaming: bool = Field(True, description="Stream AI reports and progressively edit the Telegram message")
+    llm_provider: str = Field(default="openai", description="LLM Provider: 'openai' or 'gemini'")
+    llm_model: (str) | None = Field(default=None, description="Legacy fallback model name")
+    openai_api_key: (str) | None = Field(default=None, description="OpenAI API Key")
+    openai_api_base: (str) | None = Field(default=None, description="OpenAI API Base URL")
+    openai_model: (str) | None = Field(default=None, description="OpenAI model name")
+    openai_api_mode: str = Field(default="responses", description="OpenAI API mode: 'responses' or 'chat_completions'")
+    openai_reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] = Field(default="medium", description="OpenAI reasoning effort")
+    openai_verbosity: Literal["low", "medium", "high"] = Field(default="medium", description="OpenAI response verbosity")
+    openai_temperature: (float) | None = Field(default=None, description="Optional OpenAI temperature")
+    openai_timeout_seconds: float = Field(default=60.0, description="OpenAI HTTP request timeout in seconds")
+    openai_max_output_tokens: (int) | None = Field(default=None, description="Optional OpenAI max output tokens for weather reports; empty = provider default")
+    gemini_api_key: (str) | None = Field(default=None, description="Google Gemini API Key")
+    gemini_api_base: (str) | None = Field(default=None, description="Google Gemini API Base URL")
+    gemini_model: (str) | None = Field(default=None, description="Google Gemini model name")
+    gemini_timeout_seconds: float = Field(default=60.0, description="Gemini HTTP request timeout in seconds")
+    llm_report_timeout_seconds: float = Field(default=60.0, description="AI weather report generation timeout in seconds")
+    llm_streaming: bool = Field(default=True, description="Stream AI reports and progressively edit the Telegram message")
     llm_report_cache_ttl_seconds: int = Field(
-        14400,
+        default=14400,
         description="AI weather report cache TTL in seconds; 0 disables the cache",
     )
-    llm_weather_report_prompt: Optional[str] = Field(None, description="Custom system prompt for AI weather reports")
-    llm_weather_report_prompt_file: Optional[str] = Field(None, description="Path to a custom AI weather report prompt file")
+    llm_weather_report_prompt: (str) | None = Field(default=None, description="Custom system prompt for AI weather reports")
+    llm_weather_report_prompt_file: (str) | None = Field(default=None, description="Path to a custom AI weather report prompt file")
 
     @field_validator(
         "llm_model",
@@ -351,12 +353,11 @@ class Settings(BaseSettings):
         "gemini_api_base",
         "llm_weather_report_prompt_file",
         "webhook_url",
-        "webhook_secret",
         "weather_api_token",
         mode="before",
     )
     @classmethod
-    def normalize_optional_string(cls, value):
+    def normalize_optional_string(cls, value: object) -> object:
         if isinstance(value, str):
             value = value.strip()
             return value or None
@@ -364,7 +365,7 @@ class Settings(BaseSettings):
 
     @field_validator("bot_token", mode="before")
     @classmethod
-    def validate_required_non_empty_string(cls, value):
+    def validate_required_non_empty_string(cls, value: object) -> object:
         if isinstance(value, str):
             value = value.strip()
         if not value:
@@ -380,7 +381,7 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def normalize_optional_credential(cls, value):
+    def normalize_optional_credential(cls, value: object) -> object:
         """Blank credentials mean "not configured", not "empty string"."""
         if isinstance(value, str):
             value = value.strip()
@@ -389,7 +390,7 @@ class Settings(BaseSettings):
 
     @field_validator("llm_weather_report_prompt", mode="before")
     @classmethod
-    def normalize_optional_prompt(cls, value):
+    def normalize_optional_prompt(cls, value: object) -> object:
         if isinstance(value, str):
             value = value.strip()
             if not value:
@@ -399,14 +400,14 @@ class Settings(BaseSettings):
 
     @field_validator("openai_temperature", mode="before")
     @classmethod
-    def normalize_optional_temperature(cls, value):
+    def normalize_optional_temperature(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
     @field_validator("openai_max_output_tokens", mode="before")
     @classmethod
-    def normalize_optional_int(cls, value):
+    def normalize_optional_int(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
@@ -424,7 +425,7 @@ class Settings(BaseSettings):
 
     @field_validator("caiyun_api_token", mode="before")
     @classmethod
-    def normalize_optional_token(cls, value):
+    def normalize_optional_token(cls, value: object) -> object:
         if isinstance(value, str):
             value = value.strip()
             return value or None
@@ -567,7 +568,7 @@ class Settings(BaseSettings):
         from zoneinfo import ZoneInfo
 
         try:
-            ZoneInfo(value)
+            _ = ZoneInfo(value)
         except Exception as e:
             raise ValueError(f"invalid timezone: {value}") from e
         return value
@@ -587,17 +588,40 @@ class Settings(BaseSettings):
 
     @field_validator("openai_max_output_tokens")
     @classmethod
-    def validate_openai_max_output_tokens(cls, value: Optional[int]) -> Optional[int]:
+    def validate_openai_max_output_tokens(cls, value: (int) | None) -> (int) | None:
         if value is not None and value <= 0:
             raise ValueError("openai_max_output_tokens must be greater than 0")
         return value
 
     # Webhook Configuration
-    bot_mode: str = Field("polling", description="Bot运行模式: 'polling' 或 'webhook'")
-    webhook_url: Optional[str] = Field(None, description="Webhook URL (e.g. https://yourdomain.com)")
-    webhook_port: int = Field(8443, description="Webhook 监听端口")
-    webhook_path: str = Field("/webhook", description="Webhook 路径")
-    webhook_secret: Optional[str] = Field(None, description="Webhook Secret Token (可选，增强安全性)")
+    bot_mode: str = Field(default="polling", description="Bot运行模式: 'polling' 或 'webhook'")
+    webhook_url: (str) | None = Field(default=None, description="Webhook URL (e.g. https://yourdomain.com)")
+    webhook_port: int = Field(default=8443, description="Webhook 监听端口")
+    webhook_path: str = Field(default="/webhook", description="Webhook 路径")
+    webhook_secret: (str) | None = Field(default=None, description="Webhook 必填 Secret：1–256 个英文字母、数字、_ 或 -")
+
+    @model_validator(mode="after")
+    def require_webhook_secret(self):
+        if self.bot_mode == "webhook":
+            import re
+
+            if not self.webhook_url:
+                raise ValueError("WEBHOOK_URL is required when BOT_MODE=webhook")
+            try:
+                url = urlsplit(self.webhook_url)
+                valid_url = (
+                    url.scheme == "https" and bool(url.hostname) and not url.username
+                    and not url.password and not url.query and not url.fragment
+                    and not any(char.isspace() for char in self.webhook_url)
+                    and (url.port is None or 1 <= url.port <= 65535)
+                )
+            except ValueError:
+                valid_url = False
+            if not valid_url:
+                raise ValueError("WEBHOOK_URL must be a valid HTTPS URL without credentials, query or fragment")
+            if not self.webhook_secret or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", self.webhook_secret):
+                raise ValueError("WEBHOOK_SECRET must contain 1-256 ASCII letters, digits, underscores or hyphens in webhook mode")
+        return self
 
     @field_validator("bot_mode")
     @classmethod
@@ -623,4 +647,8 @@ class Settings(BaseSettings):
             raise ValueError("webhook_port must be between 1 and 65535")
         return value
 
-settings = Settings()
+# BaseSettings resolves required fields from the environment and .env at runtime.
+from collections.abc import Callable
+from typing import cast
+
+settings = cast(Callable[[], Settings], Settings)()

@@ -1,6 +1,8 @@
 """Custom weather emoji resolution (no network)."""
 
 from __future__ import annotations
+from typing import override
+from domain.payloads import as_object, as_list, decode_json, text_value
 
 import os
 import tempfile
@@ -9,8 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 # Settings require credentials at import time.
-os.environ.setdefault("BOT_TOKEN", "0000000000:TEST_TOKEN_FOR_UNITTESTS")
-os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
+_ = os.environ.setdefault("BOT_TOKEN", "0000000000:TEST_TOKEN_FOR_UNITTESTS")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from services.telegram_rich import custom_emoji  # noqa: E402
 from utils import weather_icons as wi  # noqa: E402
@@ -30,6 +32,7 @@ from datetime import datetime, timezone  # noqa: E402
 
 
 class WeatherCustomEmojiTests(unittest.TestCase):
+    @override
     def tearDown(self) -> None:
         set_custom_emoji_map_for_tests(None)
         wi.reload_custom_emoji_map()
@@ -61,8 +64,8 @@ class WeatherCustomEmojiTests(unittest.TestCase):
         self.assertEqual(ui_icon_code("night"), "150")
         self.assertEqual(moon_phase_code("盈凸月"), "803")
         label = ui_label_rich("day", "日间")
-        self.assertEqual(label[0]["type"], "custom_emoji")
-        self.assertEqual(label[0]["custom_emoji_id"], "111")
+        self.assertEqual(as_object(label[0])["type"], "custom_emoji")
+        self.assertEqual(as_object(label[0])["custom_emoji_id"], "111")
         self.assertEqual(label[1], " 日间")
 
     def test_legacy_emoji_passthrough(self) -> None:
@@ -123,17 +126,17 @@ class WeatherCustomEmojiTests(unittest.TestCase):
         set_custom_emoji_map_for_tests(None)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "map.json"
-            path.write_text('{"icons": {"104": "9999"}}', encoding="utf-8")
+            _ = path.write_text('{"icons": {"104": "9999"}}', encoding="utf-8")
             with mock.patch.object(wi, "resolve_custom_emoji_map_path", return_value=path):
                 wi.reload_custom_emoji_map()
-                self.assertEqual(weather_icon_rich("104")["custom_emoji_id"], "9999")
+                self.assertEqual(as_object(weather_icon_rich("104"))["custom_emoji_id"], "9999")
 
     def test_bundled_resources_map_exists(self) -> None:
         """Image ships resources/ so docker ./data mounts cannot erase the map."""
         bundled = Path(__file__).resolve().parents[1] / "resources" / "weather_custom_emoji.json"
         self.assertTrue(bundled.is_file(), msg=f"missing {bundled}")
-        data = __import__("json").loads(bundled.read_text(encoding="utf-8"))
-        self.assertIn("100", data.get("icons") or data)
+        data = as_object(decode_json(bundled.read_text(encoding="utf-8")))
+        self.assertIn("100", as_object(data.get("icons")) or data)
 
     def test_header_uses_rich_icon(self) -> None:
         set_custom_emoji_map_for_tests({"101": "555"})
@@ -147,11 +150,11 @@ class WeatherCustomEmojiTests(unittest.TestCase):
             now_icon="101",
         )
         blocks = build_header(data)
-        title = blocks[0]["text"]
+        title = as_list(blocks[0]["text"])
         self.assertIsInstance(title, list)
-        self.assertEqual(title[0]["type"], "custom_emoji")
-        self.assertEqual(title[0]["custom_emoji_id"], "555")
-        self.assertIn("测试", title[2] if len(title) > 2 else title[1])
+        self.assertEqual(as_object(title[0])["type"], "custom_emoji")
+        self.assertEqual(as_object(title[0])["custom_emoji_id"], "555")
+        self.assertIn("测试", text_value(title[2] if len(title) > 2 else title[1]))
 
     def test_custom_emoji_helper(self) -> None:
         self.assertEqual(
@@ -181,11 +184,11 @@ class WeatherCustomEmojiTests(unittest.TestCase):
 
         emoji_seq = re.compile(
             r"(?:"
-            r"[\U0001F1E6-\U0001F1FF]{2}"
-            r"|[\U0001F300-\U0001FAFF\u2600-\u27BF]"
-            r"(?:\uFE0F)?"
-            r"(?:\u200D[\U0001F300-\U0001FAFF\u2600-\u27BF](?:\uFE0F)?)*"
-            r")"
+            + r"[\U0001F1E6-\U0001F1FF]{2}"
+            + r"|[\U0001F300-\U0001FAFF\u2600-\u27BF]"
+            + r"(?:\uFE0F)?"
+            + r"(?:\u200D[\U0001F300-\U0001FAFF\u2600-\u27BF](?:\uFE0F)?)*"
+            + r")"
         )
         for code, em in WEATHER_ICONS.items():
             seqs = emoji_seq.findall(em)
@@ -196,27 +199,21 @@ class WeatherCustomEmojiTests(unittest.TestCase):
             )
 
     def test_import_mdv2_by_order(self) -> None:
-        import importlib.util
+        from scripts.import_weather_emoji_md import extract_ids, build_map
         from utils.weather_icons import UPLOAD_ICON_CODES
-
-        path = Path(__file__).resolve().parents[1] / "scripts" / "import_weather_emoji_md.py"
-        spec = importlib.util.spec_from_file_location("import_weather_emoji_md", path)
-        mod = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        spec.loader.exec_module(mod)
 
         sample = (
             "![☀️](tg://emoji?id=1111111111111111111)"
-            "![🌤️](tg://emoji?id=2222222222222222222)"
+            + "![🌤️](tg://emoji?id=2222222222222222222)"
         )
-        ids = mod.extract_ids(sample)
+        ids = extract_ids(sample)
         self.assertEqual(ids, ["1111111111111111111", "2222222222222222222"])
         padded = ids + [str(3000 + i) for i in range(len(UPLOAD_ICON_CODES) - 2)]
-        mapping = mod.build_map(padded)
+        mapping = build_map(padded)
         self.assertEqual(mapping["100"], "1111111111111111111")
         self.assertEqual(mapping["101"], "2222222222222222222")
         self.assertEqual(len(mapping), len(UPLOAD_ICON_CODES))
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()

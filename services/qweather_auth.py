@@ -14,12 +14,13 @@ Signing needs ``cryptography``, which already ships with
 python-telegram-bot[all]; it is declared explicitly in requirements because
 this module depends on it directly.
 """
+from typing import final
 
 import base64
 import json
 import time
 from pathlib import Path
-from typing import Optional
+
 
 from loguru import logger
 
@@ -36,6 +37,7 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+@final
 class QWeatherJWTSigner:
     """Signs and caches QWeather JWTs."""
 
@@ -50,7 +52,7 @@ class QWeatherJWTSigner:
         self.subject = subject
         self.ttl_seconds = max(60, min(int(ttl_seconds), MAX_TOKEN_TTL_SECONDS))
         self._private_key = self._load_key(private_key_pem)
-        self._token: Optional[str] = None
+        self._token: (str) | None = None
         self._expires_at: float = 0.0
 
     @staticmethod
@@ -95,7 +97,7 @@ class QWeatherJWTSigner:
         return self._token
 
 
-def _read_private_key() -> Optional[str]:
+def _read_private_key() -> (str) | None:
     if settings.qweather_jwt_private_key:
         return settings.qweather_jwt_private_key
     if settings.qweather_jwt_private_key_file:
@@ -106,7 +108,7 @@ def _read_private_key() -> Optional[str]:
     return None
 
 
-def build_signer() -> Optional[QWeatherJWTSigner]:
+def build_signer() -> (QWeatherJWTSigner) | None:
     """Signer for the configured mode, or None to fall back to the API key.
 
     ``auto`` (default) uses JWT when it is fully configured and silently keeps
@@ -122,7 +124,7 @@ def build_signer() -> Optional[QWeatherJWTSigner]:
         if mode == "jwt":
             raise ValueError(
                 "QWEATHER_AUTH_MODE=jwt requires QWEATHER_JWT_PRIVATE_KEY (or _FILE), "
-                "QWEATHER_JWT_KID and QWEATHER_JWT_SUB"
+                + "QWEATHER_JWT_KID and QWEATHER_JWT_SUB"
             )
         return None
 

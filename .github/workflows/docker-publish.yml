@@ -20,7 +20,13 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   publish:
+    needs: validate
     name: Build and publish amd64/arm64 image
     runs-on: ubuntu-latest
     steps:

@@ -77,35 +77,41 @@ def build_map(ids: list[str], codes: tuple[str, ...] = UPLOAD_ICON_CODES) -> dic
     if len(ids) < len(codes):
         raise SystemExit(
             f"Only {len(ids)} emoji ids in dump, but pack order has {len(codes)} codes.\n"
-            f"Missing from position {len(ids) + 1}: {', '.join(codes[len(ids):len(ids)+8])}…"
+            + f"Missing from position {len(ids) + 1}: {', '.join(codes[len(ids):len(ids)+8])}…"
         )
     if len(ids) > len(codes):
         print(
             f"warning: dump has {len(ids)} ids, pack order has {len(codes)}; "
-            f"extra ids ignored",
+            + "extra ids ignored",
             file=sys.stderr,
         )
     return {code: eid for code, eid in zip(codes, ids)}
 
 
+class Options(argparse.Namespace):
+    source: str = ""
+    map: Path = DEFAULT_MAP
+    sticker_set_name: str = ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    _ = parser.add_argument(
         "source",
         help="File path, or '-' to read stdin",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--map",
         type=Path,
         default=DEFAULT_MAP,
         help=f"Output JSON (default: {DEFAULT_MAP})",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--sticker-set-name",
         default="",
         help="Optional sticker set short name to store in the JSON",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=Options())
 
     if args.source == "-":
         text = sys.stdin.read()
@@ -131,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         del payload["sticker_set_name"]
 
     args.map.parent.mkdir(parents=True, exist_ok=True)
-    args.map.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _ = args.map.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.map} ({len(icons)} icons)")
     for i, code in enumerate(UPLOAD_ICON_CODES[:8], 1):
         print(f"  {i:02d}. {code} {WEATHER_ICONS[code]} → {icons[code]}")

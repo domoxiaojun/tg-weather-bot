@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
+from services.telegram_rich import RichBlock
 
 from loguru import logger
 
+from domain.locations import parse_coordinates
 from core.config import settings
 
 if TYPE_CHECKING:
@@ -21,12 +23,12 @@ if TYPE_CHECKING:
 class SpecialQueryResult:
     title: str
     description: str
-    blocks: list
+    blocks: list[RichBlock]
     fallback_text: str
     fallback_parse_mode: str = "HTML"
 
 
-def extract_special_query(parts: list[str]) -> tuple[Optional[str], Optional[str]]:
+def extract_special_query(parts: list[str]) -> tuple[(str) | None, (str) | None]:
     """Detect typhoon/tide keywords.
 
     Returns ``(mode, location)`` where mode is ``"typhoon"`` / ``"tide"`` / None.
@@ -64,7 +66,7 @@ def extract_special_query(parts: list[str]) -> tuple[Optional[str], Optional[str
 
 async def resolve_typhoon(
     deps: "BotDependencies",
-    location: Optional[str],
+    location: (str) | None,
 ) -> SpecialQueryResult:
     """Active storms + optional impact assessment for a location."""
     from services.typhoon import assess_storms, format_threat_summary, storm_type_label
@@ -92,7 +94,7 @@ async def resolve_typhoon(
     if not storms:
         text = (
             f"🌀 当前 {settings.typhoon_basin} 洋盆没有活跃台风。\n"
-            "（和风天气目前仅提供西北太平洋 NP 洋盆数据）"
+            + "（和风天气目前仅提供西北太平洋 NP 洋盆数据）"
         )
         return SpecialQueryResult(
             title="🌀 暂无活跃台风",
@@ -111,7 +113,7 @@ async def resolve_typhoon(
             data = None
         if data is not None:
             location_name = data.location_name
-            coords = deps.weather_service.qweather._parse_coords(data.coords)
+            coords = parse_coordinates(data.coords)
             if coords is not None:
                 threats = assess_storms(storms, coords[0], coords[1])
 
@@ -123,7 +125,7 @@ async def resolve_typhoon(
         desc = f"{location_name} · 距中心约 {threat.distance_km:.0f}km" if location_name else summary
         fallback = (
             f"🌀 <b>{escape(summary)}</b>\n"
-            f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km"
+            + f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km"
         )
         return SpecialQueryResult(
             title=f"🌀 {summary}",
@@ -240,7 +242,7 @@ async def resolve_tide(
     first = forecast.extremes[0] if forecast.extremes else None
     desc = (
         f"{first.time.strftime('%H:%M')} "
-        f"{'高潮' if first.is_high else '低潮'} {first.height:.2f}m"
+        + f"{'高潮' if first.is_high else '低潮'} {first.height:.2f}m"
         if first
         else "当日潮汐"
     )

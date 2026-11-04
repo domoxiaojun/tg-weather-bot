@@ -6,6 +6,12 @@ services, so provider/LLM caches and shutdown lifecycle remain consistent.
 """
 
 from __future__ import annotations
+from typing import final, Protocol, cast
+from collections.abc import Awaitable, Callable
+from adapters.qweather import WeatherProfile
+from domain.models import WeatherData
+from domain.payloads import ObjectMap
+from services.health import HealthMonitor, check_health
 
 import asyncio
 import base64
@@ -16,8 +22,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from loguru import logger
 
 from core.config import settings
-from services.fusion import WeatherFusionService
-from services.llm import LLMService
+from services.llm import WeatherReportResult
 from services.weather_card import render_weather_card
 from utils.formatter import format_weather_response
 from utils.rich_formatter import build_weather_blocks
@@ -28,15 +33,27 @@ CONCURRENCY_ACQUIRE_TIMEOUT = 0.05
 GRACEFUL_SHUTDOWN_TIMEOUT = 5.0
 
 
+class WeatherLookup(Protocol):
+    async def get_fused_weather(self, location: str, *, profile: WeatherProfile = "full", refresh_qweather: bool = False) -> WeatherData | None: ...
+
+
+class ReportGenerator(Protocol):
+    @property
+    def provider(self) -> object | None: ...
+    async def generate_weather_report_result(self, data: WeatherData, on_progress: Callable[[str], Awaitable[None]] | None = None) -> WeatherReportResult: ...
+
+
+@final
 class ExternalWeatherApi:
     """Token-protected HTTP surface for a separate chat-agent bot."""
 
-    def __init__(self, weather_service: WeatherFusionService, llm_service: LLMService):
+    def __init__(self, weather_service: WeatherLookup, llm_service: ReportGenerator, *, health: HealthMonitor | None = None):
+        self.health = health
         self.weather_service = weather_service
         self.llm_service = llm_service
-        self._server: asyncio.AbstractServer | None = None
+        self._server: asyncio.Server | None = None
         self._semaphore = asyncio.Semaphore(settings.weather_api_max_concurrency)
-        self._active_requests: set[asyncio.Task] = set()
+        self._active_requests: set[asyncio.Task[object]] = set()
         self._stopping = False
 
     async def start(self) -> None:
@@ -49,7 +66,7 @@ class ExternalWeatherApi:
             settings.weather_api_port,
             limit=MAX_HEADERS,
         )
-        addresses = ", ".join(str(sock.getsockname()) for sock in self._server.sockets or [])
+        addresses = ", ".join(str(cast(object, sock.getsockname())) for sock in self._server.sockets or [])
         logger.info("External weather API listening on {}", addresses)
 
     async def stop(self) -> None:
@@ -59,17 +76,28 @@ class ExternalWeatherApi:
             await self._server.wait_closed()
         self._server = None
 
-        current = asyncio.current_task()
+        current = cast(asyncio.Task[object] | None, asyncio.current_task())
         active = [task for task in self._active_requests if task is not current and not task.done()]
         if not active:
             return
         _done, pending = await asyncio.wait(active, timeout=GRACEFUL_SHUTDOWN_TIMEOUT)
         for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+            _ = task.cancel()
+        _ = await asyncio.gather(*pending, return_exceptions=True)
+
+    @property
+    def listening_port(self) -> int | None:
+        if self._server is None or not self._server.sockets:
+            return None
+        address = cast(tuple[str, int], self._server.sockets[0].getsockname())
+        return address[1]
+
+    @property
+    def active_request_count(self) -> int:
+        return len(self._active_requests)
 
     @staticmethod
-    def _authorized(headers: dict[str, str]) -> bool:
+    def authorized(headers: dict[str, str]) -> bool:
         token = settings.weather_api_token
         if not token:
             return False
@@ -93,21 +121,21 @@ class ExternalWeatherApi:
         }.get(status, "Error")
         return (
             f"HTTP/1.1 {status} {reason}\r\n"
-            f"Content-Type: {content_type}\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Cache-Control: no-store\r\n"
-            "Connection: close\r\n\r\n"
+            + f"Content-Type: {content_type}\r\n"
+            + f"Content-Length: {len(body)}\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n"
         ).encode("ascii") + body
 
     @classmethod
-    def _json_response(cls, status: int, payload: dict) -> bytes:
+    def _json_response(cls, status: int, payload: ObjectMap) -> bytes:
         return cls._response(
             status,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
         )
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.current_task()
+        task = cast(asyncio.Task[object] | None, asyncio.current_task())
         if task is not None:
             self._active_requests.add(task)
         try:
@@ -163,9 +191,10 @@ class ExternalWeatherApi:
 
         parsed = urlsplit(target)
         if parsed.path == "/healthz":
-            await self._write(writer, self._json_response(200, {"ok": True, "service": "weather-api"}))
+            healthy, status = check_health(self.health.path) if self.health is not None else (True, "ok")
+            await self._write(writer, self._json_response(200 if healthy else 503, {"ok": healthy, "service": "weather-api", "status": status}))
             return
-        if not self._authorized(headers):
+        if not self.authorized(headers):
             await self._write(writer, self._json_response(401, {"ok": False, "error": "unauthorized"}))
             return
 
@@ -192,7 +221,7 @@ class ExternalWeatherApi:
             include = {"report"}
 
         try:
-            await asyncio.wait_for(self._semaphore.acquire(), timeout=CONCURRENCY_ACQUIRE_TIMEOUT)
+            _ = await asyncio.wait_for(self._semaphore.acquire(), timeout=CONCURRENCY_ACQUIRE_TIMEOUT)
         except asyncio.TimeoutError:
             await self._write(writer, self._json_response(429, {"ok": False, "error": "too_many_requests"}))
             return
@@ -201,7 +230,7 @@ class ExternalWeatherApi:
                 status, body, content_type = await self._card_image(location)
                 await self._write(writer, self._response(status, body, content_type))
                 return
-            status, payload = await self._weather_payload(location, include)
+            status, payload = await self.weather_payload(location, include)
             await self._write(writer, self._json_response(status, payload))
         finally:
             self._semaphore.release()
@@ -211,7 +240,7 @@ class ExternalWeatherApi:
         writer.write(response)
         await writer.drain()
 
-    async def _fetch(self, location: str, *, profile: str = "full", timeout: float | None = None):
+    async def _fetch(self, location: str, *, profile: WeatherProfile = "full", timeout: float | None = None):
         return await asyncio.wait_for(
             self.weather_service.get_fused_weather(location, profile=profile),
             timeout=timeout if timeout is not None else settings.weather_api_timeout_seconds,
@@ -222,20 +251,12 @@ class ExternalWeatherApi:
         return max(0.0, deadline - asyncio.get_running_loop().time())
 
     @staticmethod
-    def _report_payload(result) -> dict:
-        if isinstance(result, str):
-            # Compatibility for lightweight test doubles and older adapters
-            # that still expose only the Telegram-oriented string method.
-            return {"available": bool(result.strip()), "text": result or None}
-        if getattr(result, "available", False):
-            return {"available": True, "text": getattr(result, "text", None)}
-        return {
-            "available": False,
-            "error": getattr(result, "error", None) or "report_failed",
-            "text": None,
-        }
+    def _report_payload(result: WeatherReportResult) -> ObjectMap:
+        if result.available and result.text:
+            return {"available": True, "text": result.text}
+        return {"available": False, "error": result.error or "report_failed", "text": None}
 
-    async def _weather_payload(self, location: str, include: set[str]) -> tuple[int, dict]:
+    async def weather_payload(self, location: str, include: set[str]) -> tuple[int, ObjectMap]:
         deadline = asyncio.get_running_loop().time() + settings.weather_api_timeout_seconds
         try:
             profile = "card" if include == {"image"} else "full"
@@ -248,13 +269,13 @@ class ExternalWeatherApi:
         if data is None:
             return 404, {"ok": False, "error": "city_not_found", "city": location}
 
-        card = {
+        card: ObjectMap = {
             "format": "telegram-rich-blocks",
             "blocks": build_weather_blocks(data),
             "fallback_text": format_weather_response(data),
             "image_path": f"/v1/weather/card.png?city={quote(location, safe='')}",
         }
-        payload = {
+        payload: ObjectMap = {
             "ok": True,
             "location": data.location_name,
             "updated_at": data.update_time.isoformat(),
@@ -278,19 +299,10 @@ class ExternalWeatherApi:
                 payload["report"] = {"available": False, "error": "report_unavailable", "text": None}
             else:
                 try:
-                    result_factory = getattr(self.llm_service, "generate_weather_report_result", None)
-                    if result_factory is None:
-                        report = await asyncio.wait_for(
-                            self.llm_service.generate_weather_report(data),
-                            timeout=self._remaining(deadline),
-                        )
-                        payload["report"] = {"available": True, "text": report}
-                    else:
-                        result = await asyncio.wait_for(
-                            result_factory(data),
-                            timeout=self._remaining(deadline),
-                        )
-                        payload["report"] = self._report_payload(result)
+                    result = await asyncio.wait_for(
+                        self.llm_service.generate_weather_report_result(data), timeout=self._remaining(deadline),
+                    )
+                    payload["report"] = self._report_payload(result)
                 except asyncio.TimeoutError:
                     payload["report"] = {"available": False, "error": "report_timeout", "text": None}
                 except Exception:

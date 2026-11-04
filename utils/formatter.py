@@ -1,6 +1,9 @@
 import datetime
-from typing import Optional, List
-from numbers import Number
+
+from typing import TypedDict, Unpack
+from collections.abc import Sequence
+
+type Number = int | float
 
 from telegram.helpers import escape_markdown
 from telegram import InlineKeyboardMarkup, InlineKeyboardButton
@@ -10,13 +13,13 @@ from domain.models import (
     LifeIndex,
     MinutelyPrecipitation,
     WeatherData,
-    normalize_warning_level,
+    normalize_warning_level as normalize_warning_level,
 )
 from utils.weather_icons import (  # noqa: F401  — re-export for existing imports
-    WEATHER_ICONS,
+    WEATHER_ICONS as WEATHER_ICONS,
     ui_icon_md,
-    weather_icon,
-    weather_icon_html,
+    weather_icon as weather_icon,
+    weather_icon_html as weather_icon_html,
     weather_icon_md,
     weather_icon_pair_md,
 )
@@ -39,14 +42,14 @@ CATEGORIES = {
 
 # --- Markdown Utilities (Optimized for Safety) ---
 
-def escape_v2(text: str | Number) -> str:
+def escape_v2(text: object) -> str:
     """Escapes text for Telegram MarkdownV2."""
     if text is None:
         return ""
     return escape_markdown(str(text), version=2)
 
 
-def format_weather_number(value: Optional[Number], decimals: int = 1, fallback: str = "N/A") -> str:
+def format_weather_number(value: (Number) | None, decimals: int = 1, fallback: str = "N/A") -> str:
     """Format API numbers compactly before Telegram escaping."""
     if value is None:
         return fallback
@@ -58,7 +61,7 @@ def format_weather_number(value: Optional[Number], decimals: int = 1, fallback: 
     return f"{number:.{decimals}f}".rstrip("0").rstrip(".")
 
 
-def format_precip_value(value: Optional[Number], kind: Optional[str], decimals: int = 2) -> str:
+def format_precip_value(value: (Number) | None, kind: (str) | None, decimals: int = 2) -> str:
     """Format precipitation without mixing accumulation and intensity units."""
     if value is None:
         return "N/A"
@@ -73,24 +76,23 @@ def format_yesterday_comparison(data: WeatherData) -> str:
             or day.date.date() != data.local_update_date
             or yesterday.date.date() != data.local_update_date - datetime.timedelta(days=1)):
         return ""
-    parts = []
-    for label, field in (("最高", "temp_max"), ("最低", "temp_min")):
-        observed = getattr(yesterday, field)
+    parts: list[str] = []
+    for label, forecast, observed in (("最高", day.temp_max, yesterday.temp_max), ("最低", day.temp_min, yesterday.temp_min)):
         if observed is None:
             continue
-        delta = round(getattr(day, field) - observed, 1)
+        delta = round(forecast - observed, 1)
         parts.append(f"{label}持平" if delta == 0 else f"{label} {delta:+g}°C")
     return " · ".join(parts)
 
 
-def format_attribution(data, limit: int = 2) -> str:
+def format_attribution(data: WeatherData, limit: int = 2) -> str:
     """Provider attribution line.
 
     QWeather's terms make attribution a licensing requirement, not an optional
     credit, so every weather surface must carry it (see
     docs/qweather-api-reference-2026-07.md).
     """
-    entries = [entry.strip() for entry in (getattr(data, "attributions", None) or []) if entry.strip()]
+    entries = [entry.strip() for entry in data.attributions if entry.strip()]
     if not entries:
         return ""
     shown = entries[:limit]
@@ -105,7 +107,7 @@ def alert_level_suffix(title: str, level: str) -> str:
         return ""
     return f" \\({escape_v2(label)}\\)"
 
-def foldable_text_v2(body_lines: List[str], folding_threshold: int = 8) -> str:
+def foldable_text_v2(body_lines: list[str], folding_threshold: int = 8) -> str:
     """Formats a list of escaped strings into a MarkdownV2 foldable block."""
     if len(body_lines) <= folding_threshold:
         return "\n".join(body_lines)
@@ -126,15 +128,15 @@ def foldable_text_v2(body_lines: List[str], folding_threshold: int = 8) -> str:
 _WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
-def _weekday_cn(value) -> str:
+def weekday_cn(value: datetime.date) -> str:
     return _WEEKDAYS_CN[value.weekday()]
 
 
-def _display_summary_lines(summary: Optional[str]) -> List[str]:
+def display_summary_lines(summary: (str) | None) -> list[str]:
     """Summary lines worth showing; drops the auto '当前 X，温度 Y' duplicate."""
     if not summary:
         return []
-    lines = []
+    lines: list[str] = []
     for line in summary.split("\n"):
         line = line.strip()
         if not line:
@@ -146,13 +148,13 @@ def _display_summary_lines(summary: Optional[str]) -> List[str]:
 
 
 def _wind_parts(
-    direction: Optional[str],
-    degrees: Optional[Number],
-    scale: Optional[str],
-    speed: Optional[Number],
-) -> List[str]:
+    direction: (str) | None,
+    degrees: (Number) | None,
+    scale: (str) | None,
+    speed: (Number) | None,
+) -> list[str]:
     """统一的风况拼装：方向（或度数回退）、风力等级、风速。已完成 MarkdownV2 转义。"""
-    parts: List[str] = []
+    parts: list[str] = []
     if direction:
         parts.append(escape_v2(direction))
     elif degrees is not None:
@@ -164,7 +166,7 @@ def _wind_parts(
     return parts
 
 
-def _day_display_fields(day: DailyForecast) -> dict:
+def _day_display_fields(day: DailyForecast) -> dict[str, str]:
     """今日详情与多日预报共用的字段准备（取值、回退与转义）。"""
     day_wind = " ".join(
         _wind_parts(day.wind_dir_day, day.wind_direction_day_degrees, day.wind_scale_day, day.wind_speed_day)
@@ -174,7 +176,7 @@ def _day_display_fields(day: DailyForecast) -> dict:
     )
     return {
         "date_str": day.date.strftime("%m-%d"),
-        "weekday": _weekday_cn(day.date),
+        "weekday": weekday_cn(day.date),
         "moon": escape_v2(day.moon_phase) if day.moon_phase else "",
         "temp_min": escape_v2(format_weather_number(day.temp_min)),
         "temp_max": escape_v2(format_weather_number(day.temp_max)),
@@ -201,7 +203,7 @@ def _format_air_quality_line(data: WeatherData) -> str:
     if not data.air_quality:
         return ""
     aqi = data.air_quality
-    air_parts = []
+    air_parts: list[str] = []
     if aqi.display_value:
         air_parts.append(f"{escape_v2(aqi.aqi_name or aqi.aqi_code or 'AQI')} *{escape_v2(aqi.display_value)}*")
     if aqi.category:
@@ -223,7 +225,7 @@ def format_realtime_weather(
         "",
     ]
     
-    for line in _display_summary_lines(data.summary):
+    for line in display_summary_lines(data.summary):
         lines.append(f"*{escape_v2(line)}*")
 
     lines.append("")
@@ -248,7 +250,7 @@ def format_realtime_weather(
     if wind_parts:
         lines.append(f"{ui_icon_md('dust')} 风况: {' '.join(wind_parts)}")
 
-    moisture_parts = []
+    moisture_parts: list[str] = []
     if data.now_humidity is not None:
         moisture_parts.append(f"{ui_icon_md('fog')} 湿度: {escape_v2(data.now_humidity)}%")
     if data.now_precip is not None:
@@ -258,7 +260,7 @@ def format_realtime_weather(
     if moisture_parts:
         lines.append(" \\| ".join(moisture_parts))
 
-    environment_parts = []
+    environment_parts: list[str] = []
     if data.now_vis is not None:
         environment_parts.append(
             f"{ui_icon_md('fog')} 能见度: {escape_v2(format_weather_number(data.now_vis))}km"
@@ -270,7 +272,7 @@ def format_realtime_weather(
     if environment_parts:
         lines.append(" \\| ".join(environment_parts))
     if (include_cloud and data.now_cloud is not None) or data.now_radiation is not None:
-        extra_parts = []
+        extra_parts: list[str] = []
         if include_cloud and data.now_cloud is not None:
             extra_parts.append(f"{ui_icon_md('cloud')} 云量: {escape_v2(data.now_cloud)}%")
         if data.now_radiation is not None:
@@ -292,7 +294,7 @@ def format_realtime_weather(
     
     return "\n".join(lines)
 
-def format_forecast_header(data: WeatherData, title: Optional[str] = None) -> str:
+def format_forecast_header(data: WeatherData, title: (str) | None = None) -> str:
     lines = [
         f"{weather_icon_md(data.now_icon)} *{escape_v2(data.location_name)}*",
         f"🕐 {escape_v2(data.update_time.strftime('%m-%d %H:%M'))} 更新",
@@ -303,13 +305,14 @@ def format_forecast_header(data: WeatherData, title: Optional[str] = None) -> st
 
 def format_today_detail(
     day: DailyForecast,
-    indices: List[LifeIndex],
-    hourly_data: List[HourlyForecast],
-    title: Optional[str] = "今日详情",
-    cloud: Optional[int] = None,
-    reference_time: Optional[datetime.datetime] = None,
+    indices: Sequence[LifeIndex],
+    hourly_data: list[HourlyForecast],
+    title: (str) | None = "今日详情",
+    cloud: (int) | None = None,
+    reference_time: (datetime.datetime) | None = None,
 ) -> str:
     """专门为今日详情设计的格式，块状布局而非树状"""
+    _ = indices  # Kept as a compatible argument; indices have their own section.
     fields = _day_display_fields(day)
     date_str = fields["date_str"]
     moon = fields["moon"]
@@ -347,7 +350,7 @@ def format_today_detail(
     moon_icon = ui_icon_md("moon")
     lines.extend([
         f"{ui_icon_md('sun')} 气温: {temp_min}\\~{temp_max}°C \\| {moon_icon} {moon} "
-        f"\\(日出 {sunrise} / 日落 {sunset}\\)",
+        + f"\\(日出 {sunrise} / 日落 {sunset}\\)",
         "",
         f"{ui_icon_md('day')} 日间: {day_icon} {text_day} \\({day_wind}\\)",
         f"{ui_icon_md('night')} 夜间: {night_icon} {text_night} \\({night_wind}\\)",
@@ -362,7 +365,7 @@ def format_today_detail(
         stats_parts.append(f"{ui_icon_md('cloud')} 云量 {escape_v2(cloud)}%")
     lines.append(" \\| ".join(stats_parts))
 
-    forecast_parts = []
+    forecast_parts: list[str] = []
     if fields["uv"] != "N/A":
         forecast_parts.append(f"{ui_icon_md('sun')} UV {uv}")
     if max_pop is not None:
@@ -376,9 +379,9 @@ def format_today_detail(
     
     return "\n".join(lines)
 
-def format_daily_weather(daily_data: List[DailyForecast]) -> str:
+def format_daily_weather(daily_data: list[DailyForecast]) -> str:
     """用于多日预报的树状格式"""
-    result_lines = []
+    result_lines: list[str] = []
     for day in daily_data:
         fields = _day_display_fields(day)
         title = f"🗓 *{escape_v2(fields['date_str'])} {fields['weekday']}*"
@@ -387,7 +390,7 @@ def format_daily_weather(daily_data: List[DailyForecast]) -> str:
         daily_info = [
             title,
             f"{fields['weather_icons']} {fields['text_day']} → {fields['text_night']}"
-            f" · {fields['temp_min']}\\~{fields['temp_max']}°C",
+            + f" · {fields['temp_min']}\\~{fields['temp_max']}°C",
         ]
 
         if fields["day_wind"] != "N/A" and fields["night_wind"] not in ("N/A", fields["day_wind"]):
@@ -448,15 +451,15 @@ def format_unavailable_current_daily_weather(data: WeatherData) -> str:
         ]
     )
 
-def format_hourly_weather(hourly_data: List[HourlyForecast]) -> str:
+def format_hourly_weather(hourly_data: list[HourlyForecast]) -> str:
     """紧凑两行/小时的逐小时预报，跨天时插入日期分隔行。"""
-    result_lines = []
+    result_lines: list[str] = []
     previous_date = None
     for hour in hourly_data:
         hour_date = hour.time.date() if hasattr(hour.time, "date") else None
         if hour_date is not None and previous_date is not None and hour_date != previous_date:
             result_lines.append(
-                f"—— {escape_v2(hour.time.strftime('%m-%d'))} {_weekday_cn(hour.time)} ——"
+                f"—— {escape_v2(hour.time.strftime('%m-%d'))} {weekday_cn(hour.time)} ——"
             )
         previous_date = hour_date
 
@@ -493,7 +496,7 @@ def format_hourly_weather(hourly_data: List[HourlyForecast]) -> str:
         result_lines.append(" · ".join(detail_parts))
     return "\n".join(result_lines)
 
-def select_indices_for_day(indices: List[LifeIndex], target_date=None) -> List[LifeIndex]:
+def select_indices_for_day(indices: Sequence[LifeIndex], target_date: datetime.date | None = None) -> list[LifeIndex]:
     """Pick one day's indices.
 
     With QWEATHER_INDICES_DAYS=3d the API returns each type once per day, so
@@ -506,11 +509,11 @@ def select_indices_for_day(indices: List[LifeIndex], target_date=None) -> List[L
     if not dated:
         return list(indices)
 
-    available = sorted({index.date.date() for index in dated})
+    available = sorted({index.date.date() for index in dated if index.date is not None})
     chosen = target_date or available[0]
-    same_day = [index for index in dated if index.date.date() == chosen]
+    same_day = [index for index in dated if index.date is not None and index.date.date() == chosen]
     if not same_day:
-        same_day = [index for index in dated if index.date.date() == available[0]]
+        same_day = [index for index in dated if index.date is not None and index.date.date() == available[0]]
     # Keep dateless entries visible rather than silently dropping them.
     return same_day + [index for index in indices if index.date is None]
 
@@ -521,12 +524,12 @@ _INDEX_DISPLAY_ORDER = (
 )
 
 
-def ordered_indices_for_day(indices: List[LifeIndex], target_date=None) -> List[LifeIndex]:
+def ordered_indices_for_day(indices: Sequence[LifeIndex], target_date: datetime.date | None = None) -> list[LifeIndex]:
     """Return one entry per type, with the most useful daily tips first."""
     selected = select_indices_for_day(indices, target_date)
-    unique = {}
+    unique: dict[str, LifeIndex] = {}
     for index in selected:
-        unique.setdefault(index.type, index)
+        _ = unique.setdefault(index.type, index)
     rank = {type_id: position for position, type_id in enumerate(_INDEX_DISPLAY_ORDER)}
     return sorted(
         unique.values(),
@@ -557,17 +560,17 @@ def format_life_index_entry(index: LifeIndex, *, escape: bool = False) -> str:
 
 
 def format_life_index_lines(
-    indices: List[LifeIndex],
-    target_date=None,
+    indices: Sequence[LifeIndex],
+    target_date: datetime.date | None = None,
     *,
     escape: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Pair life indices two-per-line, separated by spaces (not a table)."""
     ordered = ordered_indices_for_day(indices, target_date)
     if not ordered:
         return []
     entries = [format_life_index_entry(index, escape=escape) for index in ordered]
-    lines: List[str] = []
+    lines: list[str] = []
     for offset in range(0, len(entries), 2):
         left = entries[offset]
         if offset + 1 < len(entries):
@@ -578,8 +581,8 @@ def format_life_index_lines(
 
 
 def format_index_pairs(
-    indices: List[LifeIndex],
-    target_date=None,
+    indices: Sequence[LifeIndex],
+    target_date: datetime.date | None = None,
     *,
     include_heading: bool = True,
 ) -> str:
@@ -592,7 +595,7 @@ def format_index_pairs(
     return "\n".join(lines)
 
 
-def format_indices_data(indices: List[LifeIndex]) -> str:
+def format_indices_data(indices: Sequence[LifeIndex]) -> str:
     if not indices:
         return ""
     sections = [format_index_pairs(indices)]
@@ -604,9 +607,9 @@ def format_indices_data(indices: List[LifeIndex]) -> str:
             sections.append(f"*{label}（{escape_v2(day.strftime('%m-%d'))}）*\n{pairs}")
     return "\n\n".join(section for section in sections if section)
 
-def format_minutely_weather(minutely: List[MinutelyPrecipitation], summary: str) -> str:
+def format_minutely_weather(minutely: list[MinutelyPrecipitation], summary: str) -> str:
     result = [f"📝 {escape_v2(summary)}", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"]
-    lines = []
+    lines: list[str] = []
     for m in minutely:
         time_str = escape_v2(m.time.strftime("%H:%M"))
         precip = escape_v2(format_weather_number(m.precip, decimals=2))
@@ -624,7 +627,7 @@ def format_rain_weather(data: WeatherData) -> str:
 
     if data.hourly:
         result = [f"📝 {escape_v2(data.summary or '暂无分钟级降水，使用逐小时预报兜底')}", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"]
-        lines = []
+        lines: list[str] = []
         for h in data.hourly[:6]:
             time_str = escape_v2(h.time.strftime("%H:%M"))
             precip = escape_v2(format_precip_value(h.precip, h.precip_kind))
@@ -636,7 +639,7 @@ def format_rain_weather(data: WeatherData) -> str:
 
     return f"📝 {escape_v2(data.summary or '暂无可用降水预报')}"
 
-def format_weather_response(data: WeatherData, view_type: str="default", days: Optional[int]=None, start_day: int=0) -> str:
+def format_weather_response(data: WeatherData, view_type: str="default", days: (int) | None=None, start_day: int=0) -> str:
     default_view = view_type not in {"daily", "hourly", "indices", "rain"}
     header = format_realtime_weather(
         data,
@@ -647,10 +650,9 @@ def format_weather_response(data: WeatherData, view_type: str="default", days: O
     index_section = ""
     air_section = ""
     if view_type == "daily":
-        s_idx = max(0, start_day)
-        available_daily = data.get_daily_forecasts(start_day=s_idx)
-        limit = days if days else len(available_daily)
-        daily_data = available_daily[:limit]
+        s_idx = start_day
+        limit = days if days is not None else 15
+        daily_data = data.get_daily_range(start_day=s_idx, limit=limit)
         if daily_data:
             if limit == 1:
                 header = format_forecast_header(data, f"{daily_data[0].date.strftime('%m-%d')} 预报")
@@ -722,19 +724,24 @@ _VIEW_SWITCHES = (
 )
 
 
-def styled_button(text: str, style: Optional[str] = None, **kwargs) -> InlineKeyboardButton:
+class ButtonOptions(TypedDict, total=False):
+    callback_data: str
+    url: str
+    switch_inline_query: str
+    switch_inline_query_current_chat: str
+
+
+def styled_button(text: str, style: str | None = None, **kwargs: Unpack[ButtonOptions]) -> InlineKeyboardButton:
     """Inline button with an optional Bot API 10.x colour.
 
     ``style`` is not typed by PTB 22.8, so it rides along via ``api_kwargs``
     (verified to reach ``to_dict``); older clients simply ignore it. Only
     semantic actions get colour — colouring everything is noise.
     """
-    if style:
-        kwargs["api_kwargs"] = {"style": style}
-    return InlineKeyboardButton(text, **kwargs)
+    return InlineKeyboardButton(text, api_kwargs={"style": style} if style else None, **kwargs)
 
 
-def callback_location_token(location_query: str, coords: Optional[str] = None) -> str:
+def callback_location_token(location_query: str, coords: (str) | None = None) -> str:
     """Return a callback-safe location token, falling back to coordinates."""
     if len(location_query.encode("utf-8")) <= _CALLBACK_LOCATION_MAX_BYTES:
         return location_query
@@ -748,7 +755,7 @@ def get_weather_keyboard(
     location_query: str,
     mode: str = "default",
     show_charts: bool = True,
-    coords: Optional[str] = None,
+    coords: (str) | None = None,
     view_type: str = "default",
 ) -> InlineKeyboardMarkup:
     """

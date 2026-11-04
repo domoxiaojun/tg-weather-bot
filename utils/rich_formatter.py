@@ -7,10 +7,13 @@ tables give the column alignment that the text views can only approximate.
 
 import re
 from html import unescape
-from typing import List, Optional
+from collections.abc import Callable, Sequence
+from datetime import date
+from services.typhoon import StormThreat
 
-from domain.models import WeatherData
+from domain.models import WeatherData, WarningAlert, LifeIndex, HourlyForecast, TideForecast, TropicalStorm
 from services.telegram_rich import (
+    RichBlock, RichText,
     expandable_blockquote,
     bold,
     bullet_list,
@@ -25,8 +28,8 @@ from services.telegram_rich import (
     table,
 )
 from utils.formatter import (
-    _display_summary_lines,
-    _weekday_cn,
+    display_summary_lines,
+    weekday_cn,
     format_attribution,
     format_life_index_entry,
     format_precip_value,
@@ -56,9 +59,9 @@ DAILY_TABLE_LIMIT = 15
 MINUTELY_TABLE_LIMIT = 12
 
 
-def _plain_wind(direction, degrees, scale, speed) -> str:
+def _plain_wind(direction: str | None, degrees: float | None, scale: str | None, speed: float | None) -> str:
     """Wind text without MarkdownV2 escaping (rich blocks take plain text)."""
-    parts: List[str] = []
+    parts: list[str] = []
     if direction:
         parts.append(str(direction))
     elif degrees is not None:
@@ -74,7 +77,7 @@ def _source_label(data: WeatherData) -> str:
     return SOURCE_LABELS.get(data.source, str(data.source).title())
 
 
-def build_footer(data: WeatherData) -> dict:
+def build_footer(data: WeatherData) -> RichBlock:
     text = f"数据源: {_source_label(data)} · {data.update_time.strftime('%m-%d %H:%M')} 更新"
     attribution = format_attribution(data)
     if not attribution:
@@ -88,12 +91,10 @@ def build_footer(data: WeatherData) -> dict:
     return footer(f"{text}\n{attribution}")
 
 
-def build_header(data: WeatherData, subtitle: Optional[str] = None) -> List[dict]:
+def build_header(data: WeatherData, subtitle: (str) | None = None) -> list[RichBlock]:
     stamp = data.update_time
     suffix = f" {data.location_name}"
-    if stamp is not None:
-        # Date + weekday ride on the title line — a separate line wastes space.
-        suffix += f" · {stamp.strftime('%m-%d')} {_weekday_cn(stamp)}"
+    suffix += f" · {stamp.strftime('%m-%d')} {weekday_cn(stamp)}"
     title = rich_icon_text(data.now_icon, suffix.lstrip(), sep=" ")
     blocks = [heading(title, size=2)]
     if subtitle:
@@ -101,15 +102,15 @@ def build_header(data: WeatherData, subtitle: Optional[str] = None) -> List[dict
     return blocks
 
 
-def build_alert_blocks(data: WeatherData) -> List[dict]:
+def build_alert_blocks(data: WeatherData) -> list[RichBlock]:
     """Keep warnings prominent without letting long official copy take over."""
-    blocks: List[dict] = []
+    blocks: list[RichBlock] = []
     for alert in data.alerts[:3]:
         level = normalize_warning_level(alert.level)
         title = alert.title if not level or level in alert.title else f"{alert.title}（{level}）"
         text = (alert.text or "").strip()
-        expanded: List[dict] = []
-        metadata = [part for part in (alert.source, getattr(alert, "pub_time", None)) if part]
+        expanded: list[RichBlock] = []
+        metadata = [part for part in (alert.source, alert.pub_time) if part]
         if text:
             body = text[:500] + ("…" if len(text) > 500 else "")
             expanded.append(
@@ -130,7 +131,7 @@ PERIOD_LABELS = ("凌晨", "上午", "下午", "夜间")
 PERIOD_MATRIX_MAX_DAYS = 4
 
 
-def build_period_matrix(data: WeatherData) -> List[dict]:
+def build_period_matrix(data: WeatherData) -> list[RichBlock]:
     """Rows = date, columns = 凌晨/上午/下午/夜间 — "when exactly will it rain".
 
     Only covers the days the hourly forecast reaches (72h by default): daily
@@ -140,7 +141,7 @@ def build_period_matrix(data: WeatherData) -> List[dict]:
     if not data.hourly:
         return []
 
-    grouped: dict = {}
+    grouped: dict[date, dict[int, list[HourlyForecast]]] = {}
     for hour in data.hourly:
         day = hour.time.date()
         grouped.setdefault(day, {}).setdefault(hour.time.hour // 6, []).append(hour)
@@ -149,10 +150,10 @@ def build_period_matrix(data: WeatherData) -> List[dict]:
     if len(days) < 2:
         return []
 
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
     any_rain = False
     for day in days:
-        row = [cell(f"{day.strftime('%m-%d')} {_weekday_cn(day)}", align="left")]
+        row = [cell(f"{day.strftime('%m-%d')} {weekday_cn(day)}", align="left")]
         for period in range(4):
             hours = grouped[day].get(period)
             if not hours:
@@ -161,7 +162,7 @@ def build_period_matrix(data: WeatherData) -> List[dict]:
                 row.append(cell(align="center"))
                 continue
 
-            temps = [hour.temp for hour in hours if hour.temp is not None]
+            temps = [hour.temp for hour in hours]
             icons = [hour.icon for hour in hours if hour.icon]
             if temps:
                 low, high = int(round(min(temps))), int(round(max(temps)))
@@ -196,7 +197,7 @@ def build_period_matrix(data: WeatherData) -> List[dict]:
     ]
 
 
-def build_air_quality_blocks(data: WeatherData) -> List[dict]:
+def build_air_quality_blocks(data: WeatherData) -> list[RichBlock]:
     """Collapsible pollutant breakdown — six fields the text views cannot fit."""
     air = data.air_quality
     if air is None:
@@ -210,7 +211,7 @@ def build_air_quality_blocks(data: WeatherData) -> List[dict]:
         ("so2", "SO₂", air.so2),
         ("co", "CO", air.co),
     )
-    rows = []
+    rows: list[Sequence[RichText]] = []
     for code, name, value in pollutants:
         if value is None:
             continue
@@ -221,7 +222,7 @@ def build_air_quality_blocks(data: WeatherData) -> List[dict]:
     if not rows and air.aqi is None and not air.category and not air.description and not air.primary:
         return []
 
-    inner: List[dict] = []
+    inner: list[RichBlock] = []
     if rows:
         inner.append(
             table(
@@ -256,13 +257,13 @@ def build_air_quality_blocks(data: WeatherData) -> List[dict]:
     return [details(summary, inner)]
 
 
-def _current_stats_rows(data: WeatherData) -> List[list]:
+def _current_stats_rows(data: WeatherData) -> list[Sequence[RichText]]:
     """Full realtime observation table — used by the warning push, not /tq.
 
     The /tq card uses :func:`_core_stats_rows` plus a collapsed extras block;
     a push has no buttons to expand, so it keeps everything inline.
     """
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
     wind = _plain_wind(
         data.now_wind_dir, data.now_wind_direction_degrees, data.now_wind_scale, data.now_wind_speed
     )
@@ -281,7 +282,7 @@ def _current_stats_rows(data: WeatherData) -> List[list]:
         rows.append([ui_label_rich("cloud", "气压"), f"{format_weather_number(data.now_pressure)}hPa"])
     if data.air_quality:
         aqi = data.air_quality
-        air_bits = []
+        air_bits: list[str] = []
         if aqi.aqi is not None:
             air_bits.append(aqi.display_value)
         if aqi.category:
@@ -298,10 +299,10 @@ def _current_stats_rows(data: WeatherData) -> List[list]:
 _UV_LEVELS = ((2, "弱"), (5, "中等"), (7, "强"), (10, "很强"))
 
 
-def uv_level_text(value) -> str:
+def uv_level_text(value: str | float | None) -> str:
     """``11`` -> ``11 极强``；无法解析成数字时原样返回。"""
     try:
-        index = float(value)
+        index = float(value) if value is not None else 0.0
     except (TypeError, ValueError):
         return str(value)
     for limit, label in _UV_LEVELS:
@@ -313,7 +314,7 @@ def uv_level_text(value) -> str:
     return f"{number} {label}"
 
 
-def _core_stats_rows(data: WeatherData) -> List[list]:
+def _core_stats_rows(data: WeatherData) -> list[Sequence[RichText]]:
     """今日核心指标，按用户实际关心的顺序排列。
 
     顺序是刻意的：冷热（气温）→ 全天概貌（日间/夜间）→ 体感（湿度、风）→
@@ -321,7 +322,7 @@ def _core_stats_rows(data: WeatherData) -> List[list]:
     次要参数一律进 :func:`_extra_stats_details`，主表不超过 8 行。
     """
     day = data.get_current_daily_forecast()
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
 
     comparison = format_yesterday_comparison(data)
     if comparison:
@@ -329,8 +330,8 @@ def _core_stats_rows(data: WeatherData) -> List[list]:
 
     temp_key = "sun"
     if day is not None:
-        temp_key = "hot" if (day.temp_max is not None and day.temp_max >= 30) else (
-            "cold" if (day.temp_min is not None and day.temp_min <= 5) else "sun"
+        temp_key = "hot" if (day.temp_max >= 30) else (
+            "cold" if (day.temp_min <= 5) else "sun"
         )
         rows.append([
             ui_label_rich(temp_key, "气温"),
@@ -364,7 +365,7 @@ def _core_stats_rows(data: WeatherData) -> List[list]:
         rows.append([ui_label_rich("wind", "风况"), wind])
 
     # 今日累计降水 + 未来 6h 降水概率合成一行——两者回答的是同一个问题。
-    precip_bits: List[str] = []
+    precip_bits: list[str] = []
     if day is not None and day.precip is not None:
         label = "今日" if day.date.date() == data.local_update_date else day.date.strftime("%m-%d")
         measure = "预计累计" if day.precip_kind == "amount" else "平均降水强度"
@@ -390,10 +391,10 @@ def _core_stats_rows(data: WeatherData) -> List[list]:
     return rows
 
 
-def _extra_stats_details(data: WeatherData, *, include_air: bool) -> List[dict]:
+def _extra_stats_details(data: WeatherData, *, include_air: bool) -> list[RichBlock]:
     """次要参数（天文 + 细节观测）收进一个折叠块，主卡默认只显示核心表。"""
     day = data.get_current_daily_forecast()
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
 
     if data.now_precip is not None:
         rows.append([
@@ -423,13 +424,12 @@ def _extra_stats_details(data: WeatherData, *, include_air: bool) -> List[dict]:
                 f"{day_wind or 'N/A'} / {night_wind or 'N/A'}",
             ])
         if day.temp_avg is not None:
-            label = {"remaining_day": "预报剩余时段均温", "full_day": "日均温"}.get(day.temp_avg_scope, "均温（时段未提供）")
+            label = {"remaining_day": "预报剩余时段均温", "full_day": "日均温"}.get(day.temp_avg_scope or "", "均温（时段未提供）")
             rows.append([ui_label_rich("sun", label), f"{format_weather_number(day.temp_avg)}°C"])
-        for period, label in (("day", "白天"), ("night", "夜间")):
-            value = getattr(day, f"precip_{period}")
-            kind = getattr(day, f"precip_{period}_kind")
-            window = getattr(day, f"precip_{period}_window")
-            probability = getattr(day, f"precip_{period}_probability")
+        for label, value, kind, window, probability in (
+            ("白天", day.precip_day, day.precip_day_kind, day.precip_day_window, day.precip_day_probability),
+            ("夜间", day.precip_night, day.precip_night_kind, day.precip_night_window, day.precip_night_probability),
+        ):
             if value is not None:
                 measure = "平均降水强度" if kind == "intensity" else "降水量"
                 rows.append([
@@ -451,7 +451,7 @@ def _extra_stats_details(data: WeatherData, *, include_air: bool) -> List[dict]:
 
     if include_air and data.air_quality:
         aqi = data.air_quality
-        air_bits = []
+        air_bits: list[str] = []
         if aqi.aqi is not None:
             air_bits.append(aqi.display_value)
         if aqi.category:
@@ -471,12 +471,12 @@ def _extra_stats_details(data: WeatherData, *, include_air: bool) -> List[dict]:
 
 
 def _index_pair_blocks(
-    indices: List,
-    target_date=None,
+    indices: Sequence[LifeIndex],
+    target_date: date | None = None,
     *,
     include_heading: bool,
     collapsible: bool = False,
-) -> List[dict]:
+) -> list[RichBlock]:
     """Life indices as a two-column table: each cell is one tip (Unicode emoji).
 
     On the default /tq card pass ``collapsible=True`` so the block matches air
@@ -486,16 +486,16 @@ def _index_pair_blocks(
     if not ordered:
         return []
     entries = [format_life_index_entry(index, escape=False) for index in ordered]
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
     for offset in range(0, len(entries), 2):
         left = entries[offset]
         right = entries[offset + 1] if offset + 1 < len(entries) else ""
         rows.append([left, right])
     table_block = table(rows, aligns=["left", "left"], bordered=True, compact=True)
     if collapsible:
-        summary: list = ["💡 生活指数", f" · {len(ordered)}项", "（点击展开详情）"]
+        summary: list[RichText] = ["💡 生活指数", f" · {len(ordered)}项", "（点击展开详情）"]
         return [details(summary, [table_block])]
-    blocks: List[dict] = []
+    blocks: list[RichBlock] = []
     if include_heading:
         blocks.append(heading("💡 生活指数", size=4))
     blocks.append(table_block)
@@ -506,8 +506,8 @@ _REPORT_SECTION_TITLES = ("预警", "现在", "接下来", "未来几天", "建�
 # Leading unicode emoji(s) then optional <b>title</b> or bare title.
 _REPORT_SECTION_RE = re.compile(
     r"^(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2190-\u21FF]"
-    r"(?:\uFE0F)?\s*)*"
-    r"(?:<b>)?(?P<title>预警|现在|接下来|未来几天|建议)(?:</b>)?",
+    + r"(?:\uFE0F)?\s*)*"
+    + r"(?:<b>)?(?P<title>预警|现在|接下来|未来几天|建议)(?:</b>)?",
 )
 
 _ALERT_ICON_KEYWORDS: tuple[tuple[str, str], ...] = (
@@ -537,9 +537,9 @@ _ALERT_ICON_KEYWORDS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _report_line_richtext(line: str) -> list:
+def _report_line_richtext(line: str) -> list[RichText]:
     """Convert one line of Telegram-HTML (<b>/<i> only) into RichText segments."""
-    segments: list = []
+    segments: list[RichText] = []
     position = 0
     bold_on = italic_on = False
     for match in _REPORT_TAG_RE.finditer(line):
@@ -557,7 +557,7 @@ def _report_line_richtext(line: str) -> list:
     return segments or [""]
 
 
-def alert_icon_code(alert) -> str:
+def alert_icon_code(alert: WarningAlert) -> str:
     """Pick the warning-family icon (1001-1045) that matches one alert."""
     hay = f"{getattr(alert, 'title', '') or ''} {getattr(alert, 'type', '') or ''}"
     for keyword, code in _ALERT_ICON_KEYWORDS:
@@ -566,7 +566,7 @@ def alert_icon_code(alert) -> str:
     return "1003"
 
 
-def _warning_icon_code(weather: Optional[WeatherData]) -> str:
+def _warning_icon_code(weather: (WeatherData) | None) -> str:
     if weather is None or not weather.alerts:
         return "1003"
     for alert in weather.alerts:
@@ -577,7 +577,7 @@ def _warning_icon_code(weather: Optional[WeatherData]) -> str:
     return "1003"
 
 
-def _report_section_icon(title: str, weather: Optional[WeatherData]):
+def _report_section_icon(title: str, weather: (WeatherData) | None):
     if title == "现在" and weather is not None and weather.now_icon:
         return weather_icon_rich(weather.now_icon)
     if title == "预警":
@@ -592,13 +592,13 @@ def _report_section_icon(title: str, weather: Optional[WeatherData]):
 def _strip_leading_section_emoji(line: str) -> str:
     return re.sub(
         r"^(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u23F0-\u23FA\u2190-\u21FF]"
-        r"(?:\uFE0F)?\s*)+",
+        + r"(?:\uFE0F)?\s*)+",
         "",
         line,
     ).lstrip()
 
 
-def _report_line_with_weather_icons(line: str, weather: Optional[WeatherData]) -> list:
+def _report_line_with_weather_icons(line: str, weather: (WeatherData) | None) -> list[RichText]:
     """Section titles get QWeather custom emoji; body stays LLM HTML text."""
     plain = unescape(_REPORT_TAG_RE.sub("", line)).strip()
     match = _REPORT_SECTION_RE.match(line) or _REPORT_SECTION_RE.match(plain)
@@ -628,7 +628,7 @@ def _report_line_with_weather_icons(line: str, weather: Optional[WeatherData]) -
 _REPORT_COLLAPSED_SECTIONS = ("未来几天", "建议")
 
 
-def _report_section_title(line: str) -> Optional[str]:
+def _report_section_title(line: str) -> (str) | None:
     plain = unescape(_REPORT_TAG_RE.sub("", line)).strip()
     match = _REPORT_SECTION_RE.match(line) or _REPORT_SECTION_RE.match(plain)
     return match.group("title") if match else None
@@ -637,10 +637,10 @@ def _report_section_title(line: str) -> Optional[str]:
 def build_report_blocks(
     report_html: str,
     *,
-    title: Optional[str] = None,
-    weather: Optional[WeatherData] = None,
+    title: (str) | None = None,
+    weather: (WeatherData) | None = None,
     collapse_tail: bool = False,
-) -> List[dict]:
+) -> list[RichBlock]:
     """AI report / daily brief as rich blocks.
 
     Never send reports via rich ``html=``: InputRichMessage treats content as
@@ -655,7 +655,7 @@ def build_report_blocks(
     预警/现在/接下来. Off by default so the static help text in
     :mod:`core.handlers.guide` renders unchanged.
     """
-    blocks: List[dict] = []
+    blocks: list[RichBlock] = []
     if title:
         if weather is not None and weather.now_icon:
             # The caller's title may open with any system emoji (🤖 for the AI
@@ -668,9 +668,9 @@ def build_report_blocks(
         else:
             blocks.append(heading(title, size=4))
 
-    tail: List[dict] = []
-    tail_titles: List[str] = []
-    trailing_footer: Optional[dict] = None
+    tail: list[RichBlock] = []
+    tail_titles: list[str] = []
+    trailing_footer: RichBlock | None = None
     for raw_line in report_html.split("\n"):
         line = raw_line.strip()
         if not line:
@@ -707,12 +707,12 @@ def build_report_blocks(
     return blocks
 
 
-def build_realtime_blocks(data: WeatherData) -> List[dict]:
+def build_realtime_blocks(data: WeatherData) -> list[RichBlock]:
     blocks = build_header(data)
 
     # Icon + temp on one line so custom emoji is visible even if the heading
     # is truncated on small clients.
-    hero: list = [
+    hero: list[RichText] = [
         weather_icon_rich(data.now_icon),
         " ",
         bold(f"{format_weather_number(data.now_temp)}°C"),
@@ -723,7 +723,7 @@ def build_realtime_blocks(data: WeatherData) -> List[dict]:
         hero.append(f"（体感 {format_weather_number(data.now_feels_like)}°C）")
     blocks.append(paragraph(hero))
 
-    for line in _display_summary_lines(data.summary):
+    for line in display_summary_lines(data.summary):
         blocks.append(paragraph(italic(line)))
 
     blocks.extend(build_alert_blocks(data))
@@ -737,7 +737,7 @@ def build_realtime_blocks(data: WeatherData) -> List[dict]:
                 bold([
                     ui_icon_rich("cloud"),
                     f" 最近预报 ({current_day.date.strftime('%m-%d')} "
-                    f"{_weekday_cn(current_day.date)})",
+                    + f"{weekday_cn(current_day.date)})",
                 ])
             ])
         )
@@ -760,7 +760,7 @@ def build_realtime_blocks(data: WeatherData) -> List[dict]:
     return blocks
 
 
-def build_hourly_blocks(data: WeatherData, limit: Optional[int] = None) -> List[dict]:
+def build_hourly_blocks(data: WeatherData, limit: (int) | None = None) -> list[RichBlock]:
     hours = data.hourly[: min(limit or HOURLY_TABLE_LIMIT, HOURLY_TABLE_LIMIT)]
     if not hours:
         return build_realtime_blocks(data)
@@ -776,7 +776,7 @@ def build_hourly_blocks(data: WeatherData, limit: Optional[int] = None) -> List[
 
     peak_pop = max((hour.pop for hour in hours if hour.pop is not None), default=None)
 
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
     previous_date = None
     for hour in hours:
         current_date = hour.time.date()
@@ -784,7 +784,7 @@ def build_hourly_blocks(data: WeatherData, limit: Optional[int] = None) -> List[
             # Full-width separator row keeps multi-day tables readable.
             rows.append([
                 cell(
-                    f"{hour.time.strftime('%m-%d')} {_weekday_cn(hour.time)}",
+                    f"{hour.time.strftime('%m-%d')} {weekday_cn(hour.time)}",
                     is_header=True,
                     align="left",
                     colspan=width,
@@ -792,7 +792,7 @@ def build_hourly_blocks(data: WeatherData, limit: Optional[int] = None) -> List[
             ])
         previous_date = current_date
 
-        row: list = [
+        row: list[RichText] = [
             hour.time.strftime("%H:%M"),
             weather_icon_rich(hour.icon),
             f"{format_weather_number(hour.temp)}°",
@@ -822,14 +822,14 @@ def build_hourly_blocks(data: WeatherData, limit: Optional[int] = None) -> List[
     ]
 
 
-def _hourly_extras_blocks(hours: List) -> List[dict]:
+def _hourly_extras_blocks(hours: Sequence[HourlyForecast]) -> list[RichBlock]:
     """Collapsible table for metrics that would make the main table too wide.
 
     Dew point, pressure, cloud cover, visibility and hourly AQI are all
     fetched but had no user-visible surface before; a collapsed table keeps the
     primary view dense while making them reachable.
     """
-    columns = [
+    columns: list[tuple[str, Callable[[HourlyForecast], str | None]]] = [
         ("露点", lambda hour: f"{format_weather_number(hour.dew)}°" if hour.dew is not None else None),
         ("气压", lambda hour: f"{format_weather_number(hour.pressure)}" if hour.pressure is not None else None),
         ("云量", lambda hour: f"{hour.cloud}%" if hour.cloud is not None else None),
@@ -845,7 +845,7 @@ def _hourly_extras_blocks(hours: List) -> List[dict]:
     if not active:
         return []
 
-    rows = []
+    rows: list[Sequence[RichText]] = []
     for hour in hours:
         rows.append([
             hour.time.strftime("%H:%M"),
@@ -869,20 +869,20 @@ def _hourly_extras_blocks(hours: List) -> List[dict]:
     ]
 
 
-def build_tide_blocks(forecast) -> List[dict]:
+def build_tide_blocks(forecast: TideForecast) -> list[RichBlock]:
     """Tide table for one station: high/low moments plus the full curve."""
     station = forecast.station
     subtitle_bits = [station.name]
     if station.distance_km is not None:
         subtitle_bits.append(f"约 {station.distance_km:.0f}km")
-    blocks: List[dict] = [
+    blocks: list[RichBlock] = [
         heading([ui_icon_rich("tide"), f" {station.name} 潮汐"], size=2),
         paragraph(italic(f"{forecast.date.strftime('%m-%d')} · {' · '.join(subtitle_bits)}")),
     ]
 
     if forecast.extremes:
         peak = max((item.height for item in forecast.extremes), default=None)
-        rows = []
+        rows: list[Sequence[RichText]] = []
         for item in forecast.extremes:
             label = "🔺 高潮" if item.is_high else "🔻 低潮"
             height = f"{format_weather_number(item.height, 2)} m"
@@ -908,18 +908,17 @@ def build_tide_blocks(forecast) -> List[dict]:
 
 
 def build_daily_blocks(
-    data: WeatherData, days: Optional[int] = None, start_day: int = 0
-) -> List[dict]:
-    forecasts = data.get_daily_forecasts(start_day=max(0, start_day))
-    forecasts = forecasts[: min(days or DAILY_TABLE_LIMIT, DAILY_TABLE_LIMIT)]
+    data: WeatherData, days: (int) | None = None, start_day: int = 0
+) -> list[RichBlock]:
+    forecasts = data.get_daily_range(start_day=start_day, limit=min(days if days is not None else DAILY_TABLE_LIMIT, DAILY_TABLE_LIMIT))
     if not forecasts:
-        return build_realtime_blocks(data)
+        return [*build_header(data, "指定日期预报"), paragraph("暂无所选日期的预报数据，请选择可用日期。"), build_footer(data)]
 
     headers = ["日期", "天气", "气温", "降水", "UV"]
-    rows: List[list] = []
+    rows: list[Sequence[RichText]] = []
     for day in forecasts:
         rows.append([
-            f"{day.date.strftime('%m-%d')} {_weekday_cn(day.date)}",
+            f"{day.date.strftime('%m-%d')} {weekday_cn(day.date)}",
             rich_icon_pair(day.icon_day, day.icon_night),
             f"{format_weather_number(day.temp_min)}~{format_weather_number(day.temp_max)}°",
             format_precip_value(day.precip, day.precip_kind) if day.precip is not None else "—",
@@ -934,13 +933,13 @@ def build_daily_blocks(
     ]
 
     # Day/night wording is the detail people scan for; keep it collapsible.
-    detail_items = []
+    detail_items: list[RichBlock] = []
     for day in forecasts[:7]:
         wind = _plain_wind(
             day.wind_dir_day, day.wind_direction_day_degrees, day.wind_scale_day, day.wind_speed_day
         )
-        line: list = [
-            bold(f"{day.date.strftime('%m-%d')} {_weekday_cn(day.date)}"),
+        line: list[RichText] = [
+            bold(f"{day.date.strftime('%m-%d')} {weekday_cn(day.date)}"),
             f" {day.text_day} → {day.text_night}",
         ]
         if wind:
@@ -955,7 +954,7 @@ def build_daily_blocks(
     return blocks
 
 
-def build_indices_blocks(data: WeatherData) -> List[dict]:
+def build_indices_blocks(data: WeatherData) -> list[RichBlock]:
     if not data.indices:
         return build_realtime_blocks(data)
 
@@ -965,7 +964,7 @@ def build_indices_blocks(data: WeatherData) -> List[dict]:
     # With a 3-day range the later days go into collapsed sections instead of
     # repeating every index three times in one wall of text.
     dated = [index for index in data.indices if index.date is not None]
-    days = sorted({index.date.date() for index in dated})
+    days = sorted({index.date.date() for index in dated if index.date is not None})
     for offset, day in enumerate(days[1:3], start=1):
         label = "明天" if offset == 1 else "后天"
         group_blocks = _index_pair_blocks(data.indices, day, include_heading=False)
@@ -978,10 +977,11 @@ def build_indices_blocks(data: WeatherData) -> List[dict]:
     return blocks
 
 
-def build_rain_blocks(data: WeatherData) -> List[dict]:
+def build_rain_blocks(data: WeatherData) -> list[RichBlock]:
+    rows: list[Sequence[RichText]]
     blocks = build_header(data, "降水预报")
     summary = (data.summary or "").split("\n")
-    for line in _display_summary_lines("\n".join(summary)):
+    for line in display_summary_lines("\n".join(summary)):
         blocks.append(paragraph(italic(line)))
 
     if data.minutely:
@@ -1019,9 +1019,9 @@ def build_rain_blocks(data: WeatherData) -> List[dict]:
 def build_weather_blocks(
     data: WeatherData,
     view_type: str = "default",
-    days: Optional[int] = None,
+    days: (int) | None = None,
     start_day: int = 0,
-) -> List[dict]:
+) -> list[RichBlock]:
     """Rich counterpart of :func:`utils.formatter.format_weather_response`."""
     if view_type == "hourly":
         return build_hourly_blocks(data, days)
@@ -1034,7 +1034,7 @@ def build_weather_blocks(
     return build_realtime_blocks(data)
 
 
-def build_rain_alert_blocks(data: WeatherData) -> List[dict]:
+def build_rain_alert_blocks(data: WeatherData) -> list[RichBlock]:
     """Push notification for the rain watcher."""
     return [
         heading([ui_icon_rich("rain_alert"), " 降雨提醒"], size=2),
@@ -1044,16 +1044,16 @@ def build_rain_alert_blocks(data: WeatherData) -> List[dict]:
     ]
 
 
-def build_alert_push_blocks(data: WeatherData, alert) -> List[dict]:
+def build_alert_push_blocks(data: WeatherData, alert: WarningAlert) -> list[RichBlock]:
     """One official warning, pushed on its own so it cannot be scrolled past."""
     level = normalize_warning_level(alert.level)
     title = alert.title if not level or level in alert.title else f"{alert.title}（{level}）"
 
-    blocks: List[dict] = [
+    blocks: list[RichBlock] = [
         heading([weather_icon_rich(alert_icon_code(alert)), f" {title}"], size=2),
         paragraph([bold(data.location_name), f" · {alert.source or '官方预警'}"]),
     ]
-    timing = []
+    timing: list[str] = []
     if alert.pub_time:
         timing.append(f"发布 {alert.pub_time.strftime('%m-%d %H:%M')}")
     if alert.expire_time:
@@ -1074,8 +1074,8 @@ def build_alert_push_blocks(data: WeatherData, alert) -> List[dict]:
 
 
 def build_event_push_blocks(
-    data: WeatherData, title: str, detail: str, *, icon_key: Optional[str] = None
-) -> List[dict]:
+    data: WeatherData, title: str, detail: str, *, icon_key: (str) | None = None
+) -> list[RichBlock]:
     """Threshold event (air quality / temperature / wind) push.
 
     ``icon_key`` is a :data:`utils.weather_icons.UI_ICON_CODES` key so the
@@ -1092,13 +1092,13 @@ def build_event_push_blocks(
     ]
 
 
-def build_active_typhoon_blocks(storms: list, location_name: str = "") -> List[dict]:
+def build_active_typhoon_blocks(storms: Sequence[TropicalStorm], location_name: str = "") -> list[RichBlock]:
     """Rich list for active storms that do not currently threaten a location."""
     from services.typhoon import storm_type_label
 
-    items = []
+    items: list[RichText] = []
     for storm in storms[:6]:
-        line: list = [bold(storm.display_name)]
+        line: list[RichText] = [bold(storm.display_name)]
         if storm.now is not None:
             line.extend([
                 f" · {storm_type_label(storm.now.type)}",
@@ -1106,7 +1106,7 @@ def build_active_typhoon_blocks(storms: list, location_name: str = "") -> List[d
             ])
         items.append(line)
 
-    blocks: List[dict] = [
+    blocks: list[RichBlock] = [
         heading([ui_icon_rich("typhoon"), " 当前活跃台风"], size=2),
         bullet_list(items),
     ]
@@ -1118,14 +1118,15 @@ def build_active_typhoon_blocks(storms: list, location_name: str = "") -> List[d
     return blocks
 
 
-def build_typhoon_push_blocks(threat, location_name: str) -> List[dict]:
+def build_typhoon_push_blocks(threat: StormThreat, location_name: str) -> list[RichBlock]:
+    rows: list[Sequence[RichText]]
     """Tropical cyclone alert: what it is, where it is, and where it goes next."""
     from services.typhoon import format_threat_summary, hours_until, storm_type_label
 
     storm = threat.storm
     now_point = storm.now
 
-    blocks: List[dict] = [
+    blocks: list[RichBlock] = [
         heading([ui_icon_rich("typhoon"), f" {format_threat_summary(threat)}"], size=2)
     ]
     blocks.append(paragraph([bold(location_name), f" · 距中心约 {threat.distance_km:.0f}km"]))

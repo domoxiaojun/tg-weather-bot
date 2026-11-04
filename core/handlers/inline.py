@@ -1,3 +1,7 @@
+from core.handlers.common import parse_weather_request
+from core.contexts import BotContext
+from typing import final, TypedDict
+from collections.abc import Sequence
 import asyncio
 from uuid import uuid4
 
@@ -6,21 +10,20 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
-    InputTextMessageContent,
+    InputTextMessageContent, InputMessageContent, InlineQueryResult,
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.ext import ContextTypes
 
 from core.config import settings
 from core.handlers.common import BotDependencies, parse_location_and_view
 from core.handlers.special_queries import (
-    extract_special_query,
+    SpecialQueryResult, extract_special_query,
     resolve_tide,
     resolve_typhoon,
 )
 from services.telegram_rich import (
-    bold,
+    RichBlock, bold,
     bullet_list,
     heading,
     input_rich_message_content,
@@ -32,18 +35,25 @@ from utils.rich_formatter import build_weather_blocks
 from utils.weather_icons import weather_icon_rich
 
 
+class ArticleOptions(TypedDict):
+    id: str
+    title: str
+    description: str
+    reply_markup: InlineKeyboardMarkup | None
+
+
 def _article_variants(
     *,
     result_id: str,
     title: str,
     description: str,
-    blocks: list,
+    blocks: Sequence[RichBlock],
     fallback_text: str,
-    fallback_parse_mode=None,
-    reply_markup=None,
+    fallback_parse_mode: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[InlineQueryResultArticle, InlineQueryResultArticle]:
     """Build matching rich/plain articles with the same stable result id."""
-    common = {
+    common: ArticleOptions = {
         "id": result_id,
         "title": title,
         "description": description,
@@ -53,7 +63,7 @@ def _article_variants(
         **common,
         # PTB 22.8 has no typed InputRichMessageContent yet, but accepts and
         # serializes the Bot API dictionary without altering it.
-        input_message_content=input_rich_message_content(blocks=blocks),
+        input_message_content=InputMessageContent(api_kwargs=input_rich_message_content(blocks=blocks)),
     )
     plain_result = InlineQueryResultArticle(
         **common,
@@ -65,6 +75,7 @@ def _article_variants(
     return rich_result, plain_result
 
 
+@final
 class InlineHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
@@ -72,14 +83,16 @@ class InlineHandlers:
     @staticmethod
     async def _answer(
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        rich_results: list,
-        plain_results: list,
+        context: BotContext,
+        rich_results: Sequence[InlineQueryResult],
+        plain_results: Sequence[InlineQueryResult],
         *,
         cache_time: int,
     ) -> None:
         """Prefer rich inline content, retry the same query with plain results."""
         inline_query = update.inline_query
+        if inline_query is None:
+            return
         if await rich.answer_inline_query(
             context.bot,
             inline_query.id,
@@ -88,13 +101,13 @@ class InlineHandlers:
             is_personal=True,
         ):
             return
-        await inline_query.answer(plain_results, cache_time=cache_time, is_personal=True)
+        _ = await inline_query.answer(plain_results, cache_time=cache_time, is_personal=True)
 
     async def _answer_special(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        payload,
+        context: BotContext,
+        payload: SpecialQueryResult,
         *,
         cache_time: int,
     ) -> None:
@@ -126,7 +139,7 @@ class InlineHandlers:
     async def _answer_notice(
         self,
         update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        context: BotContext,
         *,
         title: str,
         description: str,
@@ -149,8 +162,10 @@ class InlineHandlers:
             cache_time=cache_time,
         )
 
-    async def handle_inline_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def handle_inline_query(self, update: Update, context: BotContext):
         """Handle ``@bot 城市`` queries with rich result content and fallback."""
+        if update.inline_query is None:
+            return
         query = update.inline_query.query.strip()
 
         location_query = None
@@ -179,16 +194,16 @@ class InlineHandlers:
             ]
             fallback = (
                 "🌤️ <b>DomoWeather 使用方法</b>\n\n"
-                "📍 <b>方式1：位置查询</b>\n"
-                "   开启位置权限，直接回车即可\n\n"
-                "✍️ <b>方式2：文本查询</b>\n"
-                "   • <code>北京</code> - 今日天气\n"
-                "   • <code>上海 3</code> - 未来3天\n"
-                "   • <code>广州 24h</code> - 逐小时\n"
-                "   • <code>深圳 降水</code> - 降水预报\n"
-                "   • <code>杭州 指数</code> - 生活指数\n"
-                "   • <code>台风</code> / <code>台风 珠海</code> - 活跃台风\n"
-                "   • <code>潮汐 青岛</code> - 当日高低潮"
+                + "📍 <b>方式1：位置查询</b>\n"
+                + "   开启位置权限，直接回车即可\n\n"
+                + "✍️ <b>方式2：文本查询</b>\n"
+                + "   • <code>北京</code> - 今日天气\n"
+                + "   • <code>上海 3</code> - 未来3天\n"
+                + "   • <code>广州 24h</code> - 逐小时\n"
+                + "   • <code>深圳 降水</code> - 降水预报\n"
+                + "   • <code>杭州 指数</code> - 生活指数\n"
+                + "   • <code>台风</code> / <code>台风 珠海</code> - 活跃台风\n"
+                + "   • <code>潮汐 青岛</code> - 当日高低潮"
             )
             rich_result, plain_result = _article_variants(
                 result_id=str(uuid4()),
@@ -251,6 +266,8 @@ class InlineHandlers:
                 await self._answer_special(update, context, payload, cache_time=60)
                 return
 
+            if not location_query:
+                return
             data = await asyncio.wait_for(
                 self.deps.weather_service.get_fused_weather(location_query, profile="full"),
                 timeout=8.0,
@@ -269,7 +286,9 @@ class InlineHandlers:
                 return
 
             summary_short = data.summary.split("\n")[0] if data.summary else ""
-            specs = [
+            if query:
+                _parsed_location, view_type, start_day, days = parse_weather_request(query.split(), data)
+            specs: list[tuple[str, str, str, str, int | None]] = [
                 ("default", f"🌤️ {data.location_name} · 实时", f"{data.now_text} {data.now_temp}°C · {summary_short[:35]}", "default", None),
                 ("daily3", f"📅 {data.location_name} · 未来3天", "详细逐日预报", "daily", 3),
                 ("daily7", f"📅 {data.location_name} · 未来7天", "一周天气趋势", "daily", 7),
@@ -281,9 +300,22 @@ class InlineHandlers:
             if data.indices:
                 specs.append(("indices", f"💡 {data.location_name} · 生活指数", "穿衣、洗车、运动等建议", "indices", None))
 
-            rich_results = []
-            plain_results = []
-            tags = []
+            rich_results: list[InlineQueryResultArticle] = []
+            plain_results: list[InlineQueryResultArticle] = []
+            tags: list[str] = []
+            if view_type != "default":
+                exact_blocks = build_weather_blocks(data, view_type=view_type, days=days, start_day=start_day)
+                exact_text = format_weather_response(data, view_type=view_type, days=days, start_day=start_day)
+                label = {"daily": "指定日期预报", "hourly": f"未来 {days or 24} 小时", "rain": "降水预报", "indices": "生活指数"}.get(view_type, "天气预报")
+                exact_rich, exact_plain = _article_variants(
+                    result_id=str(uuid4()), title=f"🌤️ {data.location_name} · {label}",
+                    description="按你指定的日期和数量查询", blocks=exact_blocks,
+                    fallback_text=exact_text, fallback_parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=get_weather_keyboard(data.location_name, coords=data.coords, view_type=view_type),
+                )
+                tags.append("requested")
+                rich_results.append(exact_rich)
+                plain_results.append(exact_plain)
             for tag, title, description, result_view, result_days in specs:
                 result_id = str(uuid4())
                 keyboard = get_weather_keyboard(
@@ -313,7 +345,7 @@ class InlineHandlers:
                 preferred = "hourly24" if (days or 24) >= 24 else "hourly12"
             elif view_type in {"rain", "indices"}:
                 preferred = view_type
-            if preferred in tags:
+            if preferred is not None and preferred in tags and "requested" not in tags:
                 index = tags.index(preferred)
                 if index > 0:
                     tags.insert(0, tags.pop(index))
@@ -340,7 +372,7 @@ class InlineHandlers:
                 ],
                 fallback_text=(
                     f"⏳ 正在为 {data.location_name} 撰写 AI 天气日报…\n"
-                    "通常需要 10-30 秒；若长时间没有更新，请回到输入框重新选择一次。"
+                    + "通常需要 10-30 秒；若长时间没有更新，请回到输入框重新选择一次。"
                 ),
                 reply_markup=loading_keyboard,
             )

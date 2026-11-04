@@ -1,13 +1,19 @@
+from typing import override
+from domain.payloads import ObjectMap, is_object, as_object, as_objects, as_list, text_value, optional_text, decode_json
+from typing import final
 import asyncio
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Literal, Optional
+from typing import Literal, TypedDict
+from collections.abc import Coroutine, Mapping
+from zoneinfo import ZoneInfo
 
 import httpx
 from loguru import logger
 
 from adapters.base import WeatherAdapter
 from core.config import settings
+from domain.locations import GeoLocation, ResolvedLocation, parse_geo_location, parse_coordinates, resolve_effective_location
 from domain.models import (
     AirQuality,
     HistoricalDaySummary,
@@ -27,7 +33,24 @@ from domain.models import (
 )
 
 
+type HourKey = tuple[str, int] | tuple[str, int, int, int, int]
+type QueryParams = Mapping[str, str | int | float | bool]
+
+
+class StormMeta(TypedDict):
+    id: str
+    name: str
+    basin: str
+    year: str
+    is_active: bool
+
+
 WeatherProfile = Literal["full", "card", "hourly", "daily", "rain", "indices"]
+
+def profile_for_view(view: str) -> WeatherProfile:
+    profiles: dict[str, WeatherProfile] = {"hourly": "hourly", "daily": "daily", "rain": "rain", "indices": "indices"}
+    return profiles.get(view, "full")
+
 
 # Grid weather (numerical model, 3-5 km) is requested instead of city weather
 # when the geocoded city sits this far from the coordinates the user supplied.
@@ -37,6 +60,7 @@ GRID_FALLBACK_HOURS = {"24h": "24h", "72h": "72h", "168h": "72h"}
 GRID_FALLBACK_DAYS = {"3d": "3d", "7d": "7d", "10d": "7d", "15d": "7d", "30d": "7d"}
 
 
+@final
 class QWeatherAdapter(WeatherAdapter):
     # Optional enrichments (history/air panels/indices) get a bounded
     # wait so one hung endpoint cannot drag every /tq to the full HTTP timeout.
@@ -46,7 +70,7 @@ class QWeatherAdapter(WeatherAdapter):
 
     _UNAVAILABLE_MARKER = "__qweather_data_unavailable__"
 
-    def __init__(self):
+    def __init__(self) -> None:
         from services.qweather_auth import build_signer
 
         self.api_key = settings.qweather_api_key
@@ -57,7 +81,7 @@ class QWeatherAdapter(WeatherAdapter):
         if self._jwt_signer is None:
             logger.info("QWeather auth: API key")
 
-    def _auth_headers(self) -> Dict[str, str]:
+    def _auth_headers(self) -> dict[str, str]:
         if self._jwt_signer is not None:
             try:
                 return {"Authorization": f"Bearer {self._jwt_signer.token()}"}
@@ -68,48 +92,44 @@ class QWeatherAdapter(WeatherAdapter):
                     raise
         return {"X-QW-Api-Key": self.api_key or ""}
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         await self.client.aclose()
 
     @classmethod
-    def _is_unavailable_marker(cls, value: Any) -> bool:
-        return isinstance(value, dict) and value.get(cls._UNAVAILABLE_MARKER) is True
+    def _is_unavailable_marker(cls, value: object) -> bool:
+        return as_object(value).get(cls._UNAVAILABLE_MARKER) is True
 
     @staticmethod
-    def _is_data_not_available_error(data: Any) -> bool:
-        if not isinstance(data, dict):
-            return False
-        error = data.get("error")
-        if not isinstance(error, dict):
-            return False
+    def _is_data_not_available_error(data: object) -> bool:
+        error = as_object(as_object(data).get("error"))
         error_type = str(error.get("type") or "")
         error_title = str(error.get("title") or "")
         return "data-not-available" in error_type or error_title.lower() == "data not available"
 
     @classmethod
-    def _unavailable_marker(cls, endpoint: str) -> Dict[str, Any]:
+    def _unavailable_marker(cls, endpoint: str) -> ObjectMap:
         return {cls._UNAVAILABLE_MARKER: True, "endpoint": endpoint}
 
     async def _request(
         self,
         endpoint: str,
-        params: Optional[Dict[str, Any]] = None,
+        params: QueryParams | None = None,
         *,
         allow_data_unavailable: bool = False,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> (ObjectMap) | None:
         """Request QWeather using the new full-path API style."""
         if not endpoint.startswith("/"):
             raise ValueError(f"QWeather endpoint must start with '/': {endpoint}")
 
         request_params = dict(params or {})
-        request_params.setdefault("lang", "zh")
+        _ = request_params.setdefault("lang", "zh")
         headers = self._auth_headers()
         url = f"{self.base_url}{endpoint}"
 
         try:
             response = await self.client.get(url, params=request_params, headers=headers)
             try:
-                data = response.json()
+                data = as_object(decode_json(response.content))
             except ValueError:
                 data = None
 
@@ -129,7 +149,7 @@ class QWeatherAdapter(WeatherAdapter):
                 )
                 return None
 
-            if not isinstance(data, dict):
+            if not data:
                 logger.warning(
                     "QWeather API returned non-JSON success body: {} - {}",
                     endpoint,
@@ -151,40 +171,41 @@ class QWeatherAdapter(WeatherAdapter):
             return None
 
     @staticmethod
-    def _to_float(value: Any, default: float = 0.0) -> float:
+    def _to_float(value: object, default: float = 0.0) -> float:
         if value is None or value == "":
             return default
         try:
-            return float(value)
+            return float(value) if isinstance(value, (str, int, float)) else default
         except (TypeError, ValueError):
             match = re.search(r"-?\d+(?:\.\d+)?", str(value))
             return float(match.group(0)) if match else default
 
     @classmethod
-    def _to_int(cls, value: Any, default: int = 0) -> int:
+    def _to_int(cls, value: object, default: int = 0) -> int:
         return int(round(cls._to_float(value, float(default))))
 
     @classmethod
-    def _optional_float(cls, value: Any) -> Optional[float]:
+    def _optional_float(cls, value: object) -> (float) | None:
         """Parse an optional numeric field; unparseable values are missing, never 0."""
         if value in (None, ""):
             return None
         try:
-            return float(value)
+            return float(value) if isinstance(value, (str, int, float)) else None
         except (TypeError, ValueError):
             match = re.search(r"-?\d+(?:\.\d+)?", str(value))
             return float(match.group(0)) if match else None
 
     @classmethod
-    def _optional_int(cls, value: Any) -> Optional[int]:
+    def _optional_int(cls, value: object) -> (int) | None:
         parsed = cls._optional_float(value)
         return int(round(parsed)) if parsed is not None else None
 
     @staticmethod
-    def _as_text(value: Any) -> str:
+    def _as_text(value: object) -> str:
         if value is None:
             return ""
-        if isinstance(value, dict):
+        if is_object(value):
+            value = as_object(value)
             for key in ("name", "text", "category", "code"):
                 if value.get(key):
                     return str(value[key])
@@ -192,8 +213,8 @@ class QWeatherAdapter(WeatherAdapter):
         return str(value)
 
     @staticmethod
-    def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
-        if not value:
+    def _parse_datetime(value: object) -> (datetime) | None:
+        if not isinstance(value, str) or not value:
             return None
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -202,11 +223,11 @@ class QWeatherAdapter(WeatherAdapter):
             return None
 
     @classmethod
-    def _coord_location(cls, lon: Any, lat: Any) -> str:
+    def _coord_location(cls, lon: object, lat: object) -> str:
         return f"{cls._to_float(lon):.2f},{cls._to_float(lat):.2f}"
 
     @staticmethod
-    def _zone_or_none(tz_name: Optional[str]):
+    def _zone_or_none(tz_name: str | None) -> ZoneInfo | None:
         if not tz_name:
             return None
         try:
@@ -226,17 +247,11 @@ class QWeatherAdapter(WeatherAdapter):
         return 2 * 6371.0 * asin(min(1.0, sqrt(h)))
 
     @classmethod
-    def _parse_coords(cls, location: str) -> Optional[tuple]:
-        parts = str(location).split(",")
-        if len(parts) != 2:
-            return None
-        try:
-            return float(parts[0]), float(parts[1])
-        except ValueError:
-            return None
+    def _parse_coords(cls, location: str) -> tuple[float, float] | None:
+        return parse_coordinates(location)
 
     @staticmethod
-    def _seconds_until_local_midnight(tz_name: Optional[str]) -> int:
+    def _seconds_until_local_midnight(tz_name: (str) | None) -> int:
         """Indices are per-location daily data; expire them at the location's midnight."""
         tzinfo = None
         if tz_name:
@@ -266,69 +281,59 @@ class QWeatherAdapter(WeatherAdapter):
                 return f"geo:{lon:.2f},{lat:.2f}"
         return f"geo:{normalized}"
 
-    async def get_geo_location(self, location: str) -> Optional[Dict[str, Any]]:
-        """Resolve location string to Location ID and coordinates."""
+    async def get_geo_location(self, location: str) -> GeoLocation | None:
+        """Resolve and validate one city, preserving the provider coordinates."""
         from utils.cache import cache
 
         cache_key = self._geo_cache_key(location)
-        cached = await cache.get(cache_key)
-        if isinstance(cached, dict):
-            logger.debug(f"地理位置缓存命中: {location}")
+        cached = parse_geo_location(await cache.get(cache_key))
+        if cached is not None:
             return cached
 
-        async def resolve_location() -> Optional[Dict[str, Any]]:
+        async def resolve_location() -> GeoLocation | None:
             data = await self._request("/geo/v2/city/lookup", {"location": location})
-            if data and data.get("location"):
-                return data["location"][0]
-
-            if "," in location:
+            records = as_list(as_object(data).get("location"))
+            if records:
+                return parse_geo_location(records[0])
+            # Only simplify display names, never reinterpret a longitude as a city.
+            if "," in location and parse_coordinates(location) is None:
                 simple_loc = location.split(",")[0].strip()
                 if simple_loc:
-                    logger.debug(f"Retrying geo lookup with simplified name: '{simple_loc}'")
                     data = await self._request("/geo/v2/city/lookup", {"location": simple_loc})
-                    if data and data.get("location"):
-                        return data["location"][0]
+                    records = as_list(as_object(data).get("location"))
+                    if records:
+                        return parse_geo_location(records[0])
             return None
 
-        resolved = await cache.get_or_set(cache_key, resolve_location, ttl=self._GEO_CACHE_TTL)
-        return resolved if isinstance(resolved, dict) else None
+        return parse_geo_location(await cache.get_or_set(cache_key, resolve_location, ttl=self._GEO_CACHE_TTL))
 
-    async def get_geo_candidates(self, location: str, limit: int = 4) -> list:
-        """Return multiple geo matches so callers can disambiguate same-name cities."""
+    async def get_geo_candidates(self, location: str, limit: int = 4) -> list[GeoLocation]:
         from utils.cache import cache
 
-        cache_key = f"{self._geo_cache_key(location)}:multi"
-
-        async def resolve_candidates() -> Optional[list]:
+        async def resolve_candidates() -> list[GeoLocation] | None:
             data = await self._request("/geo/v2/city/lookup", {"location": location})
-            records = data.get("location") if data else None
-            if not isinstance(records, list):
-                return None
-            return [
-                {key: record.get(key) for key in ("id", "name", "adm1", "adm2", "lon", "lat", "tz")}
-                for record in records[:10]
-                if isinstance(record, dict)
-            ]
+            return [geo for raw in as_list(as_object(data).get("location"))[:10]
+                    if (geo := parse_geo_location(raw)) is not None] or None
 
-        candidates = await cache.get_or_set(cache_key, resolve_candidates, ttl=self._GEO_CACHE_TTL)
-        if not isinstance(candidates, list):
-            return []
-        return candidates[:limit]
+        values = await cache.get_or_set(
+            f"{self._geo_cache_key(location)}:multi", resolve_candidates, ttl=self._GEO_CACHE_TTL,
+        )
+        return [geo for raw in as_list(values)[:limit] if (geo := parse_geo_location(raw)) is not None]
 
     async def _cached_request(
         self,
         cache_key: str,
         endpoint: str,
-        params: Optional[Dict[str, Any]],
+        params: QueryParams | None,
         *,
         ttl: int,
-        unavailable_ttl: Optional[int] = None,
+        unavailable_ttl: (int) | None = None,
         allow_data_unavailable: bool = False,
         force_refresh: bool = False,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> (ObjectMap) | None:
         from utils.cache import cache
 
-        def resolve_ttl(value: Dict[str, Any]) -> int:
+        def resolve_ttl(value: ObjectMap) -> int:
             if unavailable_ttl is not None and self._is_unavailable_marker(value):
                 return unavailable_ttl
             return ttl
@@ -343,16 +348,16 @@ class QWeatherAdapter(WeatherAdapter):
             ttl=resolve_ttl,
             force_refresh=force_refresh,
         )
-        return value if isinstance(value, dict) else None
+        return as_object(value) or None
 
-    def _map_daily(self, daily_data: Optional[Dict[str, Any]]) -> List[DailyForecast]:
-        daily_list: List[DailyForecast] = []
+    def _map_daily(self, daily_data: (ObjectMap) | None) -> list[DailyForecast]:
+        daily_list: list[DailyForecast] = []
         if not daily_data:
             return daily_list
 
-        for d in daily_data.get("daily", []):
+        for d in as_objects(daily_data.get("daily")):
             try:
-                forecast_date = datetime.strptime(d["fxDate"], "%Y-%m-%d")
+                forecast_date = datetime.strptime(text_value(d["fxDate"]), "%Y-%m-%d")
                 temp_min = self._optional_float(d.get("tempMin"))
                 temp_max = self._optional_float(d.get("tempMax"))
             except (KeyError, TypeError, ValueError) as e:
@@ -366,28 +371,28 @@ class QWeatherAdapter(WeatherAdapter):
                     date=forecast_date,
                     temp_min=temp_min,
                     temp_max=temp_max,
-                    text_day=d.get("textDay", ""),
-                    icon_day=d.get("iconDay", ""),
-                    text_night=d.get("textNight", ""),
-                    icon_night=d.get("iconNight", ""),
+                    text_day=text_value(d.get("textDay")),
+                    icon_day=text_value(d.get("iconDay")),
+                    text_night=text_value(d.get("textNight")),
+                    icon_night=text_value(d.get("iconNight")),
                     precip=self._optional_float(d.get("precip")),
                     precip_kind="amount" if d.get("precip") not in (None, "") else None,
                     precip_source="qweather" if d.get("precip") not in (None, "") else None,
-                    sunrise=d.get("sunrise"),
-                    sunset=d.get("sunset"),
-                    moon_phase=d.get("moonPhase"),
-                    moon_rise=d.get("moonrise"),
-                    moon_set=d.get("moonset"),
+                    sunrise=optional_text(d.get("sunrise")),
+                    sunset=optional_text(d.get("sunset")),
+                    moon_phase=optional_text(d.get("moonPhase")),
+                    moon_rise=optional_text(d.get("moonrise")),
+                    moon_set=optional_text(d.get("moonset")),
                     humidity=self._optional_int(d.get("humidity")),
                     vis=self._optional_float(d.get("vis")),
-                    uv_index=d.get("uvIndex"),
+                    uv_index=optional_text(d.get("uvIndex")),
                     pressure=self._optional_float(d.get("pressure")),
                     cloud=self._optional_int(d.get("cloud")),
-                    wind_dir_day=d.get("windDirDay"),
-                    wind_scale_day=d.get("windScaleDay"),
+                    wind_dir_day=optional_text(d.get("windDirDay")),
+                    wind_scale_day=optional_text(d.get("windScaleDay")),
                     wind_speed_day=self._optional_float(d.get("windSpeedDay")),
-                    wind_dir_night=d.get("windDirNight"),
-                    wind_scale_night=d.get("windScaleNight"),
+                    wind_dir_night=optional_text(d.get("windDirNight")),
+                    wind_scale_night=optional_text(d.get("windScaleNight")),
                     wind_speed_night=self._optional_float(d.get("windSpeedNight")),
                     field_sources={
                         "temperature": "qweather",
@@ -399,12 +404,12 @@ class QWeatherAdapter(WeatherAdapter):
 
     def _map_hourly(
         self,
-        hourly_data: Optional[Dict[str, Any]],
-        now_data: Dict[str, Any],
-    ) -> List[HourlyForecast]:
-        hourly_list: List[HourlyForecast] = []
+        hourly_data: (ObjectMap) | None,
+        now_data: ObjectMap,
+    ) -> list[HourlyForecast]:
+        hourly_list: list[HourlyForecast] = []
         if hourly_data:
-            for h in hourly_data.get("hourly", []):
+            for h in as_objects(hourly_data.get("hourly")):
                 fx_time = self._parse_datetime(h.get("fxTime"))
                 temp = self._optional_float(h.get("temp"))
                 if fx_time is None or temp is None:
@@ -420,14 +425,14 @@ class QWeatherAdapter(WeatherAdapter):
                     HourlyForecast(
                         time=fx_time,
                         temp=temp,
-                        text=h.get("text", ""),
-                        icon=h.get("icon", ""),
+                        text=text_value(h.get("text")),
+                        icon=text_value(h.get("icon")),
                         pop=self._optional_float(h.get("pop")),
                         precip=precip,
                         precip_kind="amount" if precip is not None else None,
                         precip_source="qweather" if precip is not None else None,
-                        wind_dir=h.get("windDir", ""),
-                        wind_scale=h.get("windScale", ""),
+                        wind_dir=text_value(h.get("windDir")),
+                        wind_scale=text_value(h.get("windScale")),
                         wind_speed=wind_speed,
                         humidity=humidity,
                         pressure=self._optional_float(h.get("pressure")),
@@ -444,7 +449,7 @@ class QWeatherAdapter(WeatherAdapter):
 
         if hourly_list and now_data:
             try:
-                now = now_data["now"]
+                now = as_object(now_data["now"])
                 current_obs_time = self._parse_datetime(now.get("obsTime"))
                 current_temp = self._optional_float(now.get("temp"))
                 if current_obs_time and current_temp is not None:
@@ -459,14 +464,14 @@ class QWeatherAdapter(WeatherAdapter):
                                 feels_like=self._optional_float(now.get("feelsLike")),
                                 feels_like_estimated=False,
                                 feels_like_source="qweather",
-                                text=now.get("text", ""),
-                                icon=now.get("icon", ""),
+                                text=text_value(now.get("text")),
+                                icon=text_value(now.get("icon")),
                                 pop=None,
                                 precip=current_precip,
                                 precip_kind="amount" if current_precip is not None else None,
                                 precip_source="qweather" if current_precip is not None else None,
-                                wind_dir=now.get("windDir", ""),
-                                wind_scale=now.get("windScale", ""),
+                                wind_dir=text_value(now.get("windDir")),
+                                wind_scale=text_value(now.get("windScale")),
                                 wind_speed=(
                                     self._optional_float(now.get("windSpeed"))
                                 ),
@@ -486,12 +491,12 @@ class QWeatherAdapter(WeatherAdapter):
 
         return hourly_list
 
-    def _map_minutely(self, minutely_data: Optional[Dict[str, Any]]) -> List[MinutelyPrecipitation]:
-        minutely_list: List[MinutelyPrecipitation] = []
+    def _map_minutely(self, minutely_data: (ObjectMap) | None) -> list[MinutelyPrecipitation]:
+        minutely_list: list[MinutelyPrecipitation] = []
         if not minutely_data:
             return minutely_list
 
-        for item in minutely_data.get("minutely", []):
+        for item in as_objects(minutely_data.get("minutely")):
             fx_time = self._parse_datetime(item.get("fxTime"))
             if fx_time is None:
                 logger.warning("Skipping QWeather minutely record with unparseable fxTime")
@@ -501,7 +506,7 @@ class QWeatherAdapter(WeatherAdapter):
                     time=fx_time,
                     precip=self._to_float(item.get("precip")),
                     probability=None,
-                    precip_type=item.get("type"),
+                    precip_type=optional_text(item.get("type")),
                     precip_kind="amount",
                     interval_minutes=5,
                     source="qweather",
@@ -509,38 +514,38 @@ class QWeatherAdapter(WeatherAdapter):
             )
         return minutely_list
 
-    def _map_alerts(self, warning_data: Optional[Dict[str, Any]]) -> List[WarningAlert]:
-        alerts: List[WarningAlert] = []
+    def _map_alerts(self, warning_data: (ObjectMap) | None) -> list[WarningAlert]:
+        alerts: list[WarningAlert] = []
         if not warning_data:
             return alerts
 
-        for item in warning_data.get("alerts", []):
-            event_type = item.get("eventType") or {}
+        for item in as_objects(warning_data.get("alerts")):
+            event_type = item.get("eventType")
             color = self._as_text(item.get("color"))
             severity = self._as_text(item.get("severity"))
-            description = item.get("description") or ""
-            instruction = item.get("instruction") or ""
+            description = text_value(item.get("description"))
+            instruction = text_value(item.get("instruction"))
             text = "\n".join(part for part in (description, instruction) if part)
             alerts.append(
                 WarningAlert(
-                    title=item.get("headline") or item.get("title") or self._as_text(event_type) or "天气预警",
+                    title=text_value(item.get("headline")) or text_value(item.get("title")) or self._as_text(event_type) or "天气预警",
                     type=self._as_text(event_type),
                     level=normalize_warning_level(color if color else severity),
                     text=text,
                     pub_time=self._parse_datetime(item.get("issuedTime")) or datetime.now(),
                     source="QWeather",
                     status=self._as_text(item.get("messageType")),
-                    alert_id=item.get("id"),
+                    alert_id=optional_text(item.get("id")),
                     expire_time=self._parse_datetime(item.get("expireTime")),
                 )
             )
         return alerts
 
-    def _map_air_quality(self, air_data: Optional[Dict[str, Any]]) -> Optional[AirQuality]:
+    def _map_air_quality(self, air_data: (ObjectMap) | None) -> (AirQuality) | None:
         if not air_data:
             return None
 
-        indexes = air_data.get("indexes") or []
+        indexes = as_objects(air_data.get("indexes"))
         if not indexes:
             return None
 
@@ -549,11 +554,11 @@ class QWeatherAdapter(WeatherAdapter):
         selected = selected or next((i for i in indexes if str(i.get("code", "")).lower() != "qaqi"), None)
         selected = selected or indexes[0]
 
-        primary = selected.get("primaryPollutant") or {}
-        health = selected.get("health") or {}
-        advice = health.get("advice") or {}
+        primary = as_object(selected.get("primaryPollutant"))
+        health = as_object(selected.get("health"))
+        advice = as_object(health.get("advice"))
 
-        pollutants: dict[str, Optional[float]] = {
+        pollutants: dict[str, (float) | None] = {
             "pm2p5": None,
             "pm10": None,
             "o3": None,
@@ -561,9 +566,9 @@ class QWeatherAdapter(WeatherAdapter):
             "no2": None,
             "co": None,
         }
-        units = {}
-        sub_indexes = {}
-        for pollutant in air_data.get("pollutants", []):
+        units: dict[str, str] = {}
+        sub_indexes: dict[str, str] = {}
+        for pollutant in as_objects(air_data.get("pollutants")):
             code = re.sub(
                 r"[^a-z0-9]",
                 "",
@@ -575,11 +580,11 @@ class QWeatherAdapter(WeatherAdapter):
                 target = code
             else:
                 continue
-            concentration = pollutant.get("concentration") or {}
+            concentration = as_object(pollutant.get("concentration"))
             pollutants[target] = self._optional_float(concentration.get("value"))
             if concentration.get("unit"):
                 units[target] = str(concentration["unit"])
-            sub = next((i for i in pollutant.get("subIndexes", [])
+            sub = next((i for i in as_objects(pollutant.get("subIndexes"))
                         if i.get("code") == selected.get("code")), None)
             if sub is not None:
                 value = sub.get("aqiDisplay")
@@ -603,7 +608,9 @@ class QWeatherAdapter(WeatherAdapter):
             sensitive_advice=self._as_text(advice.get("sensitivePopulation")),
             category=self._as_text(selected.get("category") or selected.get("level")),
             primary=self._as_text(primary),
-            **pollutants,
+            pm2p5=pollutants["pm2p5"], pm10=pollutants["pm10"],
+            o3=pollutants["o3"], so2=pollutants["so2"],
+            no2=pollutants["no2"], co=pollutants["co"],
             description=self._as_text(advice.get("generalPopulation") or health.get("effect")),
             source="qweather",
             field_sources={
@@ -614,15 +621,13 @@ class QWeatherAdapter(WeatherAdapter):
 
     def _map_hourly_air_quality(
         self,
-        air_data: Optional[Dict[str, Any]],
-    ) -> Dict[tuple, AirQuality]:
+        air_data: (ObjectMap) | None,
+    ) -> dict[HourKey, AirQuality]:
         if not air_data:
             return {}
-        records = air_data.get("hours") or air_data.get("hourly") or []
-        mapped: Dict[tuple, AirQuality] = {}
-        for record in records if isinstance(records, list) else []:
-            if not isinstance(record, dict):
-                continue
+        records = air_data.get("hours") or air_data.get("hourly")
+        mapped: dict[HourKey, AirQuality] = {}
+        for record in as_objects(records):
             forecast_time = self._parse_datetime(
                 record.get("forecastTime") or record.get("fxTime") or record.get("time")
             )
@@ -644,15 +649,13 @@ class QWeatherAdapter(WeatherAdapter):
 
     def _map_daily_air_quality(
         self,
-        air_data: Optional[Dict[str, Any]],
-    ) -> Dict[date, AirQuality]:
+        air_data: (ObjectMap) | None,
+    ) -> dict[date, AirQuality]:
         if not air_data:
             return {}
-        records = air_data.get("days") or air_data.get("daily") or []
-        mapped = {}
-        for record in records if isinstance(records, list) else []:
-            if not isinstance(record, dict):
-                continue
+        records = air_data.get("days") or air_data.get("daily")
+        mapped: dict[date, AirQuality] = {}
+        for record in as_objects(records):
             forecast_time = self._parse_datetime(
                 record.get("forecastStartTime")
                 or record.get("forecastDate")
@@ -663,12 +666,12 @@ class QWeatherAdapter(WeatherAdapter):
                 mapped[forecast_time.date()] = air_quality
         return mapped
 
-    def _map_history(self, history_data: Optional[Dict[str, Any]]) -> Optional[HistoricalDaySummary]:
+    def _map_history(self, history_data: (ObjectMap) | None) -> (HistoricalDaySummary) | None:
         """Map Time Machine's weatherDaily block (field names differ from /v7/weather)."""
         if not history_data or self._is_unavailable_marker(history_data):
             return None
-        daily = history_data.get("weatherDaily")
-        if not isinstance(daily, dict):
+        daily = as_object(history_data.get("weatherDaily"))
+        if not daily:
             return None
         raw_date = str(daily.get("date") or "")
         try:
@@ -688,30 +691,30 @@ class QWeatherAdapter(WeatherAdapter):
         )
 
     @staticmethod
-    def _map_air_stations(air_data: Optional[Dict[str, Any]]) -> List[str]:
+    def _map_air_stations(air_data: (ObjectMap) | None) -> list[str]:
         """Nearby station names, already present in the current AQI response."""
-        if not isinstance(air_data, dict):
+        if not is_object(air_data):
             return []
-        names = []
-        for station in air_data.get("stations") or []:
-            if isinstance(station, dict):
+        names: list[str] = []
+        for station in as_objects(air_data.get("stations")):
+            if station:
                 name = str(station.get("name") or "").strip()
                 if name and name not in names:
                     names.append(name)
         return names[:5]
 
-    def _map_indices(self, indices_data: Optional[Dict[str, Any]]) -> List[LifeIndex]:
+    def _map_indices(self, indices_data: (ObjectMap) | None) -> list[LifeIndex]:
         if not indices_data:
             return []
-        indices: List[LifeIndex] = []
-        for i in indices_data.get("daily", []):
+        indices: list[LifeIndex] = []
+        for i in as_objects(indices_data.get("daily")):
             try:
                 indices.append(
                     LifeIndex(
-                        type=i["type"],
-                        name=i["name"],
-                        category=i["category"],
-                        text=i.get("text", ""),
+                        type=text_value(i["type"]),
+                        name=text_value(i["name"]),
+                        category=text_value(i["category"]),
+                        text=text_value(i.get("text")),
                         date=self._parse_datetime(i.get("date")),
                         value=str(i.get("level")) if i.get("level") not in (None, "") else None,
                         source="qweather",
@@ -725,7 +728,7 @@ class QWeatherAdapter(WeatherAdapter):
     # Tides (GeoAPI POI type=TSTA, then /v7/ocean/tide)
     # ------------------------------------------------------------------ #
 
-    async def get_tide_stations(self, lon: float, lat: float, limit: int = 5) -> List[TideStation]:
+    async def get_tide_stations(self, lon: float, lat: float, limit: int = 5) -> list[TideStation]:
         """Nearest tide stations. /v7/ocean/tide needs a station id, not a city."""
         coord = self._coord_location(lon, lat)
         data = await self._cached_request(
@@ -741,10 +744,10 @@ class QWeatherAdapter(WeatherAdapter):
 
         # Verified against the live API: POI lookup returns "poi" (city lookup
         # is the one that uses "location").
-        records = data.get("poi") or []
-        stations = []
-        for raw in records if isinstance(records, list) else []:
-            if not isinstance(raw, dict) or not raw.get("id"):
+        records = data.get("poi")
+        stations: list[TideStation] = []
+        for raw in as_objects(records):
+            if not raw.get("id"):
                 continue
             station_lon = self._optional_float(raw.get("lon"))
             station_lat = self._optional_float(raw.get("lat"))
@@ -765,7 +768,7 @@ class QWeatherAdapter(WeatherAdapter):
         stations.sort(key=lambda s: s.distance_km if s.distance_km is not None else 1e9)
         return stations[:limit]
 
-    async def get_tide(self, station: TideStation, target_date=None) -> Optional[TideForecast]:
+    async def get_tide(self, station: TideStation, target_date: date | None = None) -> (TideForecast) | None:
         """Tide table for one station and date (up to 10 days ahead)."""
         target_date = target_date or datetime.now().date()
         stamp = target_date.strftime("%Y%m%d")
@@ -780,10 +783,8 @@ class QWeatherAdapter(WeatherAdapter):
         if not data or self._is_unavailable_marker(data):
             return None
 
-        extremes = []
-        for raw in data.get("tideTable") or []:
-            if not isinstance(raw, dict):
-                continue
+        extremes: list[TideExtreme] = []
+        for raw in as_objects(data.get("tideTable")):
             moment = self._parse_datetime(raw.get("fxTime"))
             height = self._optional_float(raw.get("height"))
             if moment is None or height is None:
@@ -796,10 +797,8 @@ class QWeatherAdapter(WeatherAdapter):
                 )
             )
 
-        hourly = []
-        for raw in data.get("tideHourly") or []:
-            if not isinstance(raw, dict):
-                continue
+        hourly: list[tuple[datetime, float]] = []
+        for raw in as_objects(data.get("tideHourly")):
             moment = self._parse_datetime(raw.get("fxTime"))
             height = self._optional_float(raw.get("height"))
             if moment is not None and height is not None:
@@ -819,8 +818,9 @@ class QWeatherAdapter(WeatherAdapter):
     # ------------------------------------------------------------------ #
 
     @classmethod
-    def _map_wind_radius(cls, raw: Any) -> Optional[TyphoonWindRadius]:
-        if not isinstance(raw, dict):
+    def _map_wind_radius(cls, raw: object) -> (TyphoonWindRadius) | None:
+        raw = as_object(raw)
+        if not raw:
             return None
         radius = TyphoonWindRadius(
             ne=cls._optional_float(raw.get("neRadius")),
@@ -833,8 +833,9 @@ class QWeatherAdapter(WeatherAdapter):
         return radius
 
     @classmethod
-    def _map_storm_point(cls, raw: Any) -> Optional[TyphoonPoint]:
-        if not isinstance(raw, dict):
+    def _map_storm_point(cls, raw: object) -> (TyphoonPoint) | None:
+        raw = as_object(raw)
+        if not raw:
             return None
         lat = cls._optional_float(raw.get("lat"))
         lon = cls._optional_float(raw.get("lon"))
@@ -849,14 +850,14 @@ class QWeatherAdapter(WeatherAdapter):
             type=cls._as_text(raw.get("type")),
             pressure=cls._optional_float(raw.get("pressure")),
             wind_speed=cls._optional_float(raw.get("windSpeed")),
-            move_dir=raw.get("moveDir") or None,
+            move_dir=optional_text(raw.get("moveDir")) or None,
             move_speed=cls._optional_float(raw.get("moveSpeed")),
             radius30=cls._map_wind_radius(raw.get("windRadius30")),
             radius50=cls._map_wind_radius(raw.get("windRadius50")),
             radius64=cls._map_wind_radius(raw.get("windRadius64")),
         )
 
-    async def get_storm_list(self, basin: str = "NP", year: Optional[str] = None) -> List[dict]:
+    async def get_storm_list(self, basin: str = "NP", year: (str) | None = None) -> list[StormMeta]:
         """Storms for a basin. QWeather currently only supports NP (西北太平洋)."""
         year = year or str(datetime.now().year)
         data = await self._cached_request(
@@ -869,9 +870,9 @@ class QWeatherAdapter(WeatherAdapter):
         )
         if not data or self._is_unavailable_marker(data):
             return []
-        storms = []
-        for raw in data.get("storm") or []:
-            if not isinstance(raw, dict) or not raw.get("id"):
+        storms: list[StormMeta] = []
+        for raw in as_objects(data.get("storm")):
+            if not raw.get("id"):
                 continue
             storms.append({
                 "id": str(raw["id"]),
@@ -882,7 +883,7 @@ class QWeatherAdapter(WeatherAdapter):
             })
         return storms
 
-    async def get_storm_detail(self, storm_meta: dict) -> Optional[TropicalStorm]:
+    async def get_storm_detail(self, storm_meta: StormMeta) -> (TropicalStorm) | None:
         """Current position + history + forecast track for one storm."""
         storm_id = storm_meta["id"]
         track_data, forecast_data = await asyncio.gather(
@@ -905,8 +906,8 @@ class QWeatherAdapter(WeatherAdapter):
             return_exceptions=True,
         )
 
-        def usable(value):
-            return value if isinstance(value, dict) and not self._is_unavailable_marker(value) else None
+        def usable(value: object) -> ObjectMap | None:
+            return as_object(value) if as_object(value) and not self._is_unavailable_marker(value) else None
 
         track_data = usable(track_data)
         forecast_data = usable(forecast_data)
@@ -916,13 +917,13 @@ class QWeatherAdapter(WeatherAdapter):
         now_point = self._map_storm_point((track_data or {}).get("now"))
         track = [
             point
-            for point in (self._map_storm_point(raw) for raw in (track_data or {}).get("track") or [])
+            for point in (self._map_storm_point(raw) for raw in as_objects((track_data or {}).get("track")))
             if point is not None
         ]
         forecast = [
             point
             for point in (
-                self._map_storm_point(raw) for raw in (forecast_data or {}).get("forecast") or []
+                self._map_storm_point(raw) for raw in as_objects((forecast_data or {}).get("forecast"))
             )
             if point is not None
         ]
@@ -950,7 +951,7 @@ class QWeatherAdapter(WeatherAdapter):
             forecast=forecast,
         )
 
-    async def get_active_storms(self, basin: str = "NP") -> List[TropicalStorm]:
+    async def get_active_storms(self, basin: str = "NP") -> list[TropicalStorm]:
         """Every currently active storm in the basin, with tracks resolved."""
         metas = [meta for meta in await self.get_storm_list(basin) if meta["is_active"]]
         if not metas:
@@ -958,23 +959,25 @@ class QWeatherAdapter(WeatherAdapter):
         details = await asyncio.gather(
             *(self.get_storm_detail(meta) for meta in metas), return_exceptions=True
         )
-        storms = []
+        storms: list[TropicalStorm] = []
         for meta, detail in zip(metas, details):
-            if isinstance(detail, Exception):
+            if isinstance(detail, BaseException):
                 logger.error(f"Storm detail failed for {meta['id']}: {type(detail).__name__}")
                 continue
             if detail is not None and detail.is_active:
                 storms.append(detail)
         return storms
 
+    @override
     async def get_weather(
         self,
         location: str,
         *,
         profile: WeatherProfile = "full",
         refresh_qweather: bool = False,
-        loc_info: Optional[Dict[str, Any]] = None,
-    ) -> Optional[WeatherData]:
+        loc_info: (GeoLocation) | None = None,
+        resolved: ResolvedLocation | None = None,
+    ) -> (WeatherData) | None:
         profile_components = {
             "full": {
                 "minutely", "air", "air_hourly", "air_daily", "warning",
@@ -999,43 +1002,20 @@ class QWeatherAdapter(WeatherAdapter):
             return None
 
         loc_id = resolved_location["id"]
-        lon = resolved_location["lon"]
-        lat = resolved_location["lat"]
-        loc_name = resolved_location.get("name", location)
-        adm1 = resolved_location.get("adm1")
-        if adm1:
-            loc_name = f"{loc_name}, {adm1}"
-
-        # City lookup snaps coordinates to the nearest supported city. When that
-        # city is far away, reporting its weather under its name would be wrong,
-        # so switch the weather components to the grid (numerical model) API and
-        # keep the user's own coordinates.
-        requested_coords = self._parse_coords(location)
-        grid_location = None
-        if requested_coords is not None:
-            try:
-                offset_km = self._distance_km(
-                    requested_coords[0], requested_coords[1], float(lon), float(lat)
-                )
-            except (TypeError, ValueError):
-                offset_km = 0.0
-            if offset_km > settings.grid_weather_distance_km:
-                grid_location = self._coord_location(*requested_coords)
-                lon, lat = requested_coords
-                loc_name = f"{resolved_location.get('name', location)} 附近"
-                logger.info(
-                    "Using grid weather: nearest city {} is {:.0f}km away",
-                    resolved_location.get("name"),
-                    offset_km,
-                )
-
-        coords = f"{lon},{lat}"
-        coord_location = grid_location or self._coord_location(lon, lat)
+        resolved = resolved or resolve_effective_location(
+            location, resolved_location, grid_distance_km=settings.grid_weather_distance_km,
+            default_timezone=settings.timezone,
+        )
+        coords = resolved.coords
+        lon, lat = coords.split(",")
+        loc_name = resolved.name
+        grid_location = coords if resolved.grid else None
+        coord_location = coords
 
         seconds_until_midnight = self._seconds_until_local_midnight(resolved_location.get("tz"))
         components = profile_components[profile]
 
-        requests: dict[str, Any] = {}
+        requests: dict[str, Coroutine[object, object, ObjectMap | None]] = {}
         if grid_location:
             requests["now"] = self._cached_request(
                 f"qw:grid-now:{grid_location}",
@@ -1181,12 +1161,12 @@ class QWeatherAdapter(WeatherAdapter):
             for key, request in requests.items()
         ]
         values = await asyncio.gather(*awaitables, return_exceptions=True)
-        payloads: dict[str, Optional[Dict[str, Any]]] = {}
+        payloads: dict[str, (ObjectMap) | None] = {}
         for key, value in zip(keys, values):
             if isinstance(value, asyncio.TimeoutError):
                 logger.warning(f"QWeather optional component slow, degrading: {key}")
                 payloads[key] = None
-            elif isinstance(value, Exception):
+            elif isinstance(value, BaseException):
                 logger.error(f"QWeather component failed: component={key} type={type(value).__name__}")
                 payloads[key] = None
             else:
@@ -1206,7 +1186,7 @@ class QWeatherAdapter(WeatherAdapter):
         indices_data = payloads.get("indices")
         history_data = payloads.get("history")
 
-        now_weather = now_data["now"]
+        now_weather = as_object(now_data["now"])
         daily_list = self._map_daily(daily_data)
         hourly_list = self._map_hourly(hourly_data, now_data)
         minutely_list = self._map_minutely(minutely_data)
@@ -1266,12 +1246,13 @@ class QWeatherAdapter(WeatherAdapter):
 
         attributions: list[str] = []
         for payload in payloads.values():
-            if not isinstance(payload, dict):
+            if not is_object(payload):
                 continue
-            for attribution in (payload.get("metadata") or {}).get("attributions", []):
-                if isinstance(attribution, dict):
-                    name = str(attribution.get("name") or "").strip()
-                    url = str(attribution.get("url") or "").strip()
+            for attribution in as_list(as_object(payload.get("metadata")).get("attributions")):
+                if is_object(attribution):
+                    record = as_object(attribution)
+                    name = str(record.get("name") or "").strip()
+                    url = str(record.get("url") or "").strip()
                     text = " ".join(part for part in (name, url) if part)
                 else:
                     text = str(attribution).strip()
@@ -1280,15 +1261,16 @@ class QWeatherAdapter(WeatherAdapter):
 
         return WeatherData(
             source="qweather",
+            timezone=resolved.timezone,
             update_time=update_time,
             location_name=loc_name,
             coords=coords,
             now_temp=now_temp,
             now_feels_like=self._optional_float(now_weather.get("feelsLike")),
-            now_text=now_weather.get("text", ""),
-            now_icon=now_weather.get("icon", ""),
-            now_wind_dir=now_weather.get("windDir") or "",
-            now_wind_scale=now_weather.get("windScale") or "",
+            now_text=text_value(now_weather.get("text")),
+            now_icon=text_value(now_weather.get("icon")),
+            now_wind_dir=text_value(now_weather.get("windDir")),
+            now_wind_scale=text_value(now_weather.get("windScale")),
             now_wind_speed=self._optional_float(now_weather.get("windSpeed")),
             now_humidity=self._optional_int(now_weather.get("humidity")),
             now_precip=now_precip,

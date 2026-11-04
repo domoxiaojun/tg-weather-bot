@@ -1,3 +1,10 @@
+from typing import final, cast, SupportsIndex
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from math import floor, ceil
+from utils.mpl_types import figure_api, axes_api, formatter, add_font
+from matplotlib.axes import Axes
+from matplotlib.artist import Artist
 import glob
 import io
 import os
@@ -12,18 +19,28 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch
-from matplotlib.ticker import FuncFormatter, MaxNLocator, PercentFormatter
+from matplotlib.ticker import MaxNLocator, PercentFormatter
 import numpy as np
 from scipy.interpolate import PchipInterpolator
-from typing import List, Optional
 
-from domain.models import WeatherData
+
+from domain.models import WeatherData, TideForecast, TropicalStorm
+
+type FloatArray = np.ndarray[tuple[int], np.dtype[np.float64]]
+type IntArray = np.ndarray[tuple[int], np.dtype[np.intp]]
+type BoolArray = np.ndarray[tuple[int], np.dtype[np.bool_]]
+
+def number_at(values: FloatArray | IntArray, index: SupportsIndex) -> float:
+    """NumPy item() is untyped even with a known numeric dtype and scalar index."""
+    return float(cast(float, values.item(int(index))))
+
 
 # Set non-interactive backend
 matplotlib.use("Agg")
 
+@final
 class Visualizer:
-    _cjk_font_family: Optional[str] = None
+    _cjk_font_family: (str) | None = None
     # 运行时按本机实际字体探测（Noto 多为 400/700，Hiragino 多为 300/600）
     _weight_regular: int = 400
     _weight_bold: int = 700
@@ -35,10 +52,10 @@ class Visualizer:
     # 10.8×7.2 @150dpi = 1620×1080 高清原图；缩略图交给 Telegram，服务端不压小。
     FIGSIZE = (10.8, 7.2)
     DPI = 150
-    AXES_MAIN = [0.07, 0.13, 0.86, 0.64]
+    AXES_MAIN = (0.07, 0.13, 0.86, 0.64)
     # 降水图曾经在右侧留了一条雨量轴，现在是单轴设计（只有概率柱），
     # 那 6% 宽度没有用处了 —— 与其它卡片图保持同一绘图区。
-    AXES_RAIN = [0.07, 0.13, 0.86, 0.64]
+    AXES_RAIN = (0.07, 0.13, 0.86, 0.64)
     FS_KICKER = 10
     FS_TITLE = 22
     FS_META = 11
@@ -90,15 +107,15 @@ class Visualizer:
         return "无降水"
 
     @staticmethod
-    def _precip_spells(series: np.ndarray, limit: int = 3) -> List[List[int]]:
+    def _precip_spells(series: FloatArray, limit: int = 3) -> list[list[int]]:
         """把逐小时降水切成一场一场的雨（连续 >0 的索引段）。
 
         返回按雨量总和排序的前 ``limit`` 段，段内索引保持时间顺序。24 小时里
         可能有三四场零散的雨，全标会糊成一片；标最大的几场就够回答
         「今天会下多少」。
         """
-        spells: List[List[int]] = []
-        current: List[int] = []
+        spells: list[list[int]] = []
+        current: list[int] = []
         for index, value in enumerate(series):
             if np.isfinite(value) and value > 0:
                 current.append(index)
@@ -111,9 +128,9 @@ class Visualizer:
         return sorted(spells[:limit], key=lambda spell: spell[0])
 
     @staticmethod
-    def _strip_tz(times: List) -> List:
+    def _strip_tz(times: Sequence[datetime]) -> list[datetime]:
         """剥离时区信息"""
-        return [t.replace(tzinfo=None) if hasattr(t, 'replace') else t for t in times]
+        return [t.replace(tzinfo=None) for t in times]
 
     # Regular/Bold pairs.
     # Docker/Debian: apt 包 fonts-noto-cjk 提供下列路径（Dockerfile 会 assert 存在）。
@@ -162,7 +179,7 @@ class Visualizer:
     )
 
     @classmethod
-    def _discover_bundled_fonts(cls) -> tuple:
+    def _discover_bundled_fonts(cls) -> tuple[tuple[str, str], ...]:
         """在 resources/fonts/ 里发现圆体中文的 Regular/Bold 对。
 
         按文件名里的字重关键字匹配，兼容 GenJyuuGothic / 思源柔黑 常见命名
@@ -171,13 +188,13 @@ class Visualizer:
         directory = cls._BUNDLED_FONT_DIR
         if not os.path.isdir(directory):
             return ()
-        files = []
+        files: list[str] = []
         for pattern in ("*.otf", "*.ttf", "*.ttc"):
             files.extend(glob.glob(os.path.join(directory, pattern)))
         if not files:
             return ()
 
-        def _match(keywords):
+        def _match(keywords: Sequence[str]) -> str | None:
             for path in files:
                 lower = os.path.basename(path).lower()
                 if any(key in lower for key in keywords):
@@ -193,10 +210,11 @@ class Visualizer:
             regular = bold
         elif bold is None:
             bold = regular
+        assert regular is not None and bold is not None
         return ((regular, bold),)
 
     @classmethod
-    def _setup_style(cls):
+    def _setup_style(cls) -> None:
         """配置全局绘图风格（只执行一次；rcParams 之后只读，线程安全）"""
         with cls._style_lock:
             if cls._style_ready:
@@ -207,9 +225,9 @@ class Visualizer:
                 if not os.path.exists(regular_path):
                     continue
                 try:
-                    font_manager.fontManager.addfont(regular_path)
+                    add_font(regular_path)
                     if bold_path != regular_path and os.path.exists(bold_path):
-                        font_manager.fontManager.addfont(bold_path)
+                        add_font(bold_path)
                     cls._cjk_font_family = font_manager.FontProperties(
                         fname=regular_path
                     ).get_name()
@@ -268,7 +286,13 @@ class Visualizer:
             cls._style_ready = True
 
     @classmethod
-    def _create_card_figure(cls):
+    def font_status(cls) -> tuple[str | None, int, int]:
+        """Selected font and weights for the container smoke check."""
+        cls._setup_style()
+        return cls._cjk_font_family, cls._weight_regular, cls._weight_bold
+
+    @classmethod
+    def _create_card_figure(cls) -> Figure:
         """OO API figure（不注册进 pyplot，线程安全，GC 自动回收）。"""
         cls._setup_style()
         fig = Figure(
@@ -276,7 +300,7 @@ class Visualizer:
             dpi=cls.DPI,
             facecolor=cls._THEME["canvas"],
         )
-        FigureCanvasAgg(fig)
+        _ = FigureCanvasAgg(fig)
         # 极轻圆角底，几乎无描边 —— 去掉厚卡片嵌套感
         # 方卡几乎满版，圆角极轻，避免嵌套边框吃掉手机像素。
         card = FancyBboxPatch(
@@ -290,13 +314,13 @@ class Visualizer:
             linewidth=0.6,
             zorder=-10,
         )
-        fig.add_artist(card)
+        _ = fig.add_artist(card)
         return fig
 
     @classmethod
-    def _render_figure(cls, fig) -> bytes:
+    def _render_figure(cls, fig: Figure) -> bytes:
         buf = io.BytesIO()
-        fig.savefig(
+        figure_api(fig).savefig(
             buf,
             format="png",
             dpi=cls.DPI,
@@ -304,7 +328,7 @@ class Visualizer:
             edgecolor="none",
             pad_inches=0.0,
         )
-        buf.seek(0)
+        _ = buf.seek(0)
         return buf.getvalue()
 
     @staticmethod
@@ -319,7 +343,7 @@ class Visualizer:
         return f"{cls._format_number(value)}°"
 
     @staticmethod
-    def _rain_label_mask(probability: np.ndarray, precipitation: np.ndarray) -> np.ndarray:
+    def rain_label_mask(probability: FloatArray, precipitation: FloatArray) -> BoolArray:
         """Hours whose exact rain values are useful enough to label directly.
 
         阈值抬到 40% / 0.5mm，避免 24 根柱全贴数字变成「数据海报」。
@@ -329,36 +353,36 @@ class Visualizer:
         return probability_signal | precipitation_signal
 
     @staticmethod
-    def _sparse_label_indices(values: np.ndarray, step: int = 6) -> List[int]:
+    def _sparse_label_indices(values: FloatArray, step: int = 6) -> list[int]:
         """端点 + 极值 + 粗步长。手机气泡里数字越少越好。"""
         if not len(values):
             return []
         finite = np.flatnonzero(np.isfinite(values))
         if not len(finite):
             return []
-        indices = {int(finite[0]), int(finite[-1])}
+        indices = {int(number_at(finite, 0)), int(number_at(finite, -1))}
         indices.add(int(np.nanargmin(values)))
         indices.add(int(np.nanargmax(values)))
         for index in range(0, len(values), step):
-            if np.isfinite(values[index]):
+            if np.isfinite(number_at(values, index)):
                 indices.add(index)
         return sorted(indices)
 
     @staticmethod
-    def _glance_label_indices(values: np.ndarray) -> List[int]:
+    def _glance_label_indices(values: FloatArray) -> list[int]:
         """手机扫一眼：只保留现在、最高、最低（及终点若不同）。"""
         if not len(values):
             return []
         finite = np.flatnonzero(np.isfinite(values))
         if not len(finite):
             return []
-        indices = {int(finite[0]), int(finite[-1])}
+        indices = {int(number_at(finite, 0)), int(number_at(finite, -1))}
         indices.add(int(np.nanargmax(values)))
         indices.add(int(np.nanargmin(values)))
         return sorted(indices)
 
     @classmethod
-    def _format_precip_label(cls, value: float, style: str) -> str:
+    def format_precip_label(cls, value: float, style: str) -> str:
         """Bar/point annotation only — unit lives on the panel title, not every label.
 
         Dense hourly charts were unreadable when every bar ended with ``mm``.
@@ -376,15 +400,15 @@ class Visualizer:
     @classmethod
     def _add_header(
         cls,
-        fig,
+        fig: Figure,
         data: WeatherData,
         *,
         kicker: str,
         title: str,
-        metrics: List[tuple[str, str]],
+        metrics: list[tuple[str, str]],
     ) -> None:
         # 横向卡：顶栏更扁，把垂直空间留给曲线。
-        fig.text(
+        _ = figure_api(fig).text(
             0.06,
             0.935,
             kicker,
@@ -392,7 +416,7 @@ class Visualizer:
             fontsize=cls.FS_KICKER,
             fontweight=cls._weight_regular,
         )
-        fig.text(
+        _ = figure_api(fig).text(
             0.06,
             0.885,
             title,
@@ -401,7 +425,7 @@ class Visualizer:
             fontweight=cls._weight_bold,
         )
         update_text = data.update_time.strftime("%m/%d %H:%M")
-        fig.text(
+        _ = figure_api(fig).text(
             0.06,
             0.838,
             f"{cls._display_location(data.location_name, 22)}  ·  {update_text}",
@@ -418,7 +442,7 @@ class Visualizer:
         for index, ((label, value), x_pos) in enumerate(zip(visible_metrics, positions)):
             if index:
                 separator_x = x_pos - spacing * 0.5
-                fig.add_artist(
+                _ = fig.add_artist(
                     Line2D(
                         [separator_x, separator_x],
                         [0.845, 0.93],
@@ -427,7 +451,7 @@ class Visualizer:
                         linewidth=0.9,
                     )
                 )
-            fig.text(
+            _ = figure_api(fig).text(
                 x_pos,
                 0.925,
                 label,
@@ -435,7 +459,7 @@ class Visualizer:
                 color=cls._THEME["subtle"],
                 fontsize=cls.FS_METRIC_LABEL,
             )
-            fig.text(
+            _ = figure_api(fig).text(
                 x_pos,
                 0.865,
                 value,
@@ -446,11 +470,11 @@ class Visualizer:
             )
 
     @classmethod
-    def _style_axis(cls, ax, *, grid: bool = True) -> None:
+    def _style_axis(cls, ax: Axes, *, grid: bool = True) -> None:
         ax.set_facecolor(cls._THEME["surface"])
         for spine in ax.spines.values():
             spine.set_visible(False)
-        ax.tick_params(
+        axes_api(ax).tick_params(
             axis="both",
             length=0,
             labelsize=cls.FS_AXIS,
@@ -458,7 +482,7 @@ class Visualizer:
             colors=cls._THEME["muted"],
         )
         if grid:
-            ax.grid(
+            axes_api(ax).grid(
                 axis="y",
                 color=cls._THEME["grid"],
                 alpha=1.0,
@@ -471,17 +495,17 @@ class Visualizer:
     @classmethod
     def _decorate_time_axis(
         cls,
-        ax,
-        times: List,
+        ax: Axes,
+        times: Sequence[datetime],
         *,
         show_ticks: bool,
         show_dates: bool,
         now_at_start: bool = False,
     ) -> None:
         count = len(times)
-        ax.set_xlim(-0.55, count - 0.45)
+        _ = ax.set_xlim(-0.55, count - 0.45)
 
-        groups = []
+        groups: list[tuple[int, int, datetime]] = []
         start = 0
         for index in range(1, count + 1):
             if index == count or times[index].date() != times[start].date():
@@ -489,7 +513,7 @@ class Visualizer:
                 start = index
         for group_index, (first, last, day) in enumerate(groups):
             if group_index % 2:
-                ax.axvspan(
+                _ = axes_api(ax).axvspan(
                     first - 0.5,
                     last + 0.5,
                     color=cls._THEME["surface_alt"],
@@ -498,7 +522,7 @@ class Visualizer:
                     zorder=0,
                 )
             if first:
-                ax.axvline(
+                _ = axes_api(ax).axvline(
                     first - 0.5,
                     color=cls._THEME["border"],
                     linewidth=0.7,
@@ -506,7 +530,7 @@ class Visualizer:
                     zorder=2,
                 )
             if show_dates:
-                ax.text(
+                _ = axes_api(ax).text(
                     (first + last) / 2,
                     1.025,
                     f"{day.month:02d}/{day.day:02d} {cls._WEEKDAYS[day.weekday()]}",
@@ -520,26 +544,26 @@ class Visualizer:
                 )
 
         if not show_ticks:
-            ax.tick_params(axis="x", labelbottom=False)
+            axes_api(ax).tick_params(axis="x", labelbottom=False)
             return
 
-        ax.tick_params(axis="x", labelbottom=True)
+        axes_api(ax).tick_params(axis="x", labelbottom=True)
         # 手机上时间轴刻度宁少勿密：24h 大约 5 个点
         step = max(1, (count + 4) // 5)
         tick_indices = list(range(0, count, step))
         if tick_indices[-1] != count - 1:
             tick_indices.append(count - 1)
-        ax.set_xticks(tick_indices)
+        _ = axes_api(ax).set_xticks(tick_indices)
         labels = [times[index].strftime("%H") + "时" for index in tick_indices]
         if now_at_start and tick_indices and tick_indices[0] == 0:
             labels[0] = "现在"
-            ax.axvline(0, color=cls._THEME["subtle"], linewidth=1.2, alpha=0.6, zorder=2)
-        ax.set_xticklabels(labels, color=cls._THEME["muted"], fontsize=cls.FS_AXIS)
+            _ = axes_api(ax).axvline(0, color=cls._THEME["subtle"], linewidth=1.2, alpha=0.6, zorder=2)
+        _ = axes_api(ax).set_xticklabels(labels, color=cls._THEME["muted"], fontsize=cls.FS_AXIS)
 
     @staticmethod
-    def _finite_runs(values: np.ndarray) -> List[np.ndarray]:
-        finite = np.isfinite(values)
-        runs = []
+    def _finite_runs(values: FloatArray) -> list[IntArray]:
+        finite = cast(BoolArray, np.isfinite(values))
+        runs: list[IntArray] = []
         run_start = None
         for index, is_finite in enumerate(finite):
             if is_finite and run_start is None:
@@ -551,15 +575,15 @@ class Visualizer:
         return runs
 
     @classmethod
-    def _smooth_segments(cls, x: np.ndarray, values: np.ndarray):
-        segments = []
+    def _smooth_segments(cls, x: FloatArray, values: FloatArray) -> list[tuple[FloatArray, FloatArray]]:
+        segments: list[tuple[FloatArray, FloatArray]] = []
         for indices in cls._finite_runs(values):
-            segment_x = x[indices]
-            segment_y = values[indices]
+            segment_x = cast(FloatArray, x[indices])
+            segment_y = cast(FloatArray, values[indices])
             if len(indices) >= 3:
-                smooth_x = np.linspace(segment_x[0], segment_x[-1], max(24, len(indices) * 14))
+                smooth_x = np.linspace(number_at(segment_x, 0), number_at(segment_x, -1), max(24, len(indices) * 14))
                 try:
-                    smooth_y = PchipInterpolator(segment_x, segment_y)(smooth_x)
+                    smooth_y = cast(FloatArray, PchipInterpolator(segment_x, segment_y)(smooth_x))
                     segments.append((smooth_x, smooth_y))
                     continue
                 except (TypeError, ValueError):
@@ -568,7 +592,7 @@ class Visualizer:
         return segments
 
     @staticmethod
-    def _label_indices(values: np.ndarray) -> List[int]:
+    def _label_indices(values: FloatArray) -> list[int]:
         if not len(values):
             return []
         indices = {0, len(values) - 1, int(np.nanargmin(values)), int(np.nanargmax(values))}
@@ -576,8 +600,8 @@ class Visualizer:
         return sorted(indices)
 
     @classmethod
-    def _add_footer(cls, fig, text: str, handles: List, labels: List[str]) -> None:
-        fig.text(
+    def _add_footer(cls, fig: Figure, text: str, handles: Sequence[Artist], labels: list[str]) -> None:
+        _ = figure_api(fig).text(
             0.06,
             0.05,
             text,
@@ -586,7 +610,7 @@ class Visualizer:
             va="center",
         )
         if handles:
-            legend = fig.legend(
+            legend = figure_api(fig).legend(
                 handles,
                 labels,
                 loc="lower right",
@@ -603,7 +627,7 @@ class Visualizer:
                 label.set_color(cls._THEME["muted"])
 
     @classmethod
-    def _draw_safely(cls, draw_fn, data: WeatherData) -> Optional[bytes]:
+    def _draw_safely(cls, draw_fn: Callable[[WeatherData], bytes | None], data: WeatherData) -> (bytes) | None:
         """Run a chart builder and degrade to None on failure.
 
         Figures use the OO API and are never registered with pyplot, so
@@ -616,23 +640,23 @@ class Visualizer:
             return None
 
     @classmethod
-    def draw_hourly_temp_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def draw_hourly_temp_chart(cls, data: WeatherData) -> (bytes) | None:
         return cls._draw_safely(cls._render_hourly_temp_chart, data)
 
     @classmethod
-    def draw_hourly_rain_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def draw_hourly_rain_chart(cls, data: WeatherData) -> (bytes) | None:
         return cls._draw_safely(cls._render_hourly_rain_chart, data)
 
     @classmethod
-    def draw_daily_temp_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def draw_daily_temp_chart(cls, data: WeatherData) -> (bytes) | None:
         return cls._draw_safely(cls._render_daily_temp_chart, data)
 
     @classmethod
-    def draw_minutely_rain_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def draw_minutely_rain_chart(cls, data: WeatherData) -> (bytes) | None:
         return cls._draw_safely(cls._render_minutely_rain_chart, data)
 
     @classmethod
-    def draw_tide_chart(cls, forecast) -> Optional[bytes]:
+    def draw_tide_chart(cls, forecast: TideForecast) -> (bytes) | None:
         try:
             return cls._render_tide_chart(forecast)
         except Exception:
@@ -640,14 +664,14 @@ class Visualizer:
             return None
 
     @classmethod
-    def _render_tide_chart(cls, forecast) -> Optional[bytes]:
+    def _render_tide_chart(cls, forecast: TideForecast) -> (bytes) | None:
         """Tide curve with high/low markers — the shape is the whole point."""
         if len(forecast.hourly) < 3:
             return None
 
         times = cls._strip_tz([moment for moment, _height in forecast.hourly])
-        heights = np.array([height for _moment, height in forecast.hourly], dtype=float)
-        x = np.arange(len(times))
+        heights = cast(FloatArray, np.array([height for _moment, height in forecast.hourly], dtype=float))
+        x = np.arange(len(times), dtype=np.float64)
 
         fig = cls._create_card_figure()
         cls._add_header_text(
@@ -661,21 +685,21 @@ class Visualizer:
             ],
         )
 
-        ax = fig.add_axes(cls.AXES_MAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_MAIN)
         cls._style_axis(ax)
-        ax.set_xlim(-0.5, len(times) - 0.5)
+        _ = ax.set_xlim(-0.5, len(times) - 0.5)
         span = float(np.max(heights) - np.min(heights)) or 1.0
-        ax.set_ylim(float(np.min(heights)) - span * 0.2, float(np.max(heights)) + span * 0.25)
+        _ = ax.set_ylim(float(np.min(heights)) - span * 0.2, float(np.max(heights)) + span * 0.25)
         ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: cls._format_number(value, 1)))
-        ax.tick_params(axis="y", colors=cls._THEME["water"])
-        ax.text(-0.04, 1.02, "m", transform=ax.transAxes,
+        ax.yaxis.set_major_formatter(formatter(lambda value, _: cls._format_number(value, 1)))
+        axes_api(ax).tick_params(axis="y", colors=cls._THEME["water"])
+        _ = axes_api(ax).text(-0.04, 1.02, "m", transform=ax.transAxes,
                 color=cls._THEME["subtle"], fontsize=8, ha="left")
 
         for smooth_x, smooth_y in cls._smooth_segments(x, heights):
-            ax.fill_between(smooth_x, smooth_y, ax.get_ylim()[0],
+            _ = axes_api(ax).fill_between(smooth_x, smooth_y, ax.get_ylim()[0],
                             color=cls._THEME["water"], alpha=0.14, zorder=2)
-            ax.plot(smooth_x, smooth_y, color=cls._THEME["water"], linewidth=2.6, zorder=4)
+            _ = axes_api(ax).plot(smooth_x, smooth_y, color=cls._THEME["water"], linewidth=2.6, zorder=4)
 
         # Mark the reported high/low moments on the curve.
         stamp_to_index = {moment.strftime("%Y%m%d%H%M"): index for index, moment in enumerate(times)}
@@ -685,11 +709,11 @@ class Visualizer:
             if index is None:
                 continue
             colour = cls._THEME["temperature"] if extreme.is_high else cls._THEME["probability"]
-            ax.scatter([index], [heights[index]], s=70,
+            _ = axes_api(ax).scatter([index], [number_at(heights, index)], s=70,
                        marker="^" if extreme.is_high else "v", color=colour, zorder=7)
-            ax.annotate(
+            _ = axes_api(ax).annotate(
                 f"{cls._format_number(extreme.height, 2)}m\n{naive.strftime('%H:%M')}",
-                (index, heights[index]),
+                (index, number_at(heights, index)),
                 xytext=(0, 12 if extreme.is_high else -26),
                 textcoords="offset points",
                 ha="center",
@@ -703,8 +727,8 @@ class Visualizer:
         ticks = list(range(0, len(times), step))
         if ticks[-1] != len(times) - 1:
             ticks.append(len(times) - 1)
-        ax.set_xticks(ticks)
-        ax.set_xticklabels([times[index].strftime("%H:%M") for index in ticks],
+        _ = axes_api(ax).set_xticks(ticks)
+        _ = axes_api(ax).set_xticklabels([times[index].strftime("%H:%M") for index in ticks],
                            color=cls._THEME["muted"], fontsize=8.5)
 
         handles = [
@@ -716,7 +740,7 @@ class Visualizer:
         return cls._render_figure(fig)
 
     @classmethod
-    def draw_typhoon_track_chart(cls, storm, user_lon=None, user_lat=None) -> Optional[bytes]:
+    def draw_typhoon_track_chart(cls, storm: TropicalStorm, user_lon: float | None = None, user_lat: float | None = None) -> (bytes) | None:
         """Storm track relative to the user. No basemap dependency — the useful
         information is the geometry (where it has been, where it is going, and
         how that relates to you), not coastlines."""
@@ -727,7 +751,7 @@ class Visualizer:
             return None
 
     @classmethod
-    def _render_typhoon_track_chart(cls, storm, user_lon, user_lat) -> Optional[bytes]:
+    def _render_typhoon_track_chart(cls, storm: TropicalStorm, user_lon: float | None, user_lat: float | None) -> (bytes) | None:
         history = [(point.lon, point.lat) for point in storm.track]
         forecast = [(point.lon, point.lat) for point in storm.forecast]
         current = (storm.now.lon, storm.now.lat) if storm.now else None
@@ -735,7 +759,7 @@ class Visualizer:
             return None
 
         fig = cls._create_card_figure()
-        metrics = []
+        metrics: list[tuple[str, str]] = []
         if storm.now is not None:
             if storm.now.wind_speed is not None:
                 metrics.append(("中心风速", f"{cls._format_number(storm.now.wind_speed)} km/h"))
@@ -753,35 +777,35 @@ class Visualizer:
             metrics=metrics,
         )
 
-        ax = fig.add_axes(cls.AXES_MAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_MAIN)
         cls._style_axis(ax)
 
         if history:
             hx, hy = zip(*history)
-            ax.plot(hx, hy, color=cls._THEME["subtle"], linewidth=1.8, linestyle=(0, (3, 3)), zorder=3)
-            ax.scatter(hx, hy, s=12, color=cls._THEME["subtle"], zorder=4)
+            _ = axes_api(ax).plot(hx, hy, color=cls._THEME["subtle"], linewidth=1.8, linestyle=(0, (3, 3)), zorder=3)
+            _ = axes_api(ax).scatter(hx, hy, s=12, color=cls._THEME["subtle"], zorder=4)
         if forecast:
             start = [current] if current else []
             fx, fy = zip(*(start + forecast))
-            ax.plot(fx, fy, color=cls._THEME["track"], linewidth=2.6, zorder=5)
-            ax.scatter(fx[1:], fy[1:], s=26, color=cls._THEME["card"],
+            _ = axes_api(ax).plot(fx, fy, color=cls._THEME["track"], linewidth=2.6, zorder=5)
+            _ = axes_api(ax).scatter(fx[1:], fy[1:], s=26, color=cls._THEME["card"],
                        edgecolor=cls._THEME["track"], linewidth=1.6, zorder=6)
         if current:
-            ax.scatter([current[0]], [current[1]], s=170, marker="*",
+            _ = axes_api(ax).scatter([current[0]], [current[1]], s=170, marker="*",
                        color=cls._THEME["temperature"], zorder=8)
-            ax.annotate("现在", current, xytext=(0, 12), textcoords="offset points",
+            _ = axes_api(ax).annotate("现在", current, xytext=(0, 12), textcoords="offset points",
                         ha="center", color=cls._THEME["text"], fontsize=9, fontweight=cls._weight_bold, zorder=9)
         if user_lon is not None and user_lat is not None:
-            ax.scatter([user_lon], [user_lat], s=90, marker="^",
+            _ = axes_api(ax).scatter([user_lon], [user_lat], s=90, marker="^",
                        color=cls._THEME["probability"], zorder=8)
-            ax.annotate("你的位置", (user_lon, user_lat), xytext=(0, -18),
+            _ = axes_api(ax).annotate("你的位置", (user_lon, user_lat), xytext=(0, -18),
                         textcoords="offset points", ha="center",
                         color=cls._THEME["probability"], fontsize=9, fontweight=cls._weight_bold, zorder=9)
 
-        ax.set_xlabel("东经", color=cls._THEME["muted"], fontsize=9)
-        ax.set_ylabel("北纬", color=cls._THEME["muted"], fontsize=9)
-        ax.tick_params(colors=cls._THEME["muted"], labelsize=9)
-        ax.grid(color=cls._THEME["grid"], alpha=0.35, linewidth=0.7, linestyle=(0, (2, 5)))
+        _ = axes_api(ax).set_xlabel("东经", color=cls._THEME["muted"], fontsize=9)
+        _ = axes_api(ax).set_ylabel("北纬", color=cls._THEME["muted"], fontsize=9)
+        axes_api(ax).tick_params(colors=cls._THEME["muted"], labelsize=9)
+        axes_api(ax).grid(color=cls._THEME["grid"], alpha=0.35, linewidth=0.7, linestyle=(0, (2, 5)))
         # Equal aspect keeps the geometry (and therefore distances) honest.
         ax.set_aspect("equal", adjustable="datalim")
 
@@ -794,29 +818,29 @@ class Visualizer:
         return cls._render_figure(fig)
 
     @classmethod
-    def _add_header_text(cls, fig, *, kicker: str, title: str, subtitle: str, metrics) -> None:
+    def _add_header_text(cls, fig: Figure, *, kicker: str, title: str, subtitle: str, metrics: Sequence[tuple[str, str]]) -> None:
         """Header for charts that are not tied to a WeatherData location."""
-        fig.text(
+        _ = figure_api(fig).text(
             0.06, 0.935, kicker,
             color=cls._THEME["subtle"], fontsize=cls.FS_KICKER, fontweight=cls._weight_regular,
         )
-        fig.text(
+        _ = figure_api(fig).text(
             0.06, 0.885, title,
             color=cls._THEME["text"], fontsize=cls.FS_TITLE, fontweight=cls._weight_bold,
         )
         if subtitle:
-            fig.text(0.06, 0.838, subtitle, color=cls._THEME["muted"], fontsize=cls.FS_META)
+            _ = figure_api(fig).text(0.06, 0.838, subtitle, color=cls._THEME["muted"], fontsize=cls.FS_META)
         visible = list(metrics)[-2:]
         positions = [0.94 - 0.16 * (len(visible) - 1 - index) for index in range(len(visible))]
         for (label, value), x_pos in zip(visible, positions):
-            fig.text(x_pos, 0.925, label, ha="right", color=cls._THEME["subtle"], fontsize=cls.FS_METRIC_LABEL)
-            fig.text(
+            _ = figure_api(fig).text(x_pos, 0.925, label, ha="right", color=cls._THEME["subtle"], fontsize=cls.FS_METRIC_LABEL)
+            _ = figure_api(fig).text(
                 x_pos, 0.865, value, ha="right", color=cls._THEME["text"],
                 fontsize=cls.FS_METRIC_VALUE, fontweight=cls._weight_bold,
             )
 
     @classmethod
-    def _render_minutely_rain_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def _render_minutely_rain_chart(cls, data: WeatherData) -> (bytes) | None:
         """Next-2h minute-level precipitation — matches the rain-alert question.
 
         The rain watcher triggers on QWeather's 5-minute data, so the alert
@@ -827,11 +851,11 @@ class Visualizer:
             return None
 
         times = cls._strip_tz([item.time for item in entries])
-        values = np.array([float(item.precip or 0) for item in entries], dtype=float)
+        values = cast(FloatArray, np.array([float(item.precip or 0) for item in entries], dtype=float))
         if not np.any(np.isfinite(values)):
             return None
 
-        x = np.arange(len(times))
+        x = np.arange(len(times), dtype=np.float64)
         kind = entries[0].precip_kind or "amount"
         interval = entries[0].interval_minutes or 5
         # Normalize to mm/h internally, then SHOW words, not numbers: raw
@@ -852,18 +876,18 @@ class Visualizer:
             metrics=metrics,
         )
 
-        ax = fig.add_axes(cls.AXES_MAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_MAIN)
         cls._style_axis(ax, grid=False)
-        ax.set_xlim(-0.55, len(times) - 0.45)
+        _ = ax.set_xlim(-0.55, len(times) - 0.45)
         top = max(3.2, peak_rate * 1.35)
-        ax.set_ylim(0, top)
-        ax.set_yticks([])
+        _ = ax.set_ylim(0, top)
+        _ = axes_api(ax).set_yticks([])
 
         # Intensity ladder instead of numbers: reaching a line = that much rain.
         for threshold, word in ((2.5, "中雨"), (8.0, "大雨"), (16.0, "暴雨")):
             if threshold >= top:
                 continue
-            ax.axhline(
+            _ = axes_api(ax).axhline(
                 threshold,
                 color=cls._THEME["grid"],
                 linewidth=0.85,
@@ -871,7 +895,7 @@ class Visualizer:
                 alpha=0.9,
                 zorder=1,
             )
-            ax.text(
+            _ = axes_api(ax).text(
                 1.004,
                 threshold,
                 word,
@@ -883,24 +907,24 @@ class Visualizer:
             )
 
         for smooth_x, smooth_y in cls._smooth_segments(x, rates):
-            ax.fill_between(smooth_x, smooth_y, 0, color=cls._THEME["probability"], alpha=0.20, zorder=2)
-            ax.plot(smooth_x, smooth_y, color=cls._THEME["probability"], linewidth=2.4, zorder=4)
+            _ = axes_api(ax).fill_between(smooth_x, smooth_y, 0, color=cls._THEME["probability"], alpha=0.20, zorder=2)
+            _ = axes_api(ax).plot(smooth_x, smooth_y, color=cls._THEME["probability"], linewidth=2.4, zorder=4)
 
         step = max(1, len(times) // 8)
         ticks = list(range(0, len(times), step))
         if ticks[-1] != len(times) - 1:
             ticks.append(len(times) - 1)
-        ax.set_xticks(ticks)
+        _ = axes_api(ax).set_xticks(ticks)
         tick_labels = [times[index].strftime("%H:%M") for index in ticks]
         tick_labels[0] = "现在"
-        ax.axvline(0, color=cls._THEME["subtle"], linewidth=1, alpha=0.55, zorder=2)
-        ax.set_xticklabels(tick_labels, color=cls._THEME["muted"], fontsize=8.5)
+        _ = axes_api(ax).axvline(0, color=cls._THEME["subtle"], linewidth=1, alpha=0.55, zorder=2)
+        _ = axes_api(ax).set_xticklabels(tick_labels, color=cls._THEME["muted"], fontsize=8.5)
 
         if peak_rate > 0:
             peak_index = int(np.nanargmax(rates))
-            ax.annotate(
+            _ = axes_api(ax).annotate(
                 f"{times[peak_index].strftime('%H:%M')} {cls._rain_rate_word(peak_rate)}",
-                (x[peak_index], rates[peak_index]),
+                (number_at(x, peak_index), rates[peak_index]),
                 xytext=(0, 9),
                 textcoords="offset points",
                 ha="center",
@@ -927,7 +951,7 @@ class Visualizer:
         return cls._render_figure(fig)
 
     @classmethod
-    def _render_hourly_temp_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def _render_hourly_temp_chart(cls, data: WeatherData) -> (bytes) | None:
         """逐小时气温与体感温度趋势图。"""
         result = data.get_hourly_temp_plot_data()
         if not result or len(result) < 2:
@@ -938,17 +962,15 @@ class Visualizer:
         if not times or not temps:
             return None
         times = cls._strip_tz(times)
-        x = np.arange(len(times))
-        actual = np.array(temps, dtype=float)
+        x = np.arange(len(times), dtype=np.float64)
+        actual = cast(FloatArray, np.array(temps, dtype=float))
         feels_values = [
             hour.feels_like if not hour.feels_like_estimated else None
             for hour in data.hourly[:len(times)]
         ]
         has_feels_like = any(value is not None for value in feels_values)
-        feels_like = np.array(
-            [float(value) if value is not None else np.nan for value in feels_values],
-            dtype=float,
-        )
+        feels_like = cast(FloatArray, np.array([float(value) if value is not None else np.nan for value in feels_values],
+        dtype=float,))
 
         finite_actual = actual[np.isfinite(actual)]
         if not len(finite_actual):
@@ -960,8 +982,8 @@ class Visualizer:
         data_max = float(np.max(combined))
         # 稀疏标注需要的头顶留白即可，不必为 24 个数字堆高。
         padding = max(1.8, (data_max - data_min) * 0.18)
-        y_bottom = np.floor(data_min - padding)
-        y_top = np.ceil(data_max + padding)
+        y_bottom = floor(data_min - padding)
+        y_top = ceil(data_max + padding)
         if y_top - y_bottom < 5:
             midpoint = (y_top + y_bottom) / 2
             y_bottom = midpoint - 2.5
@@ -980,13 +1002,13 @@ class Visualizer:
             title="逐小时温度",
             metrics=metrics,
         )
-        ax = fig.add_axes(cls.AXES_MAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_MAIN)
         cls._style_axis(ax)
         cls._decorate_time_axis(ax, times, show_ticks=True, show_dates=True, now_at_start=True)
-        ax.set_ylim(y_bottom, y_top)
+        _ = ax.set_ylim(y_bottom, y_top)
         ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}°"))
-        ax.tick_params(axis="y", colors=cls._THEME["muted"])
+        ax.yaxis.set_major_formatter(formatter(lambda value, _: f"{value:g}°"))
+        axes_api(ax).tick_params(axis="y", colors=cls._THEME["muted"])
 
         # 这里不画降雨概率：把 0-100% 塞进温度轴 12% 的高度是一个没有刻度的
         # 第二 Y 轴，压扁之后 80% 和 40% 几乎一样高，读者无从判断。降水有
@@ -995,7 +1017,7 @@ class Visualizer:
         # 体感：弱虚线，不贴数字。
         if has_feels_like:
             for smooth_x, smooth_y in cls._smooth_segments(x, feels_like):
-                ax.plot(
+                _ = axes_api(ax).plot(
                     smooth_x,
                     smooth_y,
                     color=cls._THEME["feels_like"],
@@ -1008,7 +1030,7 @@ class Visualizer:
 
         actual_segments = cls._smooth_segments(x, actual)
         for smooth_x, smooth_y in actual_segments:
-            ax.plot(
+            _ = axes_api(ax).plot(
                 smooth_x,
                 smooth_y,
                 color=cls._THEME["temperature"],
@@ -1024,9 +1046,9 @@ class Visualizer:
         for index in label_indices:
             is_hi = index == hi_i
             is_lo = index == lo_i
-            ax.scatter(
-                [x[index]],
-                [actual[index]],
+            _ = axes_api(ax).scatter(
+                [number_at(x, index)],
+                [number_at(actual, index)],
                 s=80 if (is_hi or is_lo) else 52,
                 color=cls._THEME["temperature"] if (is_hi or is_lo) else cls._THEME["canvas"],
                 edgecolor=cls._THEME["temperature"],
@@ -1042,9 +1064,9 @@ class Visualizer:
                 prefix = "低 "
             elif index == 0:
                 prefix = "现在 "
-            ax.annotate(
-                f"{prefix}{cls._format_temperature(actual[index])}",
-                (x[index], actual[index]),
+            _ = axes_api(ax).annotate(
+                f"{prefix}{cls._format_temperature(number_at(actual, index))}",
+                (number_at(x, index), number_at(actual, index)),
                 xytext=(0, offset_y),
                 textcoords="offset points",
                 ha="center",
@@ -1076,29 +1098,29 @@ class Visualizer:
     @classmethod
     def _draw_precip_panel(
         cls,
-        fig,
-        rect,
-        times,
-        x: np.ndarray,
-        values: np.ndarray,
-        peak_value: Optional[float],
-        missing_mask: np.ndarray,
-        label_mask: np.ndarray,
+        fig: Figure,
+        rect: tuple[float, float, float, float],
+        times: Sequence[datetime],
+        x: FloatArray,
+        values: FloatArray,
+        peak_value: (float) | None,
+        missing_mask: BoolArray,
+        label_mask: BoolArray,
         *,
         style: str,
-        panel_label: Optional[str] = None,
+        panel_label: (str) | None = None,
         label_rotation: float = 0,
     ):
         """降水量(bar)与降水强度(dashed line)面板共用的绘制逻辑。"""
         color = cls._THEME[style]
         label = panel_label or ("每小时雨量 (mm)" if style == "amount" else "雨势 (mm/h)")
 
-        ax = fig.add_axes(rect)
+        ax = figure_api(fig).add_axes(rect)
         cls._style_axis(ax)
         cls._decorate_time_axis(ax, times, show_ticks=False, show_dates=False)
         valid = np.isfinite(values)
         if style == "amount":
-            ax.bar(
+            _ = axes_api(ax).bar(
                 x[valid],
                 values[valid],
                 width=cls.BAR_WIDTH * 0.85,
@@ -1109,7 +1131,7 @@ class Visualizer:
             )
         else:
             for smooth_x, smooth_y in cls._smooth_segments(x, values):
-                ax.plot(
+                _ = axes_api(ax).plot(
                     smooth_x,
                     smooth_y,
                     color=color,
@@ -1117,7 +1139,7 @@ class Visualizer:
                     linestyle=(0, (5, 3)),
                     zorder=4,
                 )
-            ax.scatter(
+            _ = axes_api(ax).scatter(
                 x[valid],
                 values[valid],
                 s=18,
@@ -1129,12 +1151,12 @@ class Visualizer:
 
         top_factor = 1.45 if label_rotation else 1.28
         top = max(0.5, float(peak_value or 0) * top_factor)
-        ax.set_ylim(0, top)
+        _ = ax.set_ylim(0, top)
         ax.yaxis.set_major_locator(MaxNLocator(nbins=3, min_n_ticks=2))
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: cls._format_number(value)))
+        ax.yaxis.set_major_formatter(formatter(lambda value, _: cls._format_number(value)))
         ax.yaxis.tick_right()
-        ax.tick_params(axis="y", colors=color, labelsize=cls.FS_AXIS - 1)
-        ax.text(
+        axes_api(ax).tick_params(axis="y", colors=color, labelsize=cls.FS_AXIS - 1)
+        _ = axes_api(ax).text(
             0.008,
             0.78,
             label,
@@ -1148,9 +1170,9 @@ class Visualizer:
         if style == "amount":
             annotate_mask = annotate_mask & (values >= 0.5)
         for index in np.flatnonzero(annotate_mask):
-            ax.annotate(
-                cls._format_precip_label(values[index], style),
-                (x[index], values[index]),
+            _ = axes_api(ax).annotate(
+                cls.format_precip_label(number_at(values, index), style),
+                (number_at(x, index), number_at(values, index)),
                 xytext=(3 if label_rotation else 0, 4),
                 textcoords="offset points",
                 ha="left" if label_rotation else "center",
@@ -1162,7 +1184,7 @@ class Visualizer:
                 zorder=7,
             )
         if np.any(missing_mask):
-            ax.scatter(
+            _ = axes_api(ax).scatter(
                 x[missing_mask],
                 np.full(np.count_nonzero(missing_mask), top * 0.06),
                 marker="x",
@@ -1174,7 +1196,7 @@ class Visualizer:
         return ax
 
     @classmethod
-    def _render_hourly_rain_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def _render_hourly_rain_chart(cls, data: WeatherData) -> (bytes) | None:
         """逐小时降水概率与降水量趋势图。"""
         result = data.get_hourly_rain_plot_data()
         if not result or len(result) < 2:
@@ -1191,21 +1213,21 @@ class Visualizer:
             return None
 
         times = cls._strip_tz(times)
-        x = np.arange(len(times))
-        probability = np.array(pops, dtype=float)
-        precipitation = np.array(precips, dtype=float)
+        x = np.arange(len(times), dtype=np.float64)
+        probability = cast(FloatArray, np.array(pops, dtype=float))
+        precipitation = cast(FloatArray, np.array(precips, dtype=float))
 
         has_probability_data = bool(np.any(np.isfinite(probability)))
-        amount = np.full(len(times), np.nan)
-        intensity = np.full(len(times), np.nan)
+        amount = cast(FloatArray, np.full(len(times), np.nan))
+        intensity = cast(FloatArray, np.full(len(times), np.nan))
         unknown_unit = np.zeros(len(times), dtype=bool)
         for index, hour in enumerate(data.hourly[:len(times)]):
-            if index >= len(precipitation) or not np.isfinite(precipitation[index]):
+            if index >= len(precipitation) or not np.isfinite(number_at(precipitation, index)):
                 continue
             if hour.precip_kind == "amount":
-                amount[index] = precipitation[index]
+                amount[index] = number_at(precipitation, index)
             elif hour.precip_kind == "intensity":
-                intensity[index] = precipitation[index]
+                intensity[index] = number_at(precipitation, index)
             else:
                 unknown_unit[index] = True
 
@@ -1222,7 +1244,7 @@ class Visualizer:
             for value in (max_probability, max_amount, max_intensity)
         )
 
-        metrics = []
+        metrics: list[tuple[str, str]] = []
         if max_probability is not None:
             metrics.append(("峰值概率", f"{int(round(max_probability))}%"))
         if max_amount is not None:
@@ -1246,16 +1268,16 @@ class Visualizer:
 
         # 单轴：只有概率柱。雨量不占第二个 Y 轴（两个尺度的对齐点是任意的，
         # 会让人读出并不存在的相关性），峰值雨量放在标题指标里。
-        ax = fig.add_axes(cls.AXES_RAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_RAIN)
         cls._style_axis(ax)
         cls._decorate_time_axis(
             ax, times, show_ticks=True, show_dates=True, now_at_start=True,
         )
-        ax.set_ylim(0, 110)
-        ax.set_yticks([0, 50, 100])
+        _ = ax.set_ylim(0, 110)
+        _ = axes_api(ax).set_yticks([0, 50, 100])
         ax.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
-        ax.tick_params(axis="y", colors=cls._THEME["muted"])
-        ax.text(
+        axes_api(ax).tick_params(axis="y", colors=cls._THEME["muted"])
+        _ = axes_api(ax).text(
             -0.02, 1.02, "概率",
             transform=ax.transAxes, color=cls._THEME["subtle"],
             fontsize=cls.FS_AXIS, ha="left",
@@ -1265,7 +1287,7 @@ class Visualizer:
         missing_probability = ~valid_probability
 
         if np.any(valid_probability):
-            ax.bar(
+            _ = axes_api(ax).bar(
                 x[valid_probability],
                 probability[valid_probability],
                 width=cls.BAR_WIDTH,
@@ -1276,16 +1298,16 @@ class Visualizer:
             # 转雨时刻
             crossing = None
             for index in range(len(probability)):
-                if not np.isfinite(probability[index]) or probability[index] < 50:
+                if not np.isfinite(number_at(probability, index)) or number_at(probability, index) < 50:
                     continue
                 if index == 0:
                     break
-                previous = probability[index - 1]
+                previous = number_at(probability, index - 1)
                 if np.isfinite(previous) and previous < 50:
                     crossing = index
                 break
             if crossing is not None:
-                ax.axvline(
+                _ = axes_api(ax).axvline(
                     crossing - 0.5,
                     color=cls._THEME["probability"],
                     linewidth=1.4,
@@ -1293,7 +1315,7 @@ class Visualizer:
                     alpha=0.95,
                     zorder=4,
                 )
-                ax.text(
+                _ = axes_api(ax).text(
                     crossing - 0.2,
                     98,
                     f"{times[crossing].strftime('%H')}时转雨",
@@ -1306,9 +1328,9 @@ class Visualizer:
                 )
             # 只标全日概率峰值（一处）
             peak_pop = int(np.nanargmax(probability))
-            ax.annotate(
-                f"{int(round(probability[peak_pop]))}%",
-                (x[peak_pop], probability[peak_pop]),
+            _ = axes_api(ax).annotate(
+                f"{int(round(number_at(probability, peak_pop)))}%",
+                (number_at(x, peak_pop), number_at(probability, peak_pop)),
                 xytext=(0, 6),
                 textcoords="offset points",
                 ha="center",
@@ -1319,7 +1341,7 @@ class Visualizer:
                 zorder=7,
             )
         elif has_visual_signal:
-            ax.text(
+            _ = axes_api(ax).text(
                 0.5, 0.55, "API 未返回小时降水概率",
                 transform=ax.transAxes, ha="center",
                 color=cls._THEME["muted"], fontsize=cls.FS_ANNOTATE,
@@ -1327,7 +1349,7 @@ class Visualizer:
             )
 
         if np.any(missing_probability):
-            ax.scatter(
+            _ = axes_api(ax).scatter(
                 x[missing_probability],
                 np.full(np.count_nonzero(missing_probability), 4.0),
                 marker="x", s=28, linewidth=1.3,
@@ -1361,7 +1383,7 @@ class Visualizer:
                 span_pops = probability[head:tail + 1]
                 span_top = float(np.nanmax(span_pops)) if np.any(np.isfinite(span_pops)) else 0.0
                 # 贴着柱列底部走，把柱顶让给概率标注。
-                ax.text(
+                _ = axes_api(ax).text(
                     centre,
                     min(6.0, max(2.0, span_top * 0.12)),
                     label,
@@ -1385,13 +1407,13 @@ class Visualizer:
                 empty_title, empty_detail = "暂无可用的逐小时降水数据", "API 未返回的数据不会按 0 处理"
             else:
                 empty_title, empty_detail = "未来时段暂无降水信号", "概率与雨量均为 0"
-            ax.text(
+            _ = axes_api(ax).text(
                 0.5, 0.58, empty_title,
                 transform=ax.transAxes, ha="center",
                 color=cls._THEME["text"], fontsize=15,
                 fontweight=cls._weight_bold, zorder=7,
             )
-            ax.text(
+            _ = axes_api(ax).text(
                 0.5, 0.46, empty_detail,
                 transform=ax.transAxes, ha="center",
                 color=cls._THEME["muted"], fontsize=cls.FS_META, zorder=7,
@@ -1399,8 +1421,8 @@ class Visualizer:
 
         # 只有一个系列，标题「逐小时降水」+ 纵轴的「概率」已经说清是什么，
         # 再加一个图例框纯属噪声（dataviz：单系列不配图例）。
-        handles: list = []
-        labels: list = []
+        handles: list[Artist] = []
+        labels: list[str] = []
 
         footer = "柱越高，下雨概率越大"
         if np.any(missing_probability):
@@ -1411,13 +1433,11 @@ class Visualizer:
     @classmethod
 
     @classmethod
-    def _render_daily_temp_chart(cls, data: WeatherData) -> Optional[bytes]:
+    def _render_daily_temp_chart(cls, data: WeatherData) -> (bytes) | None:
         """逐日最高/最低温度趋势图（与其余卡片图共用渲染管线）。"""
         dates, temps_max, temps_min = data.get_daily_temp_plot_data()
-        rows = []
+        rows: list[tuple[datetime, float, float]] = []
         for day, high, low in zip(dates, temps_max, temps_min):
-            if high is None or low is None:
-                continue
             high_value, low_value = float(high), float(low)
             if not (np.isfinite(high_value) and np.isfinite(low_value)):
                 continue
@@ -1426,9 +1446,9 @@ class Visualizer:
             return None
 
         days = cls._strip_tz([row[0] for row in rows])
-        highs = np.array([row[1] for row in rows], dtype=float)
-        lows = np.array([row[2] for row in rows], dtype=float)
-        x = np.arange(len(days))
+        highs = cast(FloatArray, np.array([row[1] for row in rows], dtype=float))
+        lows = cast(FloatArray, np.array([row[2] for row in rows], dtype=float))
+        x = np.arange(len(days), dtype=np.float64)
 
         fig = cls._create_card_figure()
         cls._add_header(
@@ -1442,21 +1462,21 @@ class Visualizer:
             ],
         )
 
-        ax = fig.add_axes(cls.AXES_MAIN)
+        ax = figure_api(fig).add_axes(cls.AXES_MAIN)
         cls._style_axis(ax)
-        ax.set_xlim(-0.55, len(days) - 0.45)
+        _ = ax.set_xlim(-0.55, len(days) - 0.45)
 
         data_min = float(np.min(lows))
         data_max = float(np.max(highs))
         # 上下不对称：顶部要容纳最热日的数字标注，底部只需容纳雨点行，
         # 两侧都留 0.22 会把图形挤到画面下半部。
         span = max(1.0, data_max - data_min)
-        y_lo = np.floor(data_min - max(2.4, span * 0.22))
-        y_hi = np.ceil(data_max + max(1.8, span * 0.13))
-        ax.set_ylim(y_lo, y_hi)
+        y_lo = floor(data_min - max(2.4, span * 0.22))
+        y_hi = ceil(data_max + max(1.8, span * 0.13))
+        _ = ax.set_ylim(y_lo, y_hi)
         ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}°"))
-        ax.tick_params(axis="y", colors=cls._THEME["muted"])
+        ax.yaxis.set_major_formatter(formatter(lambda value, _: f"{value:g}°"))
+        axes_api(ax).tick_params(axis="y", colors=cls._THEME["muted"])
 
         # Apple 式竖向 range bar：手机上比双线填充更一眼可读。
         # 颜色从低温端（蓝）连续过渡到高温端（橙）——刻意不做硬分界：
@@ -1469,19 +1489,19 @@ class Visualizer:
         )
         steps = 48
         for index in range(len(days)):
-            low, high = lows[index], highs[index]
+            low, high = number_at(lows, index), number_at(highs, index)
             if high <= low:
                 # 全天恒温：一条线画不出来，用一个端点圆点代替。
-                ax.scatter([x[index]], [low], s=bar_lw ** 2, color=gradient(0.5),
+                _ = axes_api(ax).scatter([number_at(x, index)], [low], s=bar_lw ** 2, color=gradient(0.5),
                            edgecolors="none", zorder=5)
                 continue
             edges = np.linspace(low, high, steps + 2)
             # 相邻段重叠一格：butt cap 之间会留抗锯齿细缝，projecting 又会
             # 伸出 lw/2 把端点圆头整个盖住（那样柱子看起来还是方头的）。
             segments = [
-                [(x[index], edges[k]), (x[index], edges[k + 2])] for k in range(steps)
+                [(number_at(x, index), edges[k]), (number_at(x, index), edges[k + 2])] for k in range(steps)
             ]
-            ax.add_collection(
+            _ = ax.add_collection(
                 LineCollection(
                     segments,
                     colors=gradient(np.linspace(0.0, 1.0, steps)),
@@ -1491,8 +1511,8 @@ class Visualizer:
                 )
             )
             # 圆头 = 两个端点圆点，直径正好等于条宽（scatter 的 s 是 points²）。
-            ax.scatter(
-                [x[index], x[index]],
+            _ = axes_api(ax).scatter(
+                [number_at(x, index), number_at(x, index)],
                 [low, high],
                 s=bar_lw ** 2,
                 c=[gradient(0.0), gradient(1.0)],
@@ -1508,9 +1528,9 @@ class Visualizer:
         low_label_idx = {coolest, 0}
         for index in sorted(high_label_idx):
             emphatic = index == hottest
-            ax.annotate(
-                cls._format_temperature(highs[index]),
-                (x[index], highs[index]),
+            _ = axes_api(ax).annotate(
+                cls._format_temperature(number_at(highs, index)),
+                (number_at(x, index), number_at(highs, index)),
                 xytext=(0, 8),
                 textcoords="offset points",
                 ha="center",
@@ -1522,9 +1542,9 @@ class Visualizer:
             )
         for index in sorted(low_label_idx):
             emphatic = index == coolest
-            ax.annotate(
-                cls._format_temperature(lows[index]),
-                (x[index], lows[index]),
+            _ = axes_api(ax).annotate(
+                cls._format_temperature(number_at(lows, index)),
+                (number_at(x, index), number_at(lows, index)),
                 xytext=(0, -8),
                 textcoords="offset points",
                 ha="center",
@@ -1538,9 +1558,8 @@ class Visualizer:
         info_by_date = {
             forecast.date.date(): forecast
             for forecast in data.daily
-            if forecast.date is not None
         }
-        rainy_x = []
+        rainy_x: list[int] = []
         for index, day in enumerate(days):
             forecast = info_by_date.get(day.date())
             if forecast is None:
@@ -1550,7 +1569,7 @@ class Visualizer:
                 rainy_x.append(index)
         if rainy_x:
             # 倒三角而不是圆点：低温端点已经是蓝圆点，同形同色会混淆。
-            ax.scatter(
+            _ = axes_api(ax).scatter(
                 rainy_x,
                 # 贴着轴底走：再高一点就会撞上最冷日的「24°」标注。
                 [y_lo + (y_hi - y_lo) * 0.022] * len(rainy_x),
@@ -1566,8 +1585,8 @@ class Visualizer:
         tick_idx = list(range(0, len(days), tick_step))
         if tick_idx[-1] != len(days) - 1:
             tick_idx.append(len(days) - 1)
-        ax.set_xticks(tick_idx)
-        ax.set_xticklabels(
+        _ = axes_api(ax).set_xticks(tick_idx)
+        _ = axes_api(ax).set_xticklabels(
             [
                 f"{days[i].month}/{days[i].day}\n{cls._WEEKDAYS[days[i].weekday()]}"
                 for i in tick_idx

@@ -4,10 +4,13 @@ import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Optional
+from typing import Literal
+from collections.abc import Callable
 
 from loguru import logger
-from telegram import InputFile
+from telegram import Bot, InputFile, Message
+from domain.payloads import as_object, as_objects, text_value
+from adapters.qweather import WeatherProfile
 
 from core.config import settings
 from domain.models import WeatherData
@@ -23,11 +26,11 @@ class PreparedChart:
 
     chart_type: ChartType
     caption: str
-    file_id: Optional[str] = None
-    png_bytes: Optional[bytes] = None
+    file_id: (str) | None = None
+    png_bytes: (bytes) | None = None
 
 # Which QWeather request profile each chart needs.
-CHART_PROFILES = {
+CHART_PROFILES: dict[str, WeatherProfile] = {
     "daily": "daily",
     "rain": "rain",
     "temp": "hourly",
@@ -43,9 +46,10 @@ _CHART_FAILURE_SENTINEL = "__chart_failed__"
 _RENDER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chart-render")
 
 
-async def run_chart_render(func: Callable[..., Any], *args: Any) -> Any:
+async def run_chart_render[R, **P](func: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_RENDER_EXECUTOR, func, *args)
+    from functools import partial
+    return await loop.run_in_executor(_RENDER_EXECUTOR, partial(func, *args, **kwargs))
 
 
 def normalize_chart_type(chart_type: str) -> ChartType:
@@ -75,7 +79,7 @@ def get_chart_caption(weather_data: WeatherData, chart_type: str) -> str:
     return "📈 逐小时温度"
 
 
-def render_chart_bytes(weather_data: WeatherData, chart_type: str) -> Optional[bytes]:
+def render_chart_bytes(weather_data: WeatherData, chart_type: str) -> (bytes) | None:
     normalized = normalize_chart_type(chart_type)
     if normalized == "rain":
         return Visualizer.draw_hourly_rain_chart(weather_data)
@@ -86,11 +90,11 @@ def render_chart_bytes(weather_data: WeatherData, chart_type: str) -> Optional[b
     return Visualizer.draw_hourly_temp_chart(weather_data)
 
 
-async def render_chart_bytes_async(weather_data: WeatherData, chart_type: str) -> Optional[bytes]:
+async def render_chart_bytes_async(weather_data: WeatherData, chart_type: str) -> (bytes) | None:
     return await run_chart_render(render_chart_bytes, weather_data, chart_type)
 
 
-async def prepare_chart(weather_data: WeatherData, chart_type: str) -> Optional[PreparedChart]:
+async def prepare_chart(weather_data: WeatherData, chart_type: str) -> (PreparedChart) | None:
     """Resolve cached Telegram media or render bytes for a rich-message upload."""
     normalized = normalize_chart_type(chart_type)
     file_id = await get_cached_chart_file_id(weather_data, normalized)
@@ -120,7 +124,7 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str) -> str:
         ]
     elif normalized == "daily":
         values = [
-            (day.date.isoformat(), day.temp_min, day.temp_max)
+            (day.date.isoformat(), day.temp_min, day.temp_max, day.precip, day.precip_kind, day.text_day, day.text_night)
             for day in weather_data.get_daily_forecasts()
         ]
     elif normalized == "minutely":
@@ -147,36 +151,25 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str) -> str:
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()[:16]
-    return f"chart:v15:{weather_data.coords}:{normalized}:{fingerprint}"
+    return f"chart:v16:{weather_data.coords}:{normalized}:{fingerprint}"
 
 
-async def remember_chart_file_id(weather_data: WeatherData, chart_type: str, message) -> None:
+async def remember_chart_file_id(weather_data: WeatherData, chart_type: str, message: Message) -> None:
     """Store the file_id of an already-sent chart photo for instant reuse.
 
     Telegram returns the uploaded photo's file_id on every send; caching it
     means the next request for the same data skips both render and upload.
     """
     try:
-        photos = getattr(message, "photo", None)
-        file_id = photos[-1].file_id if photos else None
+        file_id = message.photo[-1].file_id if message.photo else None
         if not file_id:
-            # PTB 22.8 predates Message.rich_message. Unknown Bot API 10.2
-            # fields are retained in api_kwargs, so recover the uploaded
-            # photo from the raw RichBlockPhoto response.
-            api_kwargs = getattr(message, "api_kwargs", None) or {}
-            rich_message = api_kwargs.get("rich_message") or {}
-            blocks = rich_message.get("blocks") or []
-            for block in blocks:
-                if not isinstance(block, dict) or block.get("type") != "photo":
+            rich_message = as_object(message.api_kwargs.get("rich_message"))
+            for block in as_objects(rich_message.get("blocks")):
+                if block.get("type") != "photo":
                     continue
-                rich_photos = block.get("photo") or []
-                if rich_photos:
-                    largest = rich_photos[-1]
-                    file_id = (
-                        largest.get("file_id")
-                        if isinstance(largest, dict)
-                        else getattr(largest, "file_id", None)
-                    )
+                photos = as_objects(block.get("photo"))
+                if photos:
+                    file_id = text_value(photos[-1].get("file_id")) or None
                 if file_id:
                     break
         if file_id:
@@ -185,14 +178,14 @@ async def remember_chart_file_id(weather_data: WeatherData, chart_type: str, mes
         logger.debug(f"Failed to remember chart file_id: {e}")
 
 
-async def get_cached_chart_file_id(weather_data: WeatherData, chart_type: str) -> Optional[str]:
+async def get_cached_chart_file_id(weather_data: WeatherData, chart_type: str) -> (str) | None:
     cached = await cache.get(chart_cache_key(weather_data, chart_type))
     if cached == _CHART_FAILURE_SENTINEL:
         return None
     return cached if isinstance(cached, str) and cached else None
 
 
-async def get_or_create_chart_file_id(bot, weather_data: WeatherData, chart_type: str) -> Optional[str]:
+async def get_or_create_chart_file_id(bot: Bot, weather_data: WeatherData, chart_type: str) -> (str) | None:
     cached = await get_cached_chart_file_id(weather_data, chart_type)
     if cached:
         return cached
@@ -203,21 +196,24 @@ async def get_or_create_chart_file_id(bot, weather_data: WeatherData, chart_type
 
     key = chart_cache_key(weather_data, chart_type)
 
-    async def upload_chart() -> Optional[str]:
+    async def upload_chart() -> (str) | None:
         # Failures are cached briefly so a persistently failing chart does not
         # re-render (CPU) and re-upload on every request.
         img_bytes = await render_chart_bytes_async(weather_data, chart_type)
         if not img_bytes:
             return _CHART_FAILURE_SENTINEL
         try:
+            admin_id = settings.super_admin_id
+            if admin_id is None:
+                return _CHART_FAILURE_SENTINEL
             msg = await bot.send_photo(
-                chat_id=settings.super_admin_id,
+                chat_id=admin_id,
                 photo=InputFile(io.BytesIO(img_bytes), filename=f"{normalize_chart_type(chart_type)}.png"),
                 disable_notification=True,
             )
             file_id = msg.photo[-1].file_id
             try:
-                await msg.delete()
+                _ = await msg.delete()
             except Exception:
                 pass
             return file_id

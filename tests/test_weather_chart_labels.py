@@ -1,22 +1,27 @@
+from typing import override, cast
 import os
 import struct
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from matplotlib.collections import Collection, LineCollection
+from domain.payloads import as_list, text_value
+from core.handlers.common import BotDependencies
+from tests.support import FakeWeather, FakeReports
 
 import numpy as np
 from matplotlib.axes import Axes
 
 
-os.environ.setdefault("BOT_TOKEN", "test-token")
-os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
+_ = os.environ.setdefault("BOT_TOKEN", "test-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from core.config import settings
 from core.handlers.weather import WeatherHandlers, select_auto_chart_type
 from domain.models import DailyForecast, HourlyForecast, WeatherData
 from services.chart_cache import PreparedChart, chart_cache_key
 from services.telegram_rich import rich
-from services.visualizer import Visualizer
+from services.visualizer import FloatArray, Visualizer
 
 
 LOCAL_TZ = timezone(timedelta(hours=8))
@@ -24,7 +29,7 @@ START = datetime(2026, 7, 27, 8, tzinfo=LOCAL_TZ)
 
 
 def make_weather() -> WeatherData:
-    hourly = []
+    hourly: list[HourlyForecast] = []
     for index in range(24):
         hourly.append(
             HourlyForecast(
@@ -66,11 +71,23 @@ def make_weather() -> WeatherData:
     )
 
 
+def call_values(spy: Mock, index: int) -> list[object]:
+    values: list[object] = []
+    for call in spy.call_args_list:
+        arguments = cast(tuple[object, ...], call.args)
+        if len(arguments) > index:
+            values.append(arguments[index])
+    return values
+
+
 class AutoChartSelectionTests(unittest.TestCase):
+    original_enabled: bool = False
+    @override
     def setUp(self):
         self.original_enabled = settings.enable_weather_plots
         settings.enable_weather_plots = True
 
+    @override
     def tearDown(self):
         settings.enable_weather_plots = self.original_enabled
 
@@ -107,21 +124,21 @@ class AutoChartSelectionTests(unittest.TestCase):
 
 
 class ChartLabelLogicTests(unittest.TestCase):
-    def test_rain_label_mask_marks_only_meaningful_hours(self):
-        probability = np.array([0.0, 29.0, 40.0, np.nan, 10.0])
-        precipitation = np.array([0.0, 0.0, 0.0, 0.5, np.nan])
-        mask = Visualizer._rain_label_mask(probability, precipitation)
+    def testrain_label_mask_marks_only_meaningful_hours(self):
+        probability = cast(FloatArray, np.array([0.0, 29.0, 40.0, np.nan, 10.0]))
+        precipitation = cast(FloatArray, np.array([0.0, 0.0, 0.0, 0.5, np.nan]))
+        mask = Visualizer.rain_label_mask(probability, precipitation)
         self.assertEqual(mask.tolist(), [False, False, True, True, False])
 
     def test_precipitation_units_are_not_mixed(self):
-        self.assertEqual(Visualizer._format_precip_label(0.8, "amount"), "0.8")
-        self.assertEqual(Visualizer._format_precip_label(1.2, "intensity"), "1.2")
+        self.assertEqual(Visualizer.format_precip_label(0.8, "amount"), "0.8")
+        self.assertEqual(Visualizer.format_precip_label(1.2, "intensity"), "1.2")
 
     def test_hourly_temperature_labels_are_glanceable(self):
         data = make_weather()
         with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            Visualizer.draw_hourly_temp_chart(data)
-        temperature_labels = [call.args[1] for call in annotate.call_args_list if "°" in call.args[1]]
+            _ = Visualizer.draw_hourly_temp_chart(data)
+        temperature_labels = [text_value(value) for value in call_values(annotate, 1) if "°" in text_value(value)]
         # 现在 / 最高 / 最低，体感不贴数字。
         self.assertGreaterEqual(len(temperature_labels), 2)
         self.assertLessEqual(len(temperature_labels), 4)
@@ -129,8 +146,8 @@ class ChartLabelLogicTests(unittest.TestCase):
     def test_daily_temperature_labels_stay_sparse(self):
         data = make_weather()
         with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            Visualizer.draw_daily_temp_chart(data)
-        temperature_labels = [call.args[1] for call in annotate.call_args_list if "°" in call.args[1]]
+            _ = Visualizer.draw_daily_temp_chart(data)
+        temperature_labels = [text_value(value) for value in call_values(annotate, 1) if "°" in text_value(value)]
         # 稀疏标注：最热日高温 + 最冷日低温 + 今天高低，而不是 15 天 ×2 个数字。
         # 手机上数字满屏会变成「数据海报」，扫一眼读不出重点。
         self.assertGreaterEqual(len(temperature_labels), 2)
@@ -143,8 +160,8 @@ class ChartLabelLogicTests(unittest.TestCase):
         data.hourly[4].pop = 60
 
         with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            Visualizer.draw_hourly_rain_chart(data)
-        labels = [call.args[1] for call in annotate.call_args_list]
+            _ = Visualizer.draw_hourly_rain_chart(data)
+        labels = [text_value(value) for value in call_values(annotate, 1)]
         self.assertEqual(sum(label.endswith("%") for label in labels), 1)
         self.assertIn("60%", labels)
 
@@ -161,8 +178,8 @@ class ChartLabelLogicTests(unittest.TestCase):
             data.hourly[index].precip = value
 
         with patch.object(Axes, "text", autospec=True, return_value=None) as text:
-            Visualizer.draw_hourly_rain_chart(data)
-        labels = [call.args[3] for call in text.call_args_list if len(call.args) > 3]
+            _ = Visualizer.draw_hourly_rain_chart(data)
+        labels = [text_value(value) for value in call_values(text, 3)]
         self.assertIn("4mm", labels)
         self.assertIn("0.9mm", labels)
         # 单小时的分量不单独出现（0.6 出现在两场里，都不该被当成一场的总量）。
@@ -179,8 +196,8 @@ class ChartLabelLogicTests(unittest.TestCase):
             data.hourly[index].precip = 0.5 + index / 10
 
         with patch.object(Axes, "text", autospec=True, return_value=None) as text:
-            Visualizer.draw_hourly_rain_chart(data)
-        labels = [call.args[3] for call in text.call_args_list if len(call.args) > 3]
+            _ = Visualizer.draw_hourly_rain_chart(data)
+        labels = [text_value(value) for value in call_values(text, 3)]
         self.assertLessEqual(sum(label.endswith("mm") for label in labels), 3)
 
     def test_hourly_temp_chart_draws_no_probability_bars(self):
@@ -193,7 +210,7 @@ class ChartLabelLogicTests(unittest.TestCase):
         for hour in data.hourly:
             hour.pop = 90
         with patch.object(Axes, "bar", autospec=True) as bar:
-            Visualizer.draw_hourly_temp_chart(data)
+            _ = Visualizer.draw_hourly_temp_chart(data)
         bar.assert_not_called()
 
     def test_daily_chart_has_no_meaningless_colour_split(self):
@@ -203,16 +220,17 @@ class ChartLabelLogicTests(unittest.TestCase):
         「下半段是低温、上半段是高温」——那是假的。
         """
         data = make_weather().model_copy(deep=True)
-        collections = []
+        collections: list[LineCollection] = []
         original = Axes.add_collection
 
-        def capture(self, collection, *args, **kwargs):
-            collections.append(collection)
-            return original(self, collection, *args, **kwargs)
+        def capture(axes: Axes, collection: Collection, autolim: bool = True) -> Collection:
+            if isinstance(collection, LineCollection):
+                collections.append(collection)
+            return original(axes, collection, autolim=autolim)
 
         with patch.object(Axes, "add_collection", autospec=True, side_effect=capture):
             with patch.object(Axes, "plot", autospec=True) as plot:
-                Visualizer.draw_daily_temp_chart(data)
+                _ = Visualizer.draw_daily_temp_chart(data)
 
         # 区间条不再用两条 plot() 拼；渐变走 LineCollection。
         self.assertFalse(
@@ -232,17 +250,17 @@ class ChartLabelLogicTests(unittest.TestCase):
         data.hourly[4].pop = 60
         data.hourly[4].precip = 0.8
         with patch.object(Axes, "twinx", autospec=True) as twinx:
-            Visualizer.draw_hourly_rain_chart(data)
+            _ = Visualizer.draw_hourly_rain_chart(data)
         twinx.assert_not_called()
 
     def test_rain_chart_uses_single_time_axis(self):
         data = make_weather()
         with patch.object(Axes, "set_xticklabels", autospec=True, return_value=None) as labels:
-            Visualizer.draw_hourly_rain_chart(data)
+            _ = Visualizer.draw_hourly_rain_chart(data)
         time_labels = [
-            tuple(call.args[1])
-            for call in labels.call_args_list
-            if call.args[1] and call.args[1][0] == "现在"
+            [text_value(item) for item in as_list(value)]
+            for value in call_values(labels, 1)
+            if as_list(value) and as_list(value)[0] == "现在"
         ]
         # 单图区只有一条时间轴
         self.assertEqual(len(time_labels), 1)
@@ -269,20 +287,22 @@ class ChartRenderingTests(unittest.TestCase):
         for renderer in renderers:
             with self.subTest(renderer=renderer.__name__):
                 png = renderer(data)
+                assert png is not None
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertEqual(struct.unpack(">II", png[16:24]), expected)
 
     def test_cache_namespace_is_bumped_for_new_rendering(self):
-        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v15:"))
+        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v16:"))
 
 
 class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    @override
     def setUp(self):
         rich.reset()
 
     async def test_chart_preparation_failure_falls_back_without_raising(self):
         data = make_weather()
-        handlers = WeatherHandlers(deps=None)
+        handlers = WeatherHandlers(BotDependencies(FakeWeather(data), FakeReports()))
 
         with patch(
             "core.handlers.weather.prepare_chart",
@@ -294,7 +314,7 @@ class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chart_is_prepared_only_for_subject_views(self):
         data = make_weather()
-        handlers = WeatherHandlers(deps=None)
+        handlers = WeatherHandlers(BotDependencies(FakeWeather(data), FakeReports()))
         prepared = PreparedChart(
             chart_type="daily",
             caption="逐日温度",
@@ -315,4 +335,4 @@ class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()

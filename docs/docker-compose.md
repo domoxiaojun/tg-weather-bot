@@ -10,7 +10,7 @@
 ghcr.io/domoxiaojun/tg-weather-bot:<tag>
 ```
 
-它构建 `linux/amd64` 和 `linux/arm64` manifest。发布 workflow 成功后，服务器可跳过源码构建，使用下面的 Compose override：
+它先调用可复用 CI，等待同一提交的单元测试、Ruff、全仓 basedpyright（0 errors、0 warnings）及 Linux 容器冒烟全部通过，再构建并发布 `linux/amd64` 和 `linux/arm64` manifest。发布 workflow 成功后，服务器可跳过源码构建，使用下面的 Compose override：
 
 ```yaml
 services:
@@ -40,6 +40,8 @@ chmod 700 secrets
 ```
 
 `cp` 只用于首次安装；已有 `.env` 时直接编辑，不能用示例覆盖已有凭据。使用本地构建时，宿主机无需安装 Python、uv 或 Redis，Compose 会构建 Python 应用并启动 Redis 容器。使用 GHCR 镜像时仍需 Docker Compose 和 Redis 容器。使用 Docker 的账户需要访问 Docker daemon 的权限。
+
+镜像使用 `python:3.12-slim-trixie`、uv 0.11.8 和 `uv sync --frozen --no-dev`，依赖来源是 `pyproject.toml` 与 `uv.lock`。`requirements.txt` 为兼容导出文件，不参与镜像安装。字体依赖固定为 Debian Trixie 的 [fonts-noto-cjk](https://packages.debian.org/trixie/fonts-noto-cjk) 和 [fontconfig](https://packages.debian.org/trixie/fontconfig) 对应版本，时区数据沿用官方 Python 基础镜像。
 
 ## 2. 填写配置
 
@@ -78,7 +80,7 @@ QWEATHER_JWT_SUB=替换为项目ID
 docker compose build bot
 docker compose run --rm --no-deps \
   -v "$(pwd)/secrets:/app/secrets:rw" \
-  bot python scripts/generate_qweather_key.py
+  bot uv run --frozen --no-dev python scripts/generate_qweather_key.py
 chmod 600 secrets/qweather_ed25519_private.pem
 ```
 
@@ -87,7 +89,7 @@ chmod 600 secrets/qweather_ed25519_private.pem
 ### 可选：彩云、AI 与 Telegram 功能
 
 - 彩云：设置 `ENABLE_CAIYUN_API=true` 和 `CAIYUN_API_TOKEN`。综合响应默认缓存一小时；刷新天气只强制更新和风，彩云继续复用缓存。分钟降水仍由和风提供。
-- AI：设置 `LLM_PROVIDER` 及对应的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY`；不配置时不提供 AI 日报，基础天气仍可用。
+- AI：设置 `LLM_PROVIDER` 及对应的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY`；基础天气不依赖 AI。已订阅简报但 AI 未配置、取数失败或输出为空/未完成时，向原聊天/话题发送包含地点、目标日期、阶段和简短原因的失败汇报，送达后当天结束，不自动重生成或补普通天气。
 - Inline：在 BotFather 开启 `/setinline`；Inline AI 占位消息更新还需要 `/setinlinefeedback` 为 100%。Inline 图表需要配置 `SUPER_ADMIN_ID`，且该用户先私聊 Bot。
 - Guest：在 BotFather 的 Bot Settings 开启 Guest Mode；仅在 `.env` 打开开关不足以获得服务端能力。
 - 其他选项参见根目录 `.env.example` 和 README。
@@ -102,7 +104,7 @@ chmod 600 secrets/qweather_ed25519_private.pem
 | Webhook | 仅 `BOT_MODE=webhook` 启动 HTTP listener，端口映射本身不会切换模式 |
 | 天气 API 8080 | 默认功能关闭；启用后容器内监听 0.0.0.0，但 Compose 不发布此端口 |
 | Redis 6379 | 仅 Compose 网络内访问，不发布到宿主机 |
-| `./data:/app/data` | 订阅、推送状态 `bot_data.pickle`、启动轮转备份及自定义 Emoji 覆盖配置，必须保留 |
+| `./data:/app/data` | 订阅、推送状态 `bot_data.pickle`、迁移/轮转备份、健康快照及自定义 Emoji 覆盖配置，必须保留 |
 | `./logs:/app/logs` | 文件日志，另有 Docker stdout/stderr 日志 |
 | `./secrets:/app/secrets:ro` | JWT 私钥只读挂载 |
 | `redis_data` 命名卷 | Redis 数据目录；Redis 用于缓存，订阅保存在 `./data`，不是 Redis |
@@ -122,7 +124,9 @@ docker compose logs --tail=100 -f bot
 
 `config --quiet` 验证配置，不输出展开后的 Token。`Ctrl+C` 只退出日志跟随，不会停止后台容器。检查日志中的运行模式、认证方式以及错误，再在 Telegram 实测 `/start`、`/tq 佛山`，并点击刷新和逐小时按钮。启用 AI、订阅或外部天气 API 后分别验证这些功能。
 
-容器健康检查每 5 分钟请求 Telegram `getMe`，连续 3 次失败会显示 unhealthy。它检查 Token 与 Telegram 出网，不代表天气接口、主循环或 LLM 正常。`restart: always` 会重启退出的容器，**不会仅因 unhealthy 自动重启一个仍在运行的进程**。
+进程每 30 秒原子更新 `data/health.json`，记录启用任务的启动、进展、完成和最近成功时间。心跳超过 90 秒，或任务超过 `max(两倍调度间隔, 300秒)` 无进展时检查失败。供应商取数/生成失败标记为 `degraded`，与主循环/调度失去响应分开记录。
+
+Compose 每 30 秒运行 `uv run --frozen --no-dev python scripts/healthcheck.py`，启动宽限 30 秒后检查失败显示 unhealthy；天气 API 的 `/healthz` 共用同一快照，进程异常返回 503，降级返回 200 并给出状态。该检查不调用 Telegram `getMe`，也不代替真实天气请求或消息投递验收。`restart: always` 会重启退出的容器，**不会仅因 unhealthy 自动重启一个仍在运行的进程**。
 
 ## 5. 可选：Webhook 与内部天气 API
 
@@ -133,8 +137,10 @@ BOT_MODE=webhook
 WEBHOOK_URL=https://你的域名
 WEBHOOK_PATH=/webhook
 WEBHOOK_PORT=8443
-WEBHOOK_SECRET=替换为随机字符串
+WEBHOOK_SECRET=replace_with_random_urlsafe_secret
 ```
+
+Secret 必填，长度 1–256，只允许英文字母、数字、`_`、`-`；不要使用示例占位符作为实际密钥。可通过 `uv run --frozen python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。缺失或非法 Secret、非法 HTTPS URL 都会使 Webhook 启动失败；polling 保持不要求 Secret。程序不会自动修改现有 `.env`。
 
 本项目 `run_webhook` 没有配置 TLS 证书，容器监听的是 HTTP。外部 HTTPS 由反向代理终止，并转发 `/webhook` 到容器 HTTP listener；不能仅因端口号是 8443 就把上游写成 HTTPS。
 
@@ -192,6 +198,10 @@ docker compose up -d --force-recreate --no-deps bot
 
 订阅主文件为 `data/bot_data.pickle`，启动时会按 `PERSISTENCE_BACKUP_COUNT` 轮转备份。完整备份还需包含 `.env`、`secrets/`、`docker-compose.yml`、本地 Compose override 文件及当前源码提交号。日志可按需要归档，Redis 缓存通常可以重新获取。
 
+旧订阅在启动加载后、调度开始前幂等迁移为 `subscriptions_v2` 标准字典，并保留旧字段和 `subscriptions_legacy_snapshot`。首次迁移单独创建 `data/bot_data.pickle.pre-v2.bak`，后续启动不覆盖该副本。各旧订阅继承旧聊天全局话题；迁移后每条订阅独立保存话题、时区、档位和时间。旧下标按钮只提示刷新，删除重订会得到新 ID，避免误操作其他城市。
+
+简报按订阅 ID 和目标当地日期保存待投递正文及完成状态，`sent` / `failed_reported` 均在送达后记录。失败汇报的投递只在 `DAILY_BRIEF_CATCHUP_HOURS` 内重试，不重新调用 AI；跨午夜仍沿用原目标日期。恢复持久化文件时会一并恢复这些历史状态，请勿仅复制订阅列表。
+
 下面示例先暂停 Bot，避免备份正在写入的 Pickle。归档含 Token 和私钥，应只保留在受控存储中：
 
 ```bash
@@ -214,12 +224,12 @@ docker compose start bot
 | --- | --- |
 | `docker compose` 不存在 | 部署服务器是否安装 Compose v2 插件，而非只有旧的 `docker-compose` |
 | 构建依赖下载失败 | 镜像仓库、Debian 软件源、PyPI 和服务器出网；查看构建日志，不要反复更换天气凭据 |
-| Bot 启动即退出 | `docker compose logs --tail=100 bot`；Token、JWT路径/权限、必填配置、Webhook URL |
+| Bot 启动即退出 | `docker compose logs --tail=100 bot`；Token、JWT路径/权限、必填配置、Webhook URL 与 Secret |
 | polling 报 Conflict | 同一 Token 是否还有另一台服务器、本机进程或旧容器在轮询 |
-| Telegram 正常但天气失败 | 和风 Host、凭据、产品权限/额度及供应商连通性；healthcheck不覆盖这些 |
+| Telegram 正常但天气失败 | 和风 Host、凭据、产品权限/额度及供应商连通性；健康快照的 degraded_jobs 可辅助定位调度取数失败 |
 | `.env` 修改没生效 | Compose override优先级，是否用 force-recreate重建容器而非restart |
 | 订阅重建后消失 | 工作目录是否改变、`./data` 是否指向原目录，勿删除pickle文件 |
 | 内部 API connection refused | 功能是否启用、端口、共同网络、调用方是否误用localhost |
-| unhealthy 但容器没重启 | 健康状态不自动触发restart策略；先定位getMe失败原因和主进程状态 |
+| unhealthy 但容器没重启 | 健康状态不自动触发 restart 策略；查看 data/health.json 的心跳、overdue_jobs 和任务进展 |
 
 检查输出可能包含运行位置或错误上下文，分享日志前脱敏凭据。实际验收以服务器容器和 Telegram 收发为准，本机静态检查及 Git push 都不是部署完成证明。

@@ -21,7 +21,7 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
 - **Framework**: `python-telegram-bot 22.8` (JobQueue, Async, Persistence; typed support through Telegram Bot API 10.0).
 - **Data**: `Pydantic v2` for robust data modeling.
 - **Network**: `HTTPX` (HTTP/2 enabled).
-- **Reliability**: `Tenacity` for smart retries, `Redis` (optional) or Pickle for persistence.
+- **Reliability**: bounded requests, shared report generation and success-only caches; optional Redis for caching and Pickle for subscription/delivery persistence.
 
 ## 🚀 Quick Start
 
@@ -37,12 +37,26 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
     # 1. 使用 uv 创建虚拟环境
     uv venv --python 3.12 .venv
 
-    # 2. 安装依赖
-    uv pip install --python .venv/bin/python -r requirements.txt
+    # 2. 按锁文件安装依赖（包含开发检查工具）
+    uv sync --frozen
 
     # 3. 启动 Bot
-    uv run python main.py
+    uv run --frozen python main.py
     ```
+
+`pyproject.toml` 和 `uv.lock` 是依赖的唯一维护来源，`requirements.txt` 仅作自动导出的兼容文件。修改依赖后更新锁文件，再执行 `uv export --frozen --no-dev --no-emit-project --no-header --output-file requirements.txt`，不要手改导出文件。可选 Emoji 资产脚本使用 `uv sync --frozen --extra assets`；普通运行无需该分组。本地可直接使用内存缓存，无需安装 Redis。
+
+开发验证使用项目虚拟环境：
+
+```bash
+uv run --frozen python -m unittest discover -s tests -v
+uv run --frozen ruff check .
+uv run --frozen --extra assets basedpyright --warnings
+uv run --frozen python -m compileall -q adapters core domain services utils scripts tests main.py
+git diff --check
+```
+
+basedpyright 固定为 1.40.2、`recommended` 强度，覆盖业务代码、脚本和测试，要求 0 errors、0 warnings。CI 使用相同锁文件和 uv 0.11.8；Linux 镜像冒烟由 CI 执行。
 
 ## 🤖 LLM Configuration
 
@@ -54,7 +68,8 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
 - OpenAI defaults to `OPENAI_API_MODE=responses`; set `OPENAI_API_MODE=chat_completions` only for compatible proxies or legacy flows.
 - AI weather report style can be overridden with `LLM_WEATHER_REPORT_PROMPT` or `LLM_WEATHER_REPORT_PROMPT_FILE`; the built-in prompt already asks the LLM to use Telegram HTML, emoji headers, and blank-line sectioning.
 - AI reports stream by default: the bot progressively edits the Telegram message while GPT generates (`LLM_STREAMING=true`). Gemini falls back to single-shot output.
-- Reports are cached per location for `LLM_REPORT_CACHE_TTL_SECONDS` (default 4h, 0 disables); new weather alerts or rain onset invalidate the cache automatically.
+- Reports are cached for `LLM_REPORT_CACHE_TTL_SECONDS` (default 4h, 0 disables). Cache identity includes the location's local date, warning revisions/content, provider, model, prompt and generation settings. Same-key concurrent callers share one generation while receiving independent progress updates.
+- Only a completed response with nonempty cleaned body is successful. Empty, failed, timed-out or incomplete output is never cached; canceling one caller or failing its progress delivery does not interrupt other callers.
 - If AI reports feel slow, lower `OPENAI_REASONING_EFFORT`, set `OPENAI_VERBOSITY=low`, and set `OPENAI_MAX_OUTPUT_TOKENS`; `LLM_REPORT_TIMEOUT_SECONDS` (default 60s) controls when the bot gives up. Gemini HTTP timeout is configured with `GEMINI_TIMEOUT_SECONDS`.
 
 ## Rich Messages (Bot API 10.1–10.3)
@@ -76,7 +91,7 @@ See [the local Bot API 10.0–10.3 integration record](docs/telegram-bot-api-upd
 
 ## 🐳 Docker Compose（本地构建）
 
-GitHub Actions 的 CI 负责构建和容器 smoke test；独立的 `Publish Docker image` workflow 会在 `v*` tag 或手动触发时，将 `linux/amd64` 与 `linux/arm64` 镜像发布到 `ghcr.io/domoxiaojun/tg-weather-bot`。普通 `main` 推送和 Pull Request 不会发布镜像。首次部署可本地构建，也可使用已发布 tag 镜像，详见[Docker Compose 部署指南](docs/docker-compose.md)。
+GitHub Actions 的 CI 负责单元测试、静态检查、全仓类型检查和 Linux 容器冒烟。`Publish Docker image` 在 `v*` tag 或手动触发时，先调用可复用 CI；只有同一提交的全部验证通过，才发布 `linux/amd64` 与 `linux/arm64` 镜像到 `ghcr.io/domoxiaojun/tg-weather-bot`。普通 `main` 推送和 Pull Request 不会发布镜像。首次部署可在服务器构建，也可使用已发布 tag 镜像，详见[Docker Compose 部署指南](docs/docker-compose.md)。
 
 完整步骤见 **[Docker Compose 部署指南](docs/docker-compose.md)**，包括首次安装、JWT、Polling/Webhook、更新重建、备份恢复和排障。以下命令在已准备好 Docker Engine 与 Compose v2 的部署服务器上运行。
 
@@ -92,7 +107,9 @@ GitHub Actions 的 CI 负责构建和容器 smoke test；独立的 `Publish Dock
     docker compose logs -f
     ```
 
-Polling 模式无需公开端口，但仓库 Compose 默认仍发布 `WEBHOOK_PORT`（默认 8443）；使用 polling 时可删除 `ports` 段。天气内部 API 的 8080 端口不映射到宿主机，只供同一私有 Docker 网络的服务调用。容器 healthcheck 只验证 Telegram `getMe`、Token 和出网，不代表天气 API、Redis 或 LLM 业务一定正常，也不会单凭 unhealthy 自动重启容器。详见[安装与 Action 工作流审查](docs/installation-audit-2026-09.md)。
+Polling 模式无需公开端口，但仓库 Compose 默认仍发布 `WEBHOOK_PORT`（默认 8443）；使用 polling 时可删除 `ports` 段。Webhook 必须提供 HTTPS `WEBHOOK_URL` 和合法 `WEBHOOK_SECRET`（1–256 个英文字母、数字、`_` 或 `-`），缺失或不合法会拒绝启动。已有 `.env` 需自行补齐，不会被程序改写。
+
+天气内部 API 的 8080 端口不映射到宿主机，只供同一私有 Docker 网络的服务调用。进程每 30 秒原子更新 `data/health.json`；心跳超过 90 秒，或启用任务超过 `max(两倍调度间隔, 300秒)` 没有进展时，健康检查失败。取数/生成失败单独记录为降级；健康检查不会调用 `getMe`，也不证明真实供应商或 Telegram 收发可用。Compose 每 30 秒检查一次，`unhealthy` 本身不会触发容器重启。
 
 ## 📝 Commands
 
@@ -110,7 +127,7 @@ Polling 模式无需公开端口，但仓库 Compose 默认仍发布 `WEBHOOK_PO
   unsubscribe, flip to the daily card, or one-tap subscribe the last queried city.
 - `/daily_sub <city> [HH:MM]` / `/daily_unsub <city>` / `/daily_my` - Manage daily brief subscriptions with an optional custom push time (default 08:00 in `TIMEZONE`). `/daily_my` is a card too: quick-pick time buttons (06:30/07:00/07:30/08:00) per city, unsubscribe, and a flip to the rain card. The weather card offers both `🔔 降雨提醒` and `📅 早安简报` one-tap subscribe buttons.
 - **Send Location** - Auto-query + Rain Chart.
-- **Inline**: `@your_bot Beijing` - Share weather anywhere.
+- **Inline**: `@your_bot Beijing` - Share weather anywhere. The first result follows explicit dates/ranges/counts (for example `明天`, `3-5`, `daily 2`, `2026-11-05`); other shortcuts remain available. Dates use the queried location's timezone, falling back to `TIMEZONE`; missing forecasts are identified explicitly.
 - **Guest**: mention `@your_bot Beijing` in a chat where the bot is not a member; the bot replies as itself once.
 
 ## 给另一个聊天 Agent 调用
@@ -137,24 +154,27 @@ WEATHER_API_TOKEN=一段足够长的随机字符串
 
 - Click the **🔔 Subscribe Rain Alert** button under any weather message to enable rain monitoring for that location (checked every `RAIN_CHECK_INTERVAL_MINUTES`, default 30).
 - Scheduled rain alerts and daily briefs can be toggled with `ENABLE_RAIN_ALERTS` and `ENABLE_DAILY_BRIEF`.
-- Daily briefs fire at 08:00 in the `TIMEZONE` configured in `.env` (default `Asia/Shanghai`); each subscription can override this with `/daily_sub <city> HH:MM` (minute-level dispatcher).
-- **Official weather warnings are pushed proactively** to rain-alert subscribers (`ENABLE_ALERT_PUSH`, checked every `ALERT_CHECK_INTERVAL_MINUTES`, default 10). Each warning revision (`alert_id` + publish time) alerts once; levels in `ALERT_QUIET_HOURS_EXEMPT_LEVELS` (default 红色/橙色) bypass quiet hours because they are life-safety information. Non-exempt warnings are *held*, not dropped, and land once the window closes.
+- Daily briefs fire at 08:00 in the subscription location's timezone (falling back to `TIMEZONE`, default `Asia/Shanghai`); each subscription can override this with `/daily_sub <city> HH:MM` (minute-level dispatcher).
+- **Official weather warnings are pushed proactively** to rain-alert subscribers (`ENABLE_ALERT_PUSH`, checked every `ALERT_CHECK_INTERVAL_MINUTES`, default 10). Every valid warning is considered, most severe first; display limits do not truncate delivery. Each revision (ID, publication time, severity and content) alerts once. Levels in `ALERT_QUIET_HOURS_EXEMPT_LEVELS` (default 红色/橙色) bypass quiet hours. Other active warnings are held until the window closes.
 - **Tropical cyclone alerts** (`ENABLE_TYPHOON_ALERTS`, basin `NP` only — that is all QWeather covers): severity comes from **wind-circle membership**, not raw distance. Being inside the 30/50/64-knot circle (Beaufort 7/10/12) maps to 黄色/橙色/红色, and the quadrant radius is picked by bearing from the storm centre, so an alert means the wind really reaches you. Storms with no reported radii fall back to a distance watch (`TYPHOON_WATCH_DISTANCE_KM`). Re-alerts happen on escalation (a tighter circle or a closer 100 km bucket), never on every check. `/typhoon [城市]` queries active storms on demand.
 - **Derived event alerts** (`ENABLE_DERIVED_EVENT_ALERTS`): air-quality deterioration (`AQI_ALERT_THRESHOLD`), extreme temperature (`HIGH_TEMP_ALERT_THRESHOLD` / `LOW_TEMP_ALERT_THRESHOLD`) and strong wind (`WIND_ALERT_SCALE_THRESHOLD`), each fired at most once per day per location.
 - Rain alerts are **episode-based per subscription**: one alert when rain becomes imminent, silence until that episode ends; `RAIN_ALERT_COOLDOWN_HOURS` (default 4h) additionally guards against flapping. Quiet hours (`RAIN_ALERT_QUIET_HOURS`, default 23:00-07:00) are evaluated **in each subscription's own timezone** and suppress the send without recording the episode, so the alert still arrives afterwards.
 - Rain alerts attach the **minute-level precipitation chart** when 5-minute data is available (matching what actually triggered them), falling back to the hourly chart otherwise.
 - Scheduling is **per-location**: `/daily_sub 东京 07:30` fires at 07:30 Tokyo time, not at the global `TIMEZONE`. Briefs missed while the bot was down are re-sent within `DAILY_BRIEF_CATCHUP_HOURS` (default 2h).
-- Subscribing from a **forum topic** remembers the topic, so pushes land there instead of General.
+- A failed daily brief immediately sends a short failure report to its subscription chat/topic, naming the location, target local date and failed stage. Once delivered, that day's task ends: no ordinary-weather replacement or automatic regeneration. A failed delivery retries only the prepared message within the catch-up window. `sent` and `failed_reported` are persisted separately and survive restarts, including catch-up across midnight.
+- Each subscription independently stores its forum topic, timezone, level, push time and alert state. One chat keeps at most one subscription per type/location; subscribing again updates that record's target. Management buttons use stable IDs; a deleted subscription or an old indexed button only prompts a refresh.
 - Each chat can subscribe up to `MAX_SUBSCRIPTIONS_PER_CHAT` (default 3) cities per subscription type; rain alerts attach the hourly precipitation chart.
 - Subscription locations are geocoded and normalized on subscribe; chats that block the bot are removed from push lists automatically.
 - Ambiguous city names (e.g. 朝阳) prompt an inline chooser instead of silently picking the first match.
+
+启动后、调度前会把旧订阅幂等迁移为同一 Pickle 中的版本化标准字典。旧数据与 `subscriptions_legacy_snapshot` 保留，首次迁移额外保留 `data/bot_data.pickle.pre-v2.bak`，独立于 `.bak1..N` 轮转。旧聊天的全局话题作为各旧订阅的初始话题。更新时保留整个 `data/`，继续单实例运行。
 
 ## 🔐 QWeather Authentication (API Key or Ed25519 JWT)
 
 QWeather accepts either a long-lived API key or a short-lived Ed25519-signed JWT. The API key is **not** removed, but its daily request volume gets limited from 2027-01-01, so JWT is the better long-term choice.
 
 ```bash
-uv run python scripts/generate_qweather_key.py     # writes secrets/ (gitignored)
+uv run --frozen python scripts/generate_qweather_key.py     # writes secrets/ (gitignored)
 ```
 
 Upload the printed **public** key to the QWeather console, then set the Credential ID and Project ID it returns:

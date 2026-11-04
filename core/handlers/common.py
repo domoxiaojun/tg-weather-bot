@@ -1,17 +1,28 @@
-import asyncio
 import datetime
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TypedDict
+from collections.abc import Awaitable, Mapping
+from core.contexts import BotContext
+from domain.payloads import as_object, text_value
+from domain.models import WeatherData
 
-if TYPE_CHECKING:
-    from services.fusion import WeatherFusionService
-    from services.llm import LLMService
+from services.contracts import WeatherRouter, ReportService
 
 
 @dataclass(slots=True)
 class BotDependencies:
-    weather_service: "WeatherFusionService"
-    llm_service: "LLMService"
+    weather_service: WeatherRouter
+    llm_service: ReportService
+
+
+class LastLocation(TypedDict):
+    name: str
+    coords: str
+
+
+def last_location(data: Mapping[str, object] | None) -> LastLocation:
+    raw = as_object(data.get("last_location") if data is not None else None)
+    return LastLocation(name=text_value(raw.get("name")), coords=text_value(raw.get("coords")))
 
 
 DAILY_WORDS = {"daily", "day", "days", "forecast", "预报", "未来"}
@@ -29,23 +40,14 @@ RELATIVE_DAY_WORDS = {
 }
 
 
-def fire_and_forget(context, coro) -> None:
-    """Run a pure-feedback Telegram call (typing, reaction) off the hot path.
-
-    Failures are swallowed: feedback must never break or delay the answer.
-    """
-
-    async def runner():
+def fire_and_forget(context: BotContext, coro: Awaitable[object]) -> None:
+    """Feedback failures never interrupt the user's weather request."""
+    async def runner() -> None:
         try:
-            await coro
+            _ = await coro
         except Exception:
             pass
-
-    application = getattr(context, "application", None)
-    if application is not None and hasattr(application, "create_task"):
-        application.create_task(runner())
-    else:
-        asyncio.get_event_loop().create_task(runner())
+    _ = context.application.create_task(runner())
 
 
 def join_location_args(args: list[str]) -> str:
@@ -59,14 +61,14 @@ def parse_chart_request(args: list[str]) -> tuple[str, str]:
     return join_location_args(args), "temp"
 
 
-def parse_query_param(param: str) -> tuple[str, int, Optional[int]]:
+def parse_query_param(param: str, reference_date: datetime.date | None = None) -> tuple[str, int, (int) | None]:
     """
     Parse a weather query suffix.
 
     Returns: (view_type, start_day, limit)
     """
     param = param.strip().lower()
-    today = datetime.date.today()
+    today = reference_date or datetime.date.today()
 
     if not param:
         return "default", 0, None
@@ -91,6 +93,13 @@ def parse_query_param(param: str) -> tuple[str, int, Optional[int]]:
 
     if "-" in param:
         parts = param.split("-")
+        if len(parts) == 3:
+            try:
+                target = datetime.date.fromisoformat(param)
+            except ValueError:
+                pass
+            else:
+                return "daily", (target - today).days, 1
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             p1, p2 = int(parts[0]), int(parts[1])
 
@@ -146,7 +155,7 @@ def split_glued_query(token: str) -> list[str]:
     return [token]
 
 
-def parse_location_and_view(args: list[str]) -> tuple[Optional[str], str, int, Optional[int]]:
+def parse_location_and_view(args: list[str], reference_date: datetime.date | None = None) -> tuple[(str) | None, str, int, (int) | None]:
     """Parse command or inline text parts into location and view arguments."""
     if not args:
         return None, "default", 0, None
@@ -163,8 +172,16 @@ def parse_location_and_view(args: list[str]) -> tuple[Optional[str], str, int, O
         if prev in HOURLY_WORDS and tail.isdigit():
             return " ".join(args[:-2]), "hourly", 0, min(int(tail), 72)
 
-    view_type, start_day, limit = parse_query_param(args[-1])
+    view_type, start_day, limit = parse_query_param(args[-1], reference_date)
     if view_type != "default" and len(args) >= 2:
         return " ".join(args[:-1]), view_type, start_day, limit
 
     return " ".join(args), "default", 0, None
+
+
+def parse_weather_request(args: list[str], weather: WeatherData) -> tuple[str | None, str, int, int | None]:
+    today = weather.local_today
+    location, view, offset, limit = parse_location_and_view(args, today)
+    if view == "daily":
+        offset += (today - weather.local_update_date).days
+    return location, view, offset, limit

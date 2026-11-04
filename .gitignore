@@ -41,6 +41,9 @@ htmlcov/
 # Bot Persistence (Optional: Ignore if you don't want to backup user data)
 # bot_data.pickle
 data/bot_data.pickle
+data/bot_data.pickle.bak*
+data/health.json
+data/.health-*.tmp
 
 # Generated weather custom-emoji PNGs (run prepare_weather_emoji_assets.py)
 data/weather_emoji_assets/
@@ -63,3 +66,4 @@ CLAUDE.md
 # 私钥等本地凭据（切勿提交）
 secrets/
 *.pem
+data/*.pickle.pre-v2.bak

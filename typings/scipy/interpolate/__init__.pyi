@@ -1,0 +1,6 @@
+from numpy import float64
+from numpy.typing import ArrayLike, NDArray
+
+class PchipInterpolator:
+    def __init__(self, x: ArrayLike, y: ArrayLike, axis: int = 0, extrapolate: bool | None = None) -> None: ...
+    def __call__(self, x: ArrayLike, nu: int = 0, extrapolate: bool | None = None) -> NDArray[float64]: ...

@@ -1,13 +1,18 @@
+from core.contexts import BotApplication, BotContext, Data
 import asyncio
 import os
 import warnings
+from copy import deepcopy
 
 from loguru import logger
-from telegram import __version__ as ptb_version
+from telegram import BotCommand, BotCommandScope, Update, __version__ as ptb_version
+from collections.abc import Sequence
+from typing import cast
+from domain.payloads import ObjectMap
 from telegram.constants import BOT_API_VERSION
 from telegram.warnings import PTBUserWarning
 from telegram.ext import (
-    Application,
+    ApplicationBuilder, JobQueue,
     CallbackQueryHandler,
     ChosenInlineResultHandler,
     CommandHandler,
@@ -18,6 +23,7 @@ from telegram.ext import (
 )
 
 from core.config import settings
+from core.contexts import context_types
 from core.handlers.callbacks import CallbackHandlers
 from core.handlers.guide import help_command as guide_help_command
 from core.handlers.guest import GuestHandlers
@@ -29,8 +35,9 @@ from core.handlers.weather import WeatherHandlers
 from services.fusion import WeatherFusionService
 from services.external_api import ExternalWeatherApi
 from services.llm import LLMService
+from services.health import HealthMonitor, register_monitor, unregister_monitor
 from utils.cache import cache
-from utils.persistence_backup import rotate_persistence_backups
+from utils.persistence_backup import preserve_pre_migration_backup, rotate_persistence_backups
 from utils.weather_icons import describe_custom_emoji_status, reload_custom_emoji_map
 
 PERSISTENCE_PATH = "data/bot_data.pickle"
@@ -43,14 +50,14 @@ _EPHEMERAL_COMMANDS = {"daily_sub", "daily_my", "daily_unsub", "rain_sub", "rain
 BOT_SHORT_DESCRIPTION = "全球天气查询 · 降雨提醒 · 官方预警推送 · AI 天气日报"
 BOT_DESCRIPTION = (
     "🌤 DomoWeather —— 和风天气 + 彩云天气双源融合的天气助手。\n\n"
-    "• 发送城市名或位置即可查天气，支持逐小时 / 未来 15 天 / 生活指数 / 降水趋势图\n"
-    "• 订阅降雨提醒：即将下雨时通知你，并推送官方灾害预警\n"
-    "• 订阅早安简报：每天固定时间收到 AI 撰写的天气日报\n\n"
-    "发送 /start 开始使用。"
+    + "• 发送城市名或位置即可查天气，支持逐小时 / 未来 15 天 / 生活指数 / 降水趋势图\n"
+    + "• 订阅降雨提醒：即将下雨时通知你，并推送官方灾害预警\n"
+    + "• 订阅早安简报：每天固定时间收到 AI 撰写的天气日报\n\n"
+    + "发送 /start 开始使用。"
 )
 
 
-def _weather_commands():
+def _weather_commands() -> list[BotCommand]:
     from telegram import BotCommand
 
     return [
@@ -63,7 +70,7 @@ def _weather_commands():
     ]
 
 
-def _subscription_commands():
+def _subscription_commands() -> list[BotCommand]:
     from telegram import BotCommand
 
     return [
@@ -76,7 +83,7 @@ def _subscription_commands():
     ]
 
 
-async def _set_commands(application: Application, commands, scope=None) -> None:
+async def _set_commands(application: BotApplication, commands: Sequence[BotCommand], scope: BotCommandScope | None = None) -> None:
     """Register a command list, adding the 10.2 is_ephemeral flag when possible."""
     if settings.enable_ephemeral_messages:
         payload = [
@@ -87,7 +94,7 @@ async def _set_commands(application: Application, commands, scope=None) -> None:
             }
             for command in commands
         ]
-        api_kwargs = {"commands": payload}
+        api_kwargs: ObjectMap = {"commands": payload}
         if scope is not None:
             api_kwargs["scope"] = scope.to_dict()
         try:
@@ -95,15 +102,15 @@ async def _set_commands(application: Application, commands, scope=None) -> None:
             # cannot carry the Bot API 10.2 is_ephemeral flag — expected here.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", PTBUserWarning)
-                await application.bot.do_api_request("setMyCommands", api_kwargs=api_kwargs)
+                _ = cast(object, await application.bot.do_api_request("setMyCommands", api_kwargs=api_kwargs))
             return
         except Exception as error:
             logger.warning(f"设置 ephemeral 命令标记失败，回退标准注册: {error}")
 
-    await application.bot.set_my_commands(commands, scope=scope)
+    _ = await application.bot.set_my_commands(commands, scope=scope)
 
 
-async def _register_bot_commands(application: Application):
+async def _register_bot_commands(application: BotApplication):
     """Register scoped command lists and the profile descriptions on startup."""
     from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 
@@ -128,7 +135,7 @@ async def _register_bot_commands(application: Application):
         (application.bot.set_my_description, BOT_DESCRIPTION, "描述"),
     ):
         try:
-            await setter(value)
+            _ = await setter(value)
         except Exception as error:
             logger.warning(f"设置 Bot {label} 失败: {error}")
 
@@ -140,13 +147,13 @@ async def _register_bot_commands(application: Application):
             else:
                 logger.warning(
                     "Guest Mode 代码已就绪，但 BotFather 尚未开启；"
-                    "请在 BotFather MiniApp > Bot Settings > Guest Mode 中启用"
+                    + "请在 BotFather MiniApp > Bot Settings > Guest Mode 中启用"
                 )
         except Exception as error:
             logger.warning(f"无法核对 Guest Mode 状态: {error}")
 
 
-def create_app() -> Application:
+def create_app() -> BotApplication:
     """Factory to create the PTB Application."""
     logger.info(
         "Telegram client: python-telegram-bot {} (typed Bot API support {})",
@@ -159,22 +166,35 @@ def create_app() -> Application:
     os.makedirs("data", exist_ok=True)
     # Snapshot the previous run's subscriptions before PTB starts rewriting it.
     rotate_persistence_backups(PERSISTENCE_PATH, settings.persistence_backup_count)
-    persistence = PicklePersistence(filepath=PERSISTENCE_PATH)
+    persistence = PicklePersistence[Data, Data, Data](filepath=PERSISTENCE_PATH, context_types=context_types())
 
     deps = BotDependencies(
         weather_service=WeatherFusionService(),
         llm_service=LLMService(),
     )
-    external_api = ExternalWeatherApi(deps.weather_service, deps.llm_service)
+    health = HealthMonitor()
+    external_api = ExternalWeatherApi(deps.weather_service, deps.llm_service, health=health)
 
-    async def post_init(application: Application):
+    async def post_init(application: BotApplication):
+        from domain.subscriptions import validate_subscriptions
+        if any("subscriptions_v2" not in data and ("subs" in data or "daily_subs" in data) for data in application.chat_data.values()):
+            _ = preserve_pre_migration_backup(PERSISTENCE_PATH)
+        for chat_id, data in application.chat_data.items():
+            validate_subscriptions(data)
+            application.mark_data_for_update_persistence(chat_ids=chat_id)
+            await persistence.update_chat_data(chat_id, deepcopy(data))
+        await persistence.flush()
+        register_monitor(application, health)
+        await health.start()
         await _register_bot_commands(application)
         await external_api.start()
 
-    async def close_resources(application: Application):
+    async def close_resources(application: BotApplication):
         await external_api.stop()
+        await health.stop()
+        unregister_monitor(application)
         await cache.cancel_inflight()
-        await asyncio.gather(
+        _ = await asyncio.gather(
             deps.weather_service.aclose(),
             deps.llm_service.aclose(),
             return_exceptions=True,
@@ -182,28 +202,25 @@ def create_app() -> Application:
         await cache.close()
 
     builder = (
-        Application.builder()
+        ApplicationBuilder()
         .token(settings.bot_token)
         .persistence(persistence)
+        .context_types(context_types())
+        .job_queue(JobQueue[BotContext]())
         # Bounded concurrency: PTB defaults to strictly serial updates, so one
         # 60s AI report would freeze every other user until it finished.
         .concurrent_updates(16)
-        .post_init(post_init)
-        .post_shutdown(close_resources)
     )
 
     # Pushes fan out to every subscriber at once; without a limiter that trips
     # Telegram's flood control. aiolimiter ships with python-telegram-bot[all].
-    if settings.enable_rate_limiter:
-        try:
-            from telegram.ext import AIORateLimiter
+    from telegram.ext import AIORateLimiter
+    # Builder erases the ExtBot rate-limit argument generic on the disabled path.
+    configured = builder.rate_limiter(AIORateLimiter()) if settings.enable_rate_limiter else builder
 
-            builder = builder.rate_limiter(AIORateLimiter())
-            logger.info("AIORateLimiter enabled")
-        except (ImportError, RuntimeError) as error:
-            logger.warning(f"AIORateLimiter unavailable, continuing without it: {error}")
-
-    app = builder.build()
+    app = cast(BotApplication, configured.build())
+    app.post_init = post_init
+    app.post_shutdown = close_resources
 
     weather = WeatherHandlers(deps)
     reports = ReportHandlers(deps)
@@ -249,25 +266,25 @@ def create_app() -> Application:
 
     from core.scheduler import setup_scheduler
 
-    setup_scheduler(app, deps.weather_service, deps.llm_service)
+    setup_scheduler(app, deps.weather_service, deps.llm_service, health=health)
 
-    async def handle_error(update, context):
+    async def handle_error(update: object, context: BotContext) -> None:
         logger.opt(exception=context.error).error("Unhandled Telegram update error")
 
         # Give the user minimal feedback instead of silence.
-        chat = getattr(update, "effective_chat", None) if update else None
+        chat = update.effective_chat if isinstance(update, Update) else None
         if chat is not None:
             try:
-                await context.bot.send_message(chat_id=chat.id, text="❌ 处理请求时出错，请稍后重试。")
+                _ = await context.bot.send_message(chat_id=chat.id, text="❌ 处理请求时出错，请稍后重试。")
             except Exception:
                 pass
 
         # Forward unexpected failures to the configured admin.
         if settings.super_admin_id and chat is not None and chat.id != settings.super_admin_id:
             try:
-                await context.bot.send_message(
+                _ = await context.bot.send_message(
                     chat_id=settings.super_admin_id,
-                    text=f"⚠️ Bot error: {type(context.error).__name__}: {context.error}"[:1000],
+                    text=f"⚠️ Bot error: {type(context.error).__name__}（详情请查看服务端日志）",
                     disable_notification=True,
                 )
             except Exception:

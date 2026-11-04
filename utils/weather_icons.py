@@ -9,16 +9,19 @@ emoji table so every surface keeps working without a sticker pack.
 
 from __future__ import annotations
 
+from services.telegram_rich import RichText
+from domain.payloads import decode_json, is_object
+
 import json
 from functools import lru_cache
 from html import escape as html_escape
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from collections.abc import Iterable, Mapping
 
 from loguru import logger
 
 # RichText-compatible fragment: plain string or a typed rich dict / list.
-RichIcon = Union[str, dict, list]
+RichIcon = RichText
 
 # QWeather icon code → (中文语义, Unicode fallback emoji).
 # Labels follow 和风天气官方图标说明（dev.qweather.com/docs/resource/icons/）。
@@ -274,22 +277,22 @@ _DEFAULT_RELATIVE_CANDIDATES: tuple[str, ...] = (
     "resources/weather_custom_emoji.json",
 )
 
-_map_override: Optional[Mapping[str, str]] = None
-_resolved_map_path: Optional[Path] = None
+_map_override: (Mapping[str, str]) | None = None
+_resolved_map_path: (Path) | None = None
 
 
 def _settings_enabled() -> bool:
     try:
         from core.config import settings
-        return bool(getattr(settings, "enable_custom_weather_emoji", True))
+        return settings.enable_custom_weather_emoji
     except Exception:
         return True
 
 
-def _settings_map_path_raw() -> Optional[str]:
+def _settings_map_path_raw() -> (str) | None:
     try:
         from core.config import settings
-        raw = getattr(settings, "weather_custom_emoji_map_path", None)
+        raw = settings.weather_custom_emoji_map_path
         return str(raw).strip() if raw else None
     except Exception:
         return None
@@ -301,7 +304,7 @@ def _as_absolute(path: Path) -> Path:
     return (_PROJECT_ROOT / path).resolve()
 
 
-def resolve_custom_emoji_map_path() -> Optional[Path]:
+def resolve_custom_emoji_map_path() -> (Path) | None:
     """Return the map file that will be (or was) loaded, if any exists."""
     candidates: list[Path] = []
     configured = _settings_map_path_raw()
@@ -325,18 +328,18 @@ def _map_path() -> Path:
 
 def _parse_map_file(path: Path) -> dict[str, str]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = decode_json(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Failed to load weather custom emoji map from {}: {}", path, exc)
         return {}
 
-    if not isinstance(data, dict):
+    if not is_object(data):
         logger.warning("Weather custom emoji map must be a JSON object: {}", path)
         return {}
 
     # Accept either flat {"100": "id"} or {"icons": {"100": "id"}, ...}.
     icons = data.get("icons") if "icons" in data else data
-    if not isinstance(icons, dict):
+    if not is_object(icons):
         return {}
 
     out: dict[str, str] = {}
@@ -367,7 +370,7 @@ def reload_custom_emoji_map() -> None:
     _load_custom_emoji_map.cache_clear()
 
 
-def set_custom_emoji_map_for_tests(mapping: Optional[Mapping[str, str]]) -> None:
+def set_custom_emoji_map_for_tests(mapping: (Mapping[str, str]) | None) -> None:
     """Inject a mapping in unit tests without touching disk."""
     global _map_override, _resolved_map_path
     _map_override = dict(mapping) if mapping is not None else None
@@ -381,11 +384,11 @@ def custom_emoji_map() -> Mapping[str, str]:
     return _load_custom_emoji_map()
 
 
-def custom_emoji_map_source() -> Optional[Path]:
+def custom_emoji_map_source() -> (Path) | None:
     """Path actually used after load (for startup logs)."""
     if _map_override is not None:
         return None
-    custom_emoji_map()  # ensure cache warm
+    _ = custom_emoji_map()  # ensure cache warm
     return _resolved_map_path
 
 
@@ -398,13 +401,13 @@ def describe_custom_emoji_status() -> str:
     if not mapping:
         return (
             "custom weather emoji enabled but no map loaded "
-            f"(looked for data/ + resources/; last path={_map_path()})"
+            + f"(looked for data/ + resources/; last path={_map_path()})"
         )
     where = source if source is not None else "injected"
     return f"custom weather emoji: {len(mapping)} icons from {where}"
 
 
-def emoji_for(icon: Optional[str]) -> str:
+def emoji_for(icon: (str) | None) -> str:
     """Unicode emoji for a QWeather code, or the raw value if already an emoji."""
     if not icon:
         return "❓"
@@ -415,7 +418,7 @@ def emoji_for(icon: Optional[str]) -> str:
     return code
 
 
-def icon_label(icon: Optional[str], *, fallback: str = "未知") -> str:
+def icon_label(icon: (str) | None, *, fallback: str = "未知") -> str:
     """Chinese weather meaning for a QWeather icon code.
 
     Prefers the official label table; if ``icon`` is already free text (legacy
@@ -450,7 +453,7 @@ def html_custom_emoji(custom_emoji_id: str, alternative_text: str) -> str:
     return f'<tg-emoji emoji-id="{eid}">{alt}</tg-emoji>'
 
 
-def icon_meta(icon: Optional[str]) -> dict[str, Optional[str]]:
+def icon_meta(icon: (str) | None) -> dict[str, (str) | None]:
     """Structured icon info for logs, LLM payloads, and debugging."""
     code = str(icon).strip() if icon else ""
     if not code:
@@ -474,7 +477,7 @@ def icon_meta(icon: Optional[str]) -> dict[str, Optional[str]]:
     }
 
 
-def icon_legend(codes: Optional[Any] = None) -> dict[str, str]:
+def icon_legend(codes: Iterable[str | None] | None = None) -> dict[str, str]:
     """``{code: "中文语义"}`` for the given codes (or the full catalog).
 
     Used so the LLM only sees labels for icons present in this weather payload
@@ -493,7 +496,7 @@ def icon_legend(codes: Optional[Any] = None) -> dict[str, str]:
     return out
 
 
-def custom_emoji_id_for(icon: Optional[str]) -> Optional[str]:
+def custom_emoji_id_for(icon: (str) | None) -> (str) | None:
     """Return custom_emoji_id when enabled and mapped; else None."""
     if not icon or not _settings_enabled():
         return None
@@ -501,12 +504,12 @@ def custom_emoji_id_for(icon: Optional[str]) -> Optional[str]:
     return custom_emoji_map().get(code)
 
 
-def weather_icon(icon: Optional[str]) -> str:
+def weather_icon(icon: (str) | None) -> str:
     """Plain Unicode fallback (charts, logs, string-only surfaces)."""
     return emoji_for(icon)
 
 
-def moon_phase_code(phase: Optional[str]) -> str:
+def moon_phase_code(phase: (str) | None) -> str:
     """Map a moon-phase name to a QWeather moon icon code."""
     if not phase:
         return UI_ICON_CODES["moon"]
@@ -539,7 +542,7 @@ def ui_icon_html(key: str) -> str:
     return weather_icon_html(ui_icon_code(key))
 
 
-def ui_label_rich(key: str, label: str) -> list[Any]:
+def ui_label_rich(key: str, label: str) -> list[RichText]:
     """``[custom_emoji, ' 日间']`` style RichText for table row labels."""
     return [ui_icon_rich(key), f" {label}"]
 
@@ -549,7 +552,7 @@ def ui_label_md(key: str, label: str) -> str:
     return f"{ui_icon_md(key)} {label}"
 
 
-def weather_icon_rich(icon: Optional[str]) -> RichIcon:
+def weather_icon_rich(icon: (str) | None) -> RichIcon:
     """RichText fragment: custom_emoji dict or plain emoji string."""
     fallback = emoji_for(icon)
     eid = custom_emoji_id_for(icon)
@@ -562,7 +565,7 @@ def weather_icon_rich(icon: Optional[str]) -> RichIcon:
     }
 
 
-def weather_icon_html(icon: Optional[str]) -> str:
+def weather_icon_html(icon: (str) | None) -> str:
     """HTML fragment with ``<tg-emoji>`` when mapped."""
     fallback = emoji_for(icon)
     eid = custom_emoji_id_for(icon)
@@ -571,7 +574,7 @@ def weather_icon_html(icon: Optional[str]) -> str:
     return html_custom_emoji(eid, fallback)
 
 
-def weather_icon_md(icon: Optional[str]) -> str:
+def weather_icon_md(icon: (str) | None) -> str:
     """MarkdownV2 fragment; custom emoji uses Telegram's emoji-link syntax.
 
     The returned string is ready to embed in a MarkdownV2 body (do **not**
@@ -585,7 +588,7 @@ def weather_icon_md(icon: Optional[str]) -> str:
     return markdown_v2_custom_emoji(eid, fallback)
 
 
-def weather_icon_pair_md(day_icon: Optional[str], night_icon: Optional[str]) -> str:
+def weather_icon_pair_md(day_icon: (str) | None, night_icon: (str) | None) -> str:
     """Day icon, or ``day→night`` MarkdownV2 when codes differ."""
     if night_icon and night_icon != day_icon:
         return f"{weather_icon_md(day_icon)}→{weather_icon_md(night_icon)}"
@@ -593,7 +596,7 @@ def weather_icon_pair_md(day_icon: Optional[str], night_icon: Optional[str]) -> 
 
 
 def build_format_maps(
-    id_map: Optional[Mapping[str, str]] = None,
+    id_map: (Mapping[str, str]) | None = None,
 ) -> dict[str, dict[str, str]]:
     """Build full ``code → fragment`` tables for MarkdownV2 / HTML / labels.
 
@@ -625,11 +628,11 @@ def build_format_maps(
     }
 
 
-def export_markdown_v2_pack_line(id_map: Optional[Mapping[str, str]] = None) -> str:
+def export_markdown_v2_pack_line(id_map: (Mapping[str, str]) | None = None) -> str:
     """Single-line MarkdownV2 dump of the pack in upload order (for paste/import)."""
     formats = build_format_maps(id_map)
     # Only real custom-emoji fragments — skip pure unicode fallbacks.
-    parts = []
+    parts: list[str] = []
     for code in UPLOAD_ICON_CODES:
         frag = formats["markdown_v2"].get(code, "")
         if frag.startswith("!["):
@@ -637,16 +640,16 @@ def export_markdown_v2_pack_line(id_map: Optional[Mapping[str, str]] = None) -> 
     return "".join(parts)
 
 
-def rich_icon_text(icon: Optional[str], text: str, *, sep: str = " ") -> list[Any]:
+def rich_icon_text(icon: (str) | None, text: str, *, sep: str = " ") -> list[RichText]:
     """``[icon, sep, text]`` as a RichText array (icon may be a custom_emoji dict)."""
-    parts: list[Any] = [weather_icon_rich(icon)]
+    parts: list[RichText] = [weather_icon_rich(icon)]
     if sep:
         parts.append(sep)
     parts.append(text)
     return parts
 
 
-def rich_icon_pair(day_icon: Optional[str], night_icon: Optional[str]) -> RichIcon:
+def rich_icon_pair(day_icon: (str) | None, night_icon: (str) | None) -> RichIcon:
     """Day icon, or ``day→night`` when the two codes differ."""
     if night_icon and night_icon != day_icon:
         return [
