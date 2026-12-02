@@ -4,6 +4,7 @@ from typing import final, TypedDict
 from collections.abc import Sequence
 import asyncio
 from uuid import uuid4
+from time import monotonic
 
 from loguru import logger
 from telegram import (
@@ -79,6 +80,18 @@ def _article_variants(
 class InlineHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
+        # Only explicit lookups populate this small per-process preview cache.
+        self._special_previews: dict[tuple[str, str], tuple[float, SpecialQueryResult]] = {}
+
+    def _remember_preview(self, mode: str, location: str | None, payload: SpecialQueryResult, ttl: int) -> None:
+        if not location:
+            return
+        key = (mode, location.strip().casefold())
+        _ = self._special_previews.pop(key, None)
+        if payload.blocks:
+            if len(self._special_previews) >= 256:
+                del self._special_previews[next(iter(self._special_previews))]
+            self._special_previews[key] = (monotonic() + ttl, payload)
 
     @staticmethod
     async def _answer(
@@ -245,6 +258,7 @@ class InlineHandlers:
                     resolve_typhoon(self.deps, location_query),
                     timeout=10.0,
                 )
+                self._remember_preview("typhoon", location_query, payload, 30)
                 await self._answer_special(update, context, payload, cache_time=30)
                 return
             if special_mode == "tide":
@@ -263,6 +277,7 @@ class InlineHandlers:
                     resolve_tide(self.deps, location_query),
                     timeout=10.0,
                 )
+                self._remember_preview("tide", location_query, payload, 60)
                 await self._answer_special(update, context, payload, cache_time=60)
                 return
 
@@ -379,50 +394,20 @@ class InlineHandlers:
             rich_results.insert(1, ai_rich)
             plain_results.insert(1, ai_plain)
 
-            # Extra one-tap cards for typhoon / tide when we already have a city.
-            if settings.enable_typhoon_alerts and data.coords:
-                try:
-                    typhoon_payload = await asyncio.wait_for(
-                        resolve_typhoon(self.deps, data.coords),
-                        timeout=6.0,
-                    )
-                    if typhoon_payload.blocks or typhoon_payload.fallback_text:
-                        t_rich, t_plain = _article_variants(
-                            result_id=str(uuid4()),
-                            title=typhoon_payload.title,
-                            description=typhoon_payload.description,
-                            blocks=typhoon_payload.blocks
-                            or [
-                                heading(typhoon_payload.title, size=3),
-                                paragraph(typhoon_payload.fallback_text),
-                            ],
-                            fallback_text=typhoon_payload.fallback_text,
-                            fallback_parse_mode=ParseMode.HTML,
-                        )
-                        rich_results.append(t_rich)
-                        plain_results.append(t_plain)
-                except Exception as error:
-                    logger.debug(f"Inline typhoon append skipped: {error}")
-
-            if settings.enable_tide and data.coords:
-                try:
-                    tide_payload = await asyncio.wait_for(
-                        resolve_tide(self.deps, data.coords),
-                        timeout=6.0,
-                    )
-                    if tide_payload.blocks:
-                        td_rich, td_plain = _article_variants(
-                            result_id=str(uuid4()),
-                            title=tide_payload.title,
-                            description=tide_payload.description,
-                            blocks=tide_payload.blocks,
-                            fallback_text=tide_payload.fallback_text,
-                            fallback_parse_mode=ParseMode.HTML,
-                        )
-                        rich_results.append(td_rich)
-                        plain_results.append(td_plain)
-                except Exception as error:
-                    logger.debug(f"Inline tide append skipped: {error}")
+            # Normal city queries must never wait for optional upstream lookups.
+            for mode, enabled in (("typhoon", settings.enable_typhoon_alerts), ("tide", settings.enable_tide)):
+                if not enabled:
+                    continue
+                cached = self._special_previews.get((mode, location_query.strip().casefold()))
+                if cached is None or cached[0] <= monotonic():
+                    continue
+                extra = cached[1]
+                extra_rich, extra_plain = _article_variants(
+                    result_id=str(uuid4()), title=extra.title, description=extra.description,
+                    blocks=extra.blocks, fallback_text=extra.fallback_text, fallback_parse_mode=extra.fallback_parse_mode,
+                )
+                rich_results.append(extra_rich)
+                plain_results.append(extra_plain)
 
             await self._answer(
                 update,

@@ -27,7 +27,7 @@ from core.handlers.common import (
     parse_chart_request,
     parse_location_and_view,
 )
-from core.handlers.messages import send_photo, send_text, send_weather_view
+from core.handlers.messages import send_photo, send_text, send_weather_view, topic_id
 from services.chart_cache import (
     PreparedChart,
     CHART_PROFILES,
@@ -242,7 +242,7 @@ class WeatherHandlers:
         fire_and_forget(
             context,
             context.bot.send_chat_action(
-                chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_PHOTO
+                chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.UPLOAD_PHOTO
             ),
         )
 
@@ -265,6 +265,7 @@ class WeatherHandlers:
             _ = await context.bot.send_photo(
                 chat_id=update.effective_chat.id,
                 photo=file_id,
+                message_thread_id=topic_id(update),
                 caption=caption,
                 reply_markup=get_weather_keyboard(location, mode="chart", coords=data.coords),
             )
@@ -357,7 +358,7 @@ class WeatherHandlers:
             return
         fire_and_forget(
             context,
-            context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
+            context.bot.send_chat_action(chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.TYPING),
         )
         try:
             storms = await self.deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
@@ -400,7 +401,7 @@ class WeatherHandlers:
                 blocks = build_typhoon_push_blocks(threat, location_name)
                 if rich.supports(FEATURE_SEND):
                     sent = await rich.send_rich(
-                        context.bot, update.effective_chat.id, blocks=blocks
+                        context.bot, update.effective_chat.id, message_thread_id=topic_id(update), blocks=blocks
                     )
                     if sent is not None:
                         continue
@@ -434,6 +435,7 @@ class WeatherHandlers:
                 context.bot,
                 update.effective_chat.id,
                 blocks=build_active_typhoon_blocks(storms, location_name),
+                message_thread_id=topic_id(update),
             )
             if sent is not None:
                 return
@@ -461,7 +463,7 @@ class WeatherHandlers:
             return
         fire_and_forget(
             context,
-            context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
+            context.bot.send_chat_action(chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.TYPING),
         )
         qweather = self.deps.weather_service.qweather
         try:
@@ -515,6 +517,7 @@ class WeatherHandlers:
                 sent_photo = await context.bot.send_photo(
                     chat_id=settings.super_admin_id or update.effective_chat.id,
                     photo=InputFile(io.BytesIO(chart), filename="tide.png"),
+                    message_thread_id=None if settings.super_admin_id else topic_id(update),
                     disable_notification=True,
                 )
                 photos = sent_photo.photo
@@ -525,7 +528,7 @@ class WeatherHandlers:
                         pass
                     blocks.insert(2, photo_block(photos[-1].file_id, "潮位曲线"))
                     chart = None
-            if await rich.send_rich(context.bot, update.effective_chat.id, blocks=blocks) is not None:
+            if await rich.send_rich(context.bot, update.effective_chat.id, blocks=blocks, message_thread_id=topic_id(update)) is not None:
                 return
 
         lines = [f"🌊 <b>{escape(forecast.station.name)} 潮汐</b> · {forecast.date.strftime('%m-%d')}"]
@@ -618,7 +621,7 @@ class WeatherHandlers:
             return
         fire_and_forget(
             context,
-            context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
+            context.bot.send_chat_action(chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.TYPING),
         )
 
         try:
@@ -674,6 +677,7 @@ class WeatherHandlers:
                 view_type=view_type,
                 days=limit,
                 start_day=start_day,
+                message_thread_id=topic_id(update),
                 reply_markup=keyboard,
                 chart=chart,
             )

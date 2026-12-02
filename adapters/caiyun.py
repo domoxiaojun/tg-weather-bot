@@ -301,7 +301,7 @@ class CaiyunAdapter(WeatherAdapter):
                     pub_time=(
                         datetime.fromtimestamp(published, tz=target_tz)
                         if published is not None
-                        else datetime.now(tz=target_tz)
+                        else None
                     ),
                     source=str(item.get("source") or "Caiyun"),
                     alert_id=str(item.get("alertId") or "") or None,
@@ -608,6 +608,7 @@ class CaiyunAdapter(WeatherAdapter):
             else datetime.now(tz=target_tz)
         )
         daily = self._parse_daily(result.get("daily"), update_time.date())
+        warning_data = as_object(result.get("alert"))
         is_raining = (
             (realtime_precip or 0) > 0
             or any((item.precip or 0) > 0 for item in hourly[:3])
@@ -646,6 +647,9 @@ class CaiyunAdapter(WeatherAdapter):
             hourly=hourly,
             daily=daily,
             alerts=self._parse_alerts(result, target_tz),
+            observed_warning_feeds={"caiyun"} if (
+                warning_data.get("status", "ok") == "ok" and isinstance(warning_data.get("content"), list)
+            ) else set(),
             air_quality=self._parse_air_quality(realtime.get("air_quality")),
             indices=self._parse_daily_indices(result.get("daily")),
             is_raining=is_raining,

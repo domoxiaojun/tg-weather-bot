@@ -190,7 +190,7 @@ class WarningAlert(BaseModel):
     type: str  # e.g., "Rainstorm"
     level: str  # e.g., "Red", "Orange"
     text: str
-    pub_time: datetime
+    pub_time: datetime | None = None
     source: str = "Unknown"
     status: (str) | None = None
     alert_id: (str) | None = None
@@ -342,6 +342,8 @@ class WeatherData(BaseModel):
     
     # Alerts
     alerts: list[WarningAlert] = Field(default_factory=list)
+    # Only authoritative snapshots may retire previously delivered warnings.
+    observed_warning_feeds: set[WeatherProvider] = Field(default_factory=set, exclude=True)
     
     # Indices
     indices: list[LifeIndex] = Field(default_factory=list)

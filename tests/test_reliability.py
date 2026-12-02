@@ -23,15 +23,17 @@ from core.contexts import Data, context_types
 from core.handlers.callbacks import CallbackHandlers
 from core.handlers.common import BotDependencies
 from core.handlers.inline import InlineHandlers
+from core.handlers.special_queries import SpecialQueryResult
+from core.handlers.weather import WeatherHandlers
 from core.handlers.subscriptions import SubscriptionHandlers, set_daily_time, set_rain_level
 from core.scheduler import check_rain_alerts, check_weather_alerts, dispatch_daily_briefs, evaluate_rain
 from domain.models import DailyForecast, HourlyForecast, MinutelyPrecipitation, WarningAlert, WeatherData
 from domain.payloads import ObjectMap, as_object, as_objects, decode_json, text_value
 from domain.subscriptions import add_subscription, get_subscription, list_subscriptions, new_subscription, subscriptions, validate_subscriptions
 from services.chart_cache import chart_cache_key
-from services.health import HealthMonitor, check_health
+from services.health import HealthMonitor, check_health, register_monitor, unregister_monitor
 from services.llm import WeatherReportResult
-from services.telegram_rich import FEATURE_EDIT, FEATURE_SEND, RichMessenger, rich
+from services.telegram_rich import FEATURE_EDIT, FEATURE_SEND, RichMessenger, paragraph, rich
 from tests.support import FakeRedis, FakeReports, FakeWeather, TelegramHarness, override_settings, sample_weather
 from utils.cache import CacheManager
 from utils.persistence_backup import preserve_pre_migration_backup
@@ -196,6 +198,75 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await check_weather_alerts(self.tg.context(), weather_service=service)
         self.assertEqual(len(self.tg.payloads("sendMessage")), 5)
 
+    async def test_warning_history_survives_partial_feeds_until_confirmed_clear(self) -> None:
+        record = new_subscription("rain", "珠海")
+        add_subscription(self.tg.app.chat_data[42], record)
+        weather = weather_at_clock()
+        service = FakeWeather(weather)
+        alert = WarningAlert(title="暴雨", type="rain", level="红色", text="第一版", pub_time=Clock.current)
+        weather.alerts = [alert]
+        weather.observed_warning_feeds = {"qweather"}
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        original = list(record["alert_seen"])
+        weather.alerts = []
+        weather.source = "caiyun"
+        weather.observed_warning_feeds = {"caiyun"}
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        self.assertEqual(record["alert_seen"], original)
+        weather.alerts = [alert]
+        weather.source = "qweather"
+        weather.observed_warning_feeds = {"qweather"}
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        self.assertEqual(len(self.tg.payloads("sendMessage")), 1)
+        weather.alerts = []
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        self.assertEqual(record["alert_seen"], [])
+        weather.alerts = [alert]
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        self.assertEqual(len(self.tg.payloads("sendMessage")), 2)
+
+    async def test_identical_revision_from_fallback_then_primary_is_sent_once(self) -> None:
+        add_subscription(self.tg.app.chat_data[42], new_subscription("rain", "珠海"))
+        weather = weather_at_clock()
+        weather.alerts = [WarningAlert(title="暴雨", type="rain", level="红色", text="预警", pub_time=Clock.current)]
+        weather.source = "caiyun"
+        weather.observed_warning_feeds = {"caiyun"}
+        service = FakeWeather(weather)
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        weather.source = "qweather"
+        weather.observed_warning_feeds = {"qweather"}
+        await check_weather_alerts(self.tg.context(), weather_service=service)
+        self.assertEqual(len(self.tg.payloads("sendMessage")), 1)
+
+    async def test_failed_deliveries_degrade_health_and_continue_to_next_chat(self) -> None:
+        weather = weather_at_clock()
+        weather.now_precip = 8
+        weather.alerts = [WarningAlert(title="暴雨", type="rain", level="红色", text="预警", pub_time=Clock.current)]
+        service = FakeWeather(weather)
+        for chat_id in (42, 43):
+            add_subscription(self.tg.app.chat_data[chat_id], new_subscription("rain", "珠海"))
+        for name, check in (("weather-alerts", check_weather_alerts), ("rain-alerts", check_rain_alerts)):
+            monitor = HealthMonitor()
+            monitor.register(name, 60)
+            register_monitor(self.tg.app, monitor)
+            self.addCleanup(unregister_monitor, self.tg.app)
+            self.tg.errors["sendMessage"] = (500, "Internal Server Error")
+            self.tg.once_errors.add("sendMessage")
+            self.tg.calls.clear()
+            monitor.begin(name)
+            await check(self.tg.context(), weather_service=service)
+            monitor.finish(name)
+            self.assertEqual(monitor.snapshot()["status"], "degraded")
+            self.assertEqual(monitor.jobs[name].error, "delivery_failed")
+            self.assertIsNone(monitor.jobs[name].succeeded)
+            self.assertEqual([p["chat_id"] for p in self.tg.payloads("sendMessage")], [42, 43])
+            self.tg.calls.clear()
+            monitor.begin(name)
+            await check(self.tg.context(), weather_service=service)
+            monitor.finish(name)
+            self.assertEqual(monitor.snapshot()["status"], "ok")
+            self.assertEqual([p["chat_id"] for p in self.tg.payloads("sendMessage")], [42])
+
     async def test_decimal_rain_title_is_escaped_for_text_and_photo_caption(self) -> None:
         record = new_subscription("rain", "珠海")
         add_subscription(self.tg.app.chat_data[42], record)
@@ -319,6 +390,50 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await dispatch_daily_briefs(self.tg.context(), weather_service=weather, llm_service=reports)
         self.assertEqual(reports.calls, 1)
         self.assertEqual(record["briefs"]["2026-11-04"]["status"], "failed_reported")
+
+    async def test_forum_weather_card_and_errors_target_original_topic(self) -> None:
+        weather = FakeWeather(sample_weather())
+        handler = WeatherHandlers(BotDependencies(weather, FakeReports()))
+        update = Update(1, message=self.tg.message(chat_id=-10001, thread_id=17))
+        context = self.tg.context(-10001)
+        for enabled in (True, False):
+            weather.weather = sample_weather()
+            with override_settings(enable_rich_messages=enabled):
+                await handler.send_weather(update, context, "珠海")
+                card = self.tg.payloads("sendRichMessage" if enabled else "sendMessage")[-1]
+                self.assertEqual(card["message_thread_id"], 17)
+                self.assertEqual("rich_message" in card, enabled)
+                weather.weather = None
+                await handler.send_weather(update, context, "珠海")
+                self.assertEqual(self.tg.payloads("sendMessage")[-1]["message_thread_id"], 17)
+
+    async def test_inline_city_only_appends_fresh_explicit_previews(self) -> None:
+        handler = InlineHandlers(BotDependencies(FakeWeather(sample_weather()), FakeReports()))
+        payload = SpecialQueryResult("专题结果", "预览", [paragraph("预览")], "预览")
+
+        async def query(text: str) -> list[str]:
+            await handler.handle_inline_query(self.tg.inline_update(text), self.tg.context(None))
+            results = as_objects(self.tg.payloads("answerInlineQuery")[-1]["results"])
+            return [str(item["title"]) for item in results]
+
+        with override_settings(enable_tide=True, enable_typhoon_alerts=True), patch(
+            "core.handlers.inline.resolve_tide", return_value=payload,
+        ) as tide, patch("core.handlers.inline.resolve_typhoon", return_value=payload) as typhoon, patch(
+            "core.handlers.inline.monotonic", return_value=100,
+        ) as clock:
+            self.assertNotIn(payload.title, await query("珠海"))
+            _ = tide.assert_not_awaited()
+            _ = typhoon.assert_not_awaited()
+            _ = await query("潮汐 珠海")
+            _ = await query("台风 珠海")
+            self.assertEqual((await query("珠海")).count(payload.title), 2)
+            self.assertNotIn(payload.title, await query("北京"))
+            clock.return_value = 131
+            self.assertEqual((await query("珠海")).count(payload.title), 1)
+            clock.return_value = 161
+            self.assertNotIn(payload.title, await query("珠海"))
+            _ = tide.assert_awaited_once()
+            _ = typhoon.assert_awaited_once()
 
     async def test_inline_exact_date_quantity_and_absent_date(self) -> None:
         weather = weather_at_clock()

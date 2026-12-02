@@ -216,6 +216,7 @@ class TelegramHarness:
             message_id=1, date=datetime.now(timezone.utc), text=text,
             chat=Chat(chat_id, "private" if chat_id > 0 else "supergroup"),
             from_user=User(42, "User", False), message_thread_id=thread_id,
+            is_topic_message=True if thread_id is not None else None,
             guest_query_id=guest, reply_to_message=reply,
         )
         message.set_bot(self.bot)

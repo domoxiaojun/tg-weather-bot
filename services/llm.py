@@ -1,6 +1,7 @@
 from typing import override
 from typing import final, Literal
 from datetime import date, datetime
+from bisect import bisect_left, bisect_right
 from contextlib import aclosing
 from openai.types.responses import Response
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
@@ -618,7 +619,7 @@ class LLMService:
                     "title": alert.title,
                     "type": alert.type,
                     "level": alert.level,
-                    "published_at": alert.pub_time.strftime("%m月%d日 %H:%M"),
+                    "published_at": self._time_text(alert.pub_time, "%m月%d日 %H:%M"),
                     "source": alert.source,
                     "description": alert.text[:300],
                 }
@@ -745,6 +746,21 @@ class LLMService:
                              alert.text)) for alert in data.alerts)
         )
         signals = self._build_risk_signals(data)
+        # Bands are part of the cache identity, never labels shown to users.
+        temperature_cutoffs = (0, 10, 20, 28, 32, 35, 40)
+        feels_like = data.now_feels_like
+        air = data.air_quality
+        air_band = None
+        if air is not None:
+            # Prefer the local index's published category. Numeric fallback
+            # tracks material changes when a provider omits that category.
+            numeric_band = bisect_left((50, 100, 150, 200, 300), air.aqi) if air.aqi is not None else None
+            air_band = (air.aqi_code, air.category or numeric_band)
+        advice_bands = (
+            bisect_right(temperature_cutoffs, data.now_temp),
+            bisect_right(temperature_cutoffs, feels_like) if feels_like is not None else None,
+            signals["heat_signal"], air_band,
+        )
         prompt_fp = hashlib.sha256(self._build_system_prompt().encode("utf-8")).hexdigest()[:8]
         raw = "|".join(
             (
@@ -760,11 +776,12 @@ class LLMService:
                       settings.openai_temperature, settings.openai_max_output_tokens)),
                 alert_fp,
                 f"rain={int(bool(signals['rain_now_or_soon']))}",
+                repr(advice_bands),
                 prompt_fp,
             )
         )
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-        return f"llmreport:v3:{digest}"
+        return f"llmreport:v4:{digest}"
 
     def preview_stream_text(self, partial: str) -> str:
         """Make an in-flight stream chunk safe to render as Telegram HTML."""

@@ -55,11 +55,17 @@ def _chat_id(update: Update) -> int | None:
     return update.effective_chat.id if update.effective_chat else None
 
 
+def topic_id(update: Update) -> int | None:
+    message = update.effective_message
+    return message.message_thread_id if message and message.is_topic_message else None
+
+
 async def send_text(update: Update, context: BotContext, text: str, **kwargs: Unpack[TextOptions]) -> Message | None:
     """Send a message to the chat without replying to the original message."""
     chat_id = _chat_id(update)
     if chat_id is None:
         return None
+    _ = kwargs.setdefault("message_thread_id", topic_id(update))
     return await context.bot.send_message(chat_id=chat_id, text=text, **kwargs)
 
 
@@ -72,6 +78,7 @@ async def send_photo(update: Update, context: BotContext, photo: bytes | InputFi
     if isinstance(photo, bytes):
         photo = InputFile(io.BytesIO(photo), filename="weather.png")
 
+    _ = kwargs.setdefault("message_thread_id", topic_id(update))
     return await context.bot.send_photo(chat_id=chat_id, photo=photo, **kwargs)
 
 

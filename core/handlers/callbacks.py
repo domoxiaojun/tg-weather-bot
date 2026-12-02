@@ -13,7 +13,7 @@ from telegram import InputFile, InputMediaPhoto, Update, CallbackQuery, Message
 from telegram.constants import ParseMode
 
 from core.handlers.common import BotDependencies
-from core.handlers.messages import edit_weather_view
+from core.handlers.messages import edit_weather_view, send_text, topic_id
 from services.chart_cache import (
     CHART_PROFILES,
     PreparedChart,
@@ -54,7 +54,7 @@ class CallbackHandlers:
         chat = update.effective_chat
         if chat:
             try:
-                _ = await context.bot.send_message(chat_id=chat.id, text=text)
+                _ = await send_text(update, context, text)
             except Exception as e:
                 logger.debug(f"Callback fallback notify failed: {e}")
 
@@ -488,6 +488,7 @@ class CallbackHandlers:
             else:
                 _ = await context.bot.send_photo(
                     chat_id=query.message.chat.id if query.message is not None else query.from_user.id,
+                    message_thread_id=topic_id(update),
                     photo=file_id,
                     caption=caption,
                     reply_markup=get_weather_keyboard(
@@ -507,6 +508,7 @@ class CallbackHandlers:
 
         sent = await context.bot.send_photo(
             chat_id=query.message.chat.id if query.message is not None else query.from_user.id,
+            message_thread_id=topic_id(update),
             photo=InputFile(io.BytesIO(img_bytes), filename=f"{chart_type}.png"),
             caption=caption,
             reply_markup=get_weather_keyboard(location, mode="chart", coords=weather_data.coords),
@@ -580,6 +582,7 @@ class CallbackHandlers:
                     view_type=view,
                     days=limit or None,
                     start_day=start_day,
+                    message_thread_id=topic_id(update),
                     reply_markup=keyboard,
                     chart=chart,
                 )

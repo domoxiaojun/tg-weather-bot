@@ -63,6 +63,33 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
                     await service.aclose()
                     await cache.close()
 
+    async def test_warning_feed_only_confirms_authoritative_lookups(self) -> None:
+        service = WeatherFusionService()
+        self.addAsyncCleanup(service.aclose)
+        response: ObjectMap = {}
+
+        async def component(_cache_key: str, endpoint: str, *_args: object, **_kwargs: object) -> ObjectMap | None:
+            if endpoint.endswith("/now"):
+                return {"now": {"temp": "20", "text": "晴", "icon": "100"}}
+            if endpoint.startswith("/weatheralert/"):
+                return response or None
+            return None
+
+        cases: list[tuple[ObjectMap, bool]] = [
+            ({}, False), ({"__qweather_data_unavailable__": True}, False),
+            ({"metadata": {"zeroResult": True}}, True), ({"alerts": []}, True),
+            ({"alerts": [{"id": "test", "headline": "暴雨"}]}, True),
+        ]
+        with patch.object(service.qweather, "_cached_request", side_effect=component):
+            for response, observed in cases:
+                data = await service.qweather.get_weather("珠海", profile="card", loc_info={
+                    "id": "101", "name": "珠海", "lat": "22.27", "lon": "113.57", "adm1": "广东", "tz": "Asia/Shanghai",
+                })
+                assert data is not None
+                self.assertEqual("qweather" in data.observed_warning_feeds, observed)
+                if data.alerts:
+                    self.assertIsNone(data.alerts[0].pub_time)
+
     def test_dates_follow_location_timezone_and_configured_fallback(self) -> None:
         class Clock(datetime):
             instant: ClassVar[datetime] = datetime(2026, 11, 4, 1, tzinfo=timezone.utc)

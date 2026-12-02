@@ -631,6 +631,7 @@ async def check_rain_alerts(
                         f"Removed rain subscription for blocked chat {chat_id}/{subscribed_location}"
                     )
                 except Exception as error:
+                    job_progress(app, "rain-alerts", "delivery_failed")
                     logger.error(
                         f"Rain alert delivery failed for {chat_id}/{subscribed_location}: {error}"
                     )
@@ -773,12 +774,13 @@ async def check_weather_alerts(
             # (key, level, blocks-or-None, html) per pending notification.
             pending: list[tuple[str, str, list[RichBlock], str]] = []
             severity_order = {"红色": 0, "极端": 0, "橙色": 1, "严重": 1, "黄色": 2, "蓝色": 3}
+            warning_prefix = "cywarn:" if weather.source == "caiyun" or weather.field_sources.get("alerts") == "caiyun" else "warn:"
             for alert in sorted(weather.alerts, key=lambda item: severity_order.get(normalize_warning_level(item.level), 4)):
                 if alert.expire_time and _utc_dt(alert.expire_time, weather.timezone) <= datetime.now(timezone.utc):
                     continue
                 level = normalize_warning_level(alert.level)
                 pending.append((
-                    f"warn:{_alert_episode_key(alert)}",
+                    f"{warning_prefix}{_alert_episode_key(alert)}",
                     level,
                     build_alert_push_blocks(weather, alert),
                     _alert_fallback_text(weather, [alert]),
@@ -807,14 +809,6 @@ async def check_weather_alerts(
                             + f"{escape(weather.location_name)} · 距中心约 {threat.distance_km:.0f}km",
                         ))
 
-            if not pending:
-                # Nothing active: forget history so a re-issue alerts again.
-                for chat_id, chat_data, subscribed_location, _zone, record in entry["subscribers"]:
-                    if record["alert_seen"]:
-                        record["alert_seen"] = []
-                        dirty_chats.add(chat_id)
-                return
-
             active_keys = {key for key, _level, _blocks, _html in pending}
             alert_keyboard = push_keyboard(location, weather.coords, "rain")
             for chat_id, chat_data, subscribed_location, zone, record in entry["subscribers"]:
@@ -831,6 +825,13 @@ async def check_weather_alerts(
                 for key, level, blocks, html in pending:
                     if key in seen:
                         continue
+                    # An identical revision can arrive via either provider. Old
+                    # snapshots also recorded every provider with the warn: prefix.
+                    if key.startswith(("warn:", "cywarn:")):
+                        alias = "cy" + key if key.startswith("warn:") else key.removeprefix("cy")
+                        if alias in seen:
+                            delivered.add(key)
+                            continue
                     if in_quiet and level not in exempt_levels:
                         # Held, not dropped: it fires when the window closes.
                         continue
@@ -858,10 +859,14 @@ async def check_weather_alerts(
                         logger.info(f"Removed subscription for blocked chat {chat_id}")
                         break
                     except Exception as error:
+                        job_progress(app, "weather-alerts", "delivery_failed")
                         logger.error(f"Alert delivery failed for {chat_id}/{subscribed_location}: {error}")
 
                 # Keep only still-active keys so expired warnings do not pile up.
                 updated = (seen | delivered) & active_keys
+                for feed, prefix in (("qweather", "warn:"), ("caiyun", "cywarn:")):
+                    if feed not in weather.observed_warning_feeds:
+                        updated.update(key for key in seen if key.startswith(prefix))
                 if updated != seen:
                     record["alert_seen"] = sorted(updated)
                     dirty_chats.add(chat_id)

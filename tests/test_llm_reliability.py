@@ -15,7 +15,7 @@ from unittest.mock import PropertyMock, patch
 import httpx
 from openai import AsyncOpenAI
 
-from domain.models import WarningAlert
+from domain.models import AirQuality, WarningAlert
 from domain.payloads import ObjectMap, as_object, decode_json
 from services.llm import GeminiProvider, LLMProvider, LLMService, OpenAIProvider, ReportGenerationError
 from tests.support import FakeRedis, override_settings, sample_weather
@@ -273,6 +273,24 @@ class ReportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 _ = await waiting
             self.assertEqual(provider.closed_streams, 1)
             self.assertFalse((await service.generate_weather_report_result(sample_weather())).available)
+
+    async def test_report_cache_follows_weather_advice_bands(self) -> None:
+        cache = CacheManager()
+        cache.redis = FakeRedis()
+        provider = ControlledProvider()
+        service = LLMService(provider)
+        self.addAsyncCleanup(service.aclose)
+        self.addAsyncCleanup(cache.close)
+        data = sample_weather()
+        with patch("utils.cache.cache", cache), override_settings(llm_streaming=False, llm_report_cache_ttl_seconds=60):
+            for temp, feels, category, calls in (
+                (20, 21, "优", 1), (20.2, 21.3, "优", 1), (35, 21.3, "优", 2),
+                (35, 38, "优", 3), (35, 38, "中度污染", 4), (35.1, 38.1, "中度污染", 4),
+            ):
+                data.now_temp, data.now_feels_like = temp, feels
+                data.air_quality = AirQuality(category=category)
+                self.assertTrue((await service.generate_weather_report_result(data)).available)
+                self.assertEqual(provider.calls, calls)
 
     async def test_warning_revision_model_config_and_target_date_bust_success_cache(self) -> None:
         cache = CacheManager()

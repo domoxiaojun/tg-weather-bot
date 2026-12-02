@@ -532,7 +532,7 @@ class QWeatherAdapter(WeatherAdapter):
                     type=self._as_text(event_type),
                     level=normalize_warning_level(color if color else severity),
                     text=text,
-                    pub_time=self._parse_datetime(item.get("issuedTime")) or datetime.now(),
+                    pub_time=self._parse_datetime(item.get("issuedTime")),
                     source="QWeather",
                     status=self._as_text(item.get("messageType")),
                     alert_id=optional_text(item.get("id")),
@@ -1290,6 +1290,10 @@ class QWeatherAdapter(WeatherAdapter):
             minutely=minutely_list,
             air_quality=aqi_obj,
             alerts=alerts_list,
+            observed_warning_feeds={"qweather"} if warning_data and (
+                isinstance(warning_data.get("alerts"), list)
+                or as_object(warning_data.get("metadata")).get("zeroResult") is True
+            ) else set(),
             indices=indices_list,
             is_raining=is_raining,
             attributions=attributions,

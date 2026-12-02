@@ -246,8 +246,11 @@ class WeatherFusionService:
         if profile in {"full", "card", "hourly", "rain", "indices"}:
             cls._merge_air_quality(qweather_data, caiyun_data)
 
-        if not qweather_data.alerts and caiyun_data.alerts:
-            qweather_data.alerts = caiyun_data.alerts
+        if not qweather_data.alerts:
+            qweather_data.observed_warning_feeds.update(caiyun_data.observed_warning_feeds)
+            if caiyun_data.alerts:
+                qweather_data.alerts = caiyun_data.alerts
+                qweather_data.field_sources["alerts"] = "caiyun"
 
         if profile in {"full", "hourly", "rain"}:
             if not qweather_data.hourly and caiyun_data.hourly:
