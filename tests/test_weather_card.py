@@ -1,8 +1,8 @@
 import io
 import os
 import unittest
-from datetime import datetime, timedelta
-from typing import override
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Self, cast, override
 from unittest.mock import AsyncMock, patch
 
 from PIL import Image
@@ -24,6 +24,7 @@ from services.chart_cache import (
     normalize_chart_type,
     render_chart_bytes,
 )
+from services import weather_card
 from services.weather_card import card_rows, render_weather_card
 from tests.support import FakeReports, FakeWeather, TelegramHarness, await_arguments
 from utils.formatter import get_weather_keyboard
@@ -189,9 +190,47 @@ class WeatherCardTests(unittest.TestCase):
         _ = _decode_png(rendered)
 
         key_before = chart_cache_key(weather, "card")
-        self.assertTrue(key_before.startswith("chart:v16:"))
+        self.assertTrue(key_before.startswith("chart:v17:"))
         weather.now_temp += 2
         self.assertNotEqual(key_before, chart_cache_key(weather, "card"))
+
+    def test_card_renders_highest_active_levels_and_overflow(self) -> None:
+        weather = _make_full_weather()
+        weather.timezone = "Asia/Shanghai"
+        weather.alerts = [
+            _warning("Blue"),
+            _warning("Yellow"),
+            _warning("Red"),
+            # 17:00 Asia/Shanghai is exactly the reference instant; it is expired.
+            _warning("Extreme", datetime(2026, 12, 2, 17)),
+        ]
+        with (
+            patch.object(weather_card, "_draw_pill", wraps=weather_card._draw_pill) as pills,  # pyright: ignore[reportPrivateUsage]
+            patch.object(weather_card, "_draw_text_top", wraps=weather_card._draw_text_top) as draw,  # pyright: ignore[reportPrivateUsage]
+        ):
+            _ = _decode_png(render_weather_card(weather, as_of=_WARNING_CHECK_TIME))
+
+        labels = [text_value(cast(tuple[object, ...], call.args)[3]) for call in pills.call_args_list]
+        warnings = [label for label in labels if label.endswith("预警")]
+        self.assertEqual(warnings, ["红色预警", "黄色预警"])
+        self.assertIn("另有 1 条预警", [call.args[3] for call in draw.call_args_list])
+
+    def test_card_fingerprint_tracks_visible_rows_overflow_and_expiry(self) -> None:
+        weather = _make_full_weather()
+        blue, yellow = _warning("Blue"), _warning("Yellow")
+        red = _warning("Red", _WARNING_CHECK_TIME + timedelta(seconds=1))
+        weather.alerts = [blue, yellow]
+        base = chart_cache_key(weather, "card", as_of=_WARNING_CHECK_TIME)
+        temp_key = chart_cache_key(weather, "temp", as_of=_WARNING_CHECK_TIME)
+        weather.alerts.append(red)
+        three_alerts = chart_cache_key(weather, "card", as_of=_WARNING_CHECK_TIME)
+        self.assertNotEqual(three_alerts, base)
+        self.assertEqual(chart_cache_key(weather, "temp", as_of=_WARNING_CHECK_TIME), temp_key)
+        self.assertEqual(chart_cache_key(weather, "card", as_of=red.expire_time), base)
+
+        # Adding a lower-ranked item changes only the overflow count.
+        weather.alerts.append(_warning("Blue"))
+        self.assertNotEqual(chart_cache_key(weather, "card", as_of=_WARNING_CHECK_TIME), three_alerts)
 
     def test_parse_chart_request_and_weather_keyboard_card_entry(self) -> None:
         self.assertEqual(parse_chart_request(["潮安", "card"]), ("潮安", "card"))
@@ -215,6 +254,13 @@ class WeatherCardTests(unittest.TestCase):
             ],
         )
         self.assertIn("card", [cmd.command for cmd in weather_commands()])
+
+
+_WARNING_CHECK_TIME = datetime(2026, 12, 2, 9, tzinfo=timezone.utc)
+
+
+def _warning(level: str, expires: datetime | None = None) -> WarningAlert:
+    return WarningAlert(title=f"{level}测试预警", type="Rainstorm", level=level, text="", expire_time=expires)
 
 
 class WeatherCardBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -268,6 +314,53 @@ class WeatherCardBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(photos), 1)
         self.assertEqual(photos[0].get("photo"), "cached-card-id")
         self.assertEqual(photos[0].get("caption"), "🪪 天气卡片")
+
+    async def test_card_command_does_not_reuse_file_id_when_red_arrives_or_expires(self) -> None:
+        self.weather.alerts = [_warning("Blue"), _warning("Yellow")]
+        without_red_key = chart_cache_key(self.weather, "card", as_of=_WARNING_CHECK_TIME)
+        red = _warning("Red", _WARNING_CHECK_TIME + timedelta(seconds=1))
+        self.weather.alerts.append(red)
+        with_red_key = chart_cache_key(self.weather, "card", as_of=_WARNING_CHECK_TIME)
+        photo_msg = self.tg.message()
+        object.__setattr__(photo_msg, "photo", (PhotoSize("red-card", "red-uniq", 100, 100),))
+        cached = {without_red_key: "pre-red-card"}
+        active_clock = _WARNING_CHECK_TIME
+
+        async def read(key: str) -> str | None:
+            return cached.get(key)
+
+        async def save(key: str, file_id: str, *, ttl: int) -> None:
+            self.assertGreater(ttl, 0)
+            cached[key] = file_id
+
+        async def send_while_expiring(*_args: object, **_kwargs: object) -> object:
+            nonlocal active_clock
+            active_clock += timedelta(seconds=1)
+            return photo_msg
+
+        class FixedClock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                return cls.fromtimestamp(active_clock.timestamp(), tz)
+
+        handlers = WeatherHandlers(self.deps)
+        ctx = self.tg.context()
+        ctx.args = ["潮安"]
+        with (
+            patch("core.handlers.weather.datetime", FixedClock),
+            patch("services.chart_cache.cache.get", new=AsyncMock(side_effect=read)),
+            patch("services.chart_cache.cache.set", new=AsyncMock(side_effect=save)),
+            patch("core.handlers.weather.send_photo", new=AsyncMock(side_effect=send_while_expiring)) as send,
+        ):
+            await handlers.card(Update(11, message=self.tg.message("/card 潮安")), ctx)
+            send.assert_awaited_once()
+            self.assertEqual(cached[with_red_key], "red-card")
+            self.assertFalse(self.tg.payloads("sendPhoto"))
+
+            await handlers.card(Update(12, message=self.tg.message("/card 潮安")), ctx)
+            send.assert_awaited_once()
+            self.assertEqual(self.tg.payloads("sendPhoto")[-1].get("photo"), "pre-red-card")
 
     async def test_card_callback_sends_photo_and_edits_existing_photo_in_place(self) -> None:
         callbacks = CallbackHandlers(self.deps)

@@ -13,6 +13,7 @@ import math
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -20,7 +21,8 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from domain.models import WeatherData, normalize_warning_level
+from domain.models import WeatherData, WarningAlert, normalize_warning_level
+from services.weather_warnings import active_weather_warnings
 from utils.formatter import (
     display_summary_lines,
     format_precip_value,
@@ -1031,8 +1033,17 @@ def _lerp_color(c0: RGBColor, c1: RGBColor, t: float) -> RGBColor:
     )
 
 
-def render_weather_card(data: WeatherData) -> bytes:
+def card_warning_banners(
+    data: WeatherData, *, as_of: datetime | None = None
+) -> tuple[list[WarningAlert], int]:
+    active = active_weather_warnings(data, as_of=as_of or datetime.now(timezone.utc))
+    visible = active[:2]
+    return visible, len(active) - len(visible)
+
+
+def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> bytes:
     """Return a high-DPI PNG weather card styled after the Stitch editorial design."""
+    visible_alerts, overflow = card_warning_banners(data, as_of=as_of)
     measure_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
 
     # Fonts (logical px -> scaled internally at 2x)
@@ -1088,7 +1099,7 @@ def render_weather_card(data: WeatherData) -> bytes:
     # --- 3. Pre-measure Alert Banners (up to 2) ---
     alert_layouts: list[tuple[str, str, str]] = []  # (level, pill_label, text)
     alert_heights: list[int] = []
-    for alert in (data.alerts or [])[:2]:
+    for alert in visible_alerts:
         lvl = normalize_warning_level(alert.level)
         pill_label = f"{lvl}预警" if lvl else "气象预警"
         title_clean = (alert.title or "").strip()
@@ -1108,6 +1119,9 @@ def render_weather_card(data: WeatherData) -> bytes:
         )
         alert_layouts.append((alert.level, pill_label, "\n".join(wrapped_msg)))
         alert_heights.append(max(_s(64), _s(28) + len(wrapped_msg) * _s(32)))
+    overflow_text = f"另有 {overflow} 条预警" if overflow else ""
+    overflow_gap = _s(8)
+    overflow_h = _measure_size(measure_draw, overflow_text, f_footer)[1] if overflow_text else 0
 
     # --- 4. Pre-measure Summary Strip ---
     raw_summary = " ".join(_summary_lines(data))
@@ -1200,6 +1214,8 @@ def render_weather_card(data: WeatherData) -> bytes:
     panel_content_h = _s(_PAD_TOP) + header_h + _s(22) + hero_h
     for ah in alert_heights:
         panel_content_h += sec_gap + ah
+    if overflow_text:
+        panel_content_h += overflow_gap + overflow_h
     if summary_h:
         panel_content_h += sec_gap + summary_h
     if bento_total_h:
@@ -1371,6 +1387,10 @@ def render_weather_card(data: WeatherData) -> bytes:
             _ = _draw_text_top(draw, msg_x, msg_y, line, f_alert_text, t_fg)
             msg_y += _s(32)
         y += ah
+    if overflow_text:
+        y += overflow_gap
+        _ = _draw_text_top(draw, content_x + _s(24), y, overflow_text, f_footer, _INK_SECONDARY)
+        y += overflow_h
 
     # --- Draw 4. Summary Strip ---
     if summary_h:

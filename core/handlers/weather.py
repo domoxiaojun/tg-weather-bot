@@ -6,6 +6,7 @@ from adapters.qweather import profile_for_view
 from core.contexts import BotContext
 from typing import final
 import io
+from datetime import datetime, timezone
 from html import escape
 
 from loguru import logger
@@ -245,7 +246,9 @@ class WeatherHandlers:
             return
 
         caption = get_chart_caption(data, chart_type)
-        file_id = await get_cached_chart_file_id(data, chart_type)
+        # Snapshot warning validity for both the artwork and its Telegram file ID.
+        as_of = datetime.now(timezone.utc) if chart_type == "card" else None
+        file_id = await get_cached_chart_file_id(data, chart_type, as_of=as_of)
         if file_id:
             _ = await context.bot.send_photo(
                 chat_id=update.effective_chat.id,
@@ -256,7 +259,7 @@ class WeatherHandlers:
             )
             return
 
-        img_bytes = await render_chart_bytes_async(data, chart_type)
+        img_bytes = await render_chart_bytes_async(data, chart_type, as_of=as_of)
         if not img_bytes:
             _ = await send_text(
                 update,
@@ -274,7 +277,7 @@ class WeatherHandlers:
             reply_markup=get_weather_keyboard(location, mode="chart", coords=data.coords),
         )
         if sent is not None:
-            await remember_chart_file_id(data, chart_type, sent)
+            await remember_chart_file_id(data, chart_type, sent, as_of=as_of)
 
     async def card(self, update: Update, context: BotContext):
         """/card [城市] -> 生成 PNG 天气卡片"""

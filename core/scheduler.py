@@ -32,6 +32,7 @@ from domain.subscriptions import (
 )
 from services.telegram_rich import FEATURE_SEND, RichBlock, photo_block, rich
 from services.typhoon import assess_storms, format_threat_summary
+from services.weather_warnings import active_weather_warnings
 from utils.formatter import callback_location_token, format_weather_response
 from utils.rich_formatter import (
     build_report_blocks,
@@ -773,11 +774,8 @@ async def check_weather_alerts(
 
             # (key, level, blocks-or-None, html) per pending notification.
             pending: list[tuple[str, str, list[RichBlock], str]] = []
-            severity_order = {"红色": 0, "极端": 0, "橙色": 1, "严重": 1, "黄色": 2, "蓝色": 3}
             warning_prefix = "cywarn:" if weather.source == "caiyun" or weather.field_sources.get("alerts") == "caiyun" else "warn:"
-            for alert in sorted(weather.alerts, key=lambda item: severity_order.get(normalize_warning_level(item.level), 4)):
-                if alert.expire_time and _utc_dt(alert.expire_time, weather.timezone) <= datetime.now(timezone.utc):
-                    continue
+            for alert in active_weather_warnings(weather, as_of=datetime.now(timezone.utc)):
                 level = normalize_warning_level(alert.level)
                 pending.append((
                     f"{warning_prefix}{_alert_episode_key(alert)}",

@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from core.handlers.weather import WeatherHandlers
     from core.handlers.report import ReportHandlers
 import io
+from datetime import datetime, timezone
 
 from loguru import logger
 from telegram import InputFile, InputMediaPhoto, Update, CallbackQuery, Message
@@ -455,9 +456,11 @@ class CallbackHandlers:
         caption = get_chart_caption(weather_data, chart_type)
         is_inline = query.inline_message_id is not None
 
-        file_id = await get_cached_chart_file_id(weather_data, chart_type)
+        # Snapshot warning validity for both the artwork and its Telegram file ID.
+        as_of = datetime.now(timezone.utc) if chart_type == "card" else None
+        file_id = await get_cached_chart_file_id(weather_data, chart_type, as_of=as_of)
         if is_inline and not file_id:
-            file_id = await get_or_create_chart_file_id(context.bot, weather_data, chart_type)
+            file_id = await get_or_create_chart_file_id(context.bot, weather_data, chart_type, as_of=as_of)
 
         if file_id and is_inline:
             # Embed the chart INSIDE the rich weather message instead of
@@ -490,7 +493,7 @@ class CallbackHandlers:
 
         img_bytes: bytes | None = None
         if not file_id:
-            img_bytes = await render_chart_bytes_async(weather_data, chart_type)
+            img_bytes = await render_chart_bytes_async(weather_data, chart_type, as_of=as_of)
             if not img_bytes:
                 await self._notify(update, context, "⚠️ 暂无图表数据")
                 return
@@ -517,7 +520,7 @@ class CallbackHandlers:
                     reply_markup=keyboard,
                 )
                 if not file_id and isinstance(edited, Message):
-                    await remember_chart_file_id(weather_data, chart_type, edited)
+                    await remember_chart_file_id(weather_data, chart_type, edited, as_of=as_of)
                 return
             except Exception as e:
                 if "message is not modified" in str(e).lower():
@@ -532,7 +535,7 @@ class CallbackHandlers:
             reply_markup=keyboard,
         )
         if not file_id:
-            await remember_chart_file_id(weather_data, chart_type, sent)
+            await remember_chart_file_id(weather_data, chart_type, sent, as_of=as_of)
 
     @staticmethod
     def _parse_view_parts(data_parts: list[str]) -> tuple[str, int, int]:

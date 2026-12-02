@@ -158,7 +158,7 @@ async def send_weather_view(
             )
             if sent is not None:
                 if chart is not None:
-                    await remember_chart_file_id(data, chart.chart_type, sent)
+                    await remember_chart_file_id(data, chart.chart_type, sent, as_of=chart.as_of)
                 return sent
 
     text = format_weather_response(data, view_type=view_type, days=days, start_day=start_day)
