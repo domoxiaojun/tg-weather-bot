@@ -767,14 +767,17 @@ def get_weather_keyboard(
     """
     token = callback_location_token(location_query, coords)
     if mode == "chart":
-        # 图表模式：三种图表可互切，并提供回到文字天气的出口。
+        # 图表模式：三种图表与天气卡片可互切，并提供回到文字天气的出口。
         keyboard = [
             [
                 InlineKeyboardButton("🌡️ 温度趋势", callback_data=f"chart|{token}|temp"),
                 InlineKeyboardButton("🌧️ 降水趋势", callback_data=f"chart|{token}|rain"),
                 InlineKeyboardButton("📅 逐日图", callback_data=f"chart|{token}|daily"),
             ],
-            [InlineKeyboardButton("📝 文字天气", callback_data=f"tq|{token}|default|0|0")],
+            [
+                InlineKeyboardButton("🪪 天气卡片", callback_data=f"chart|{token}|card"),
+                InlineKeyboardButton("📝 文字天气", callback_data=f"tq|{token}|default|0|0"),
+            ],
         ]
         return InlineKeyboardMarkup(keyboard)
 
@@ -811,10 +814,14 @@ def get_weather_keyboard(
             InlineKeyboardButton("📆 逐日图", callback_data=f"chart|{token}|daily"),
         ])
 
-    # 第四排：AI 日报 + 分享给别人（switch_inline_query 让用户选聊天后直接发天气卡片）
-    keyboard.append([
+    # 第四排：天气卡片（仅支持切图场景） + AI 日报 + 分享给别人
+    bottom_row: list[InlineKeyboardButton] = []
+    if show_charts:
+        bottom_row.append(InlineKeyboardButton("🪪 天气卡片", callback_data=f"chart|{token}|card"))
+    bottom_row.extend([
         styled_button("🤖 AI日报", style="primary", callback_data=f"report|{token}"),
         InlineKeyboardButton("📤 分享", switch_inline_query=location_query),
     ])
+    keyboard.append(bottom_row)
 
     return InlineKeyboardMarkup(keyboard)

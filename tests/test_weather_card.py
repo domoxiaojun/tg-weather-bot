@@ -2,14 +2,31 @@ import io
 import os
 import unittest
 from datetime import datetime, timedelta
+from typing import override
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
+from telegram import PhotoSize, Update
 
 _ = os.environ.setdefault("BOT_TOKEN", "test-token")
 _ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
+from core.bot import weather_commands
+from core.handlers.callbacks import CallbackHandlers
+from core.handlers.common import BotDependencies, parse_chart_request
+from core.handlers.weather import WeatherHandlers
 from domain.models import AirQuality, DailyForecast, HistoricalDaySummary, WarningAlert, WeatherData
+from domain.payloads import text_value
+from services.chart_cache import (
+    CHART_PROFILES,
+    chart_cache_key,
+    get_chart_caption,
+    normalize_chart_type,
+    render_chart_bytes,
+)
 from services.weather_card import card_rows, render_weather_card
+from tests.support import FakeReports, FakeWeather, TelegramHarness, await_arguments
+from utils.formatter import get_weather_keyboard
 
 
 def _make_full_weather(
@@ -159,3 +176,116 @@ class WeatherCardTests(unittest.TestCase):
 
         weather.daily[0].text_night = "中雨"
         self.assertIn(("全天", "中雨"), card_rows(weather))
+
+    def test_chart_cache_supports_card_type_and_fingerprint(self) -> None:
+        for alias in ("card", "CARD", "卡片", "天气卡片", "天气卡"):
+            self.assertEqual(normalize_chart_type(alias), "card")
+        self.assertEqual(CHART_PROFILES["card"], "card")
+
+        weather = _make_full_weather()
+        self.assertEqual(get_chart_caption(weather, "card"), "🪪 天气卡片")
+        rendered = render_chart_bytes(weather, "card")
+        assert rendered is not None
+        _ = _decode_png(rendered)
+
+        key_before = chart_cache_key(weather, "card")
+        self.assertTrue(key_before.startswith("chart:v16:"))
+        weather.now_temp += 2
+        self.assertNotEqual(key_before, chart_cache_key(weather, "card"))
+
+    def test_parse_chart_request_and_weather_keyboard_card_entry(self) -> None:
+        self.assertEqual(parse_chart_request(["潮安", "card"]), ("潮安", "card"))
+        self.assertEqual(parse_chart_request(["潮安", "卡片"]), ("潮安", "卡片"))
+
+        default_kb = get_weather_keyboard("潮安", coords="116.68,23.46", show_charts=True)
+        bottom_callbacks = [(btn.text, btn.callback_data) for btn in default_kb.inline_keyboard[-1]]
+        self.assertIn(("🪪 天气卡片", "chart|潮安|card"), bottom_callbacks)
+
+        inline_kb = get_weather_keyboard("潮安", coords="116.68,23.46", show_charts=False)
+        all_callbacks = [btn.callback_data for row in inline_kb.inline_keyboard for btn in row]
+        self.assertNotIn("chart|潮安|card", all_callbacks)
+
+        chart_kb = get_weather_keyboard("潮安", mode="chart", coords="116.68,23.46")
+        chart_bottom = [(btn.text, btn.callback_data) for btn in chart_kb.inline_keyboard[1]]
+        self.assertEqual(
+            chart_bottom,
+            [
+                ("🪪 天气卡片", "chart|潮安|card"),
+                ("📝 文字天气", "tq|潮安|default|0|0"),
+            ],
+        )
+        self.assertIn("card", [cmd.command for cmd in weather_commands()])
+
+
+class WeatherCardBotIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg: TelegramHarness = TelegramHarness()
+        self.weather: WeatherData = _make_full_weather()
+        self.deps: BotDependencies = BotDependencies(FakeWeather(self.weather), FakeReports())
+
+    @override
+    async def asyncSetUp(self) -> None:
+        await self.tg.start()
+
+    @override
+    async def asyncTearDown(self) -> None:
+        await self.tg.close()
+
+    async def test_card_command_renders_png_and_falls_back_to_last_location(self) -> None:
+        handlers = WeatherHandlers(self.deps)
+
+        # No args and no last_location -> usage prompt
+        empty_ctx = self.tg.context()
+        await handlers.card(Update(1, message=self.tg.message("/card")), empty_ctx)
+        self.assertIn("/card", text_value(self.tg.payloads("sendMessage")[-1].get("text")))
+
+        # With explicit city args and cache miss -> renders card PNG via send_photo
+        ctx = self.tg.context()
+        ctx.args = ["潮安"]
+        send_photo_spy = AsyncMock(return_value=self.tg.message())
+        remember_spy = AsyncMock()
+        with (
+            patch("core.handlers.weather.get_cached_chart_file_id", new=AsyncMock(return_value=None)),
+            patch("core.handlers.weather.send_photo", new=send_photo_spy),
+            patch("core.handlers.weather.remember_chart_file_id", new=remember_spy),
+        ):
+            await handlers.card(Update(2, message=self.tg.message("/card 潮安")), ctx)
+
+        send_photo_spy.assert_awaited_once()
+        _, kwargs = await_arguments(send_photo_spy)
+        self.assertEqual(kwargs.get("caption"), "🪪 天气卡片")
+        remember_spy.assert_awaited_once()
+
+        # Without args when last_location is present -> reuses coords and cached file_id
+        ctx.args = []
+        assert ctx.chat_data is not None
+        ctx.chat_data["last_location"] = {"name": "潮安, 广东省", "coords": "116.68,23.46"}
+        with patch("core.handlers.weather.get_cached_chart_file_id", new=AsyncMock(return_value="cached-card-id")):
+            await handlers.card(Update(3, message=self.tg.message("/card")), ctx)
+
+        photos = self.tg.payloads("sendPhoto")
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0].get("photo"), "cached-card-id")
+        self.assertEqual(photos[0].get("caption"), "🪪 天气卡片")
+
+    async def test_card_callback_sends_photo_and_edits_existing_photo_in_place(self) -> None:
+        callbacks = CallbackHandlers(self.deps)
+        with patch("core.handlers.callbacks.get_cached_chart_file_id", new=AsyncMock(return_value="card-file-1")):
+            # From text message -> sends a new photo message
+            await callbacks.handle_callback(
+                self.tg.callback_update("chart|116.68,23.46|card"),
+                self.tg.context(),
+            )
+            self.assertIn("天气卡片", text_value(self.tg.payloads("answerCallbackQuery")[-1].get("text")))
+            self.assertEqual(len(self.tg.payloads("sendPhoto")), 1)
+
+            # From an existing photo message -> edits media in place without sending a duplicate photo
+            photo_msg = self.tg.message()
+            object.__setattr__(photo_msg, "photo", (PhotoSize("old-file", "old-uniq", 100, 100),))
+            await callbacks.handle_callback(
+                self.tg.callback_update("chart|116.68,23.46|card", message=photo_msg),
+                self.tg.context(),
+            )
+            self.assertEqual(len(self.tg.payloads("sendPhoto")), 1)
+            self.assertEqual(len(self.tg.payloads("editMessageMedia")), 1)

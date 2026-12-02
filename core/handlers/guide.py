@@ -29,8 +29,8 @@ _PAGES = {
         + "• 群里用命令：<code>/tq 北京</code>\n\n"
         + "查询结果卡片上的按钮：\n"
         + "🔄 刷新 · 视图切换（24小时/15天/指数）\n"
-        + "🌡️/🌧️/📆 图表 · 🤖 AI日报 · 📤 分享给朋友\n\n"
-        + "其他查询：<code>/typhoon</code> 台风 · <code>/tide</code> 潮汐 · <code>/chart</code> 图表",
+        + "🌡️/🌧️/📆 图表 · 🪪 天气卡片 · 🤖 AI日报 · 📤 分享给朋友\n\n"
+        + "其他查询：<code>/card</code> 卡片 · <code>/typhoon</code> 台风 · <code>/tide</code> 潮汐 · <code>/chart</code> 图表",
     ),
     "push": (
         "🔔 订阅推送",

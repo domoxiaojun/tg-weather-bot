@@ -57,12 +57,13 @@ BOT_DESCRIPTION = (
 )
 
 
-def _weather_commands() -> list[BotCommand]:
+def weather_commands() -> list[BotCommand]:
     from telegram import BotCommand
 
     return [
         BotCommand("tq", "天气查询 - /tq [城市] [参数]"),
-        BotCommand("chart", "趋势图 - /chart [城市] [daily|rain|minutely]"),
+        BotCommand("card", "天气卡片 - /card [城市]"),
+        BotCommand("chart", "趋势图 - /chart [城市] [daily|rain|minutely|card]"),
         BotCommand("report", "AI天气日报 - /report [城市]"),
         BotCommand("typhoon", "台风查询 - /typhoon [城市]"),
         BotCommand("tide", "潮汐查询 - /tide [沿海城市]"),
@@ -115,10 +116,10 @@ async def _register_bot_commands(application: BotApplication):
     from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 
     start_command = BotCommand("start", "开始使用 - 查看帮助信息")
-    private_commands = [start_command, *_weather_commands(), *_subscription_commands()]
+    private_commands = [start_command, *weather_commands(), *_subscription_commands()]
     # Groups get a shorter menu: /start's location keyboard is private-only and
     # a long list clutters the group command popup.
-    group_commands = [*_weather_commands(), *_subscription_commands()]
+    group_commands = [*weather_commands(), *_subscription_commands()]
 
     try:
         await _set_commands(application, private_commands, BotCommandScopeAllPrivateChats())
@@ -238,6 +239,7 @@ def create_app() -> BotApplication:
     app.add_handler(CommandHandler("start", weather.start))
     app.add_handler(CommandHandler("help", guide_help_command))
     app.add_handler(CommandHandler("tq", weather.handle_weather_request))
+    app.add_handler(CommandHandler("card", weather.card))
     app.add_handler(CommandHandler("chart", weather.chart))
     app.add_handler(CommandHandler("report", reports.report))
     app.add_handler(CommandHandler("typhoon", weather.typhoon))

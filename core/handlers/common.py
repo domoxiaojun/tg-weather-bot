@@ -27,7 +27,7 @@ def last_location(data: Mapping[str, object] | None) -> LastLocation:
 
 DAILY_WORDS = {"daily", "day", "days", "forecast", "预报", "未来"}
 HOURLY_WORDS = {"hourly", "hour", "hours", "逐小时", "小时"}
-CHART_TYPES = {"daily", "hourly", "rain", "temp", "minutely", "minute", "分钟"}
+CHART_TYPES = {"daily", "hourly", "rain", "temp", "minutely", "minute", "分钟", "card", "卡片", "天气卡片", "天气卡"}
 RELATIVE_DAY_WORDS = {
     "今天": 0,
     "今日": 0,

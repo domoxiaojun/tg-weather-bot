@@ -15,9 +15,10 @@ from adapters.qweather import WeatherProfile
 from core.config import settings
 from domain.models import WeatherData
 from services.visualizer import Visualizer
+from services.weather_card import render_weather_card
 from utils.cache import cache
 
-ChartType = Literal["temp", "rain", "daily", "minutely"]
+ChartType = Literal["temp", "rain", "daily", "minutely", "card"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +36,7 @@ CHART_PROFILES: dict[str, WeatherProfile] = {
     "rain": "rain",
     "temp": "hourly",
     "minutely": "rain",
+    "card": "card",
 }
 CHART_CACHE_TTL = 1800
 CHART_FAILURE_TTL = 120
@@ -53,12 +55,15 @@ async def run_chart_render[R, **P](func: Callable[P, R], *args: P.args, **kwargs
 
 
 def normalize_chart_type(chart_type: str) -> ChartType:
-    if chart_type == "rain":
+    normalized = chart_type.strip().lower()
+    if normalized == "rain":
         return "rain"
-    if chart_type == "daily":
+    if normalized == "daily":
         return "daily"
-    if chart_type in ("minutely", "minute", "分钟"):
+    if normalized in ("minutely", "minute", "分钟"):
         return "minutely"
+    if normalized in ("card", "卡片", "天气卡片", "天气卡"):
+        return "card"
     return "temp"
 
 
@@ -76,6 +81,8 @@ def get_chart_caption(weather_data: WeatherData, chart_type: str) -> str:
         return "📈 逐日温度"
     if normalized == "minutely":
         return "☔️ 分钟级降水"
+    if normalized == "card":
+        return "🪪 天气卡片"
     return "📈 逐小时温度"
 
 
@@ -87,6 +94,8 @@ def render_chart_bytes(weather_data: WeatherData, chart_type: str) -> (bytes) | 
         return Visualizer.draw_daily_temp_chart(weather_data)
     if normalized == "minutely":
         return Visualizer.draw_minutely_rain_chart(weather_data)
+    if normalized == "card":
+        return render_weather_card(weather_data)
     return Visualizer.draw_hourly_temp_chart(weather_data)
 
 
@@ -131,6 +140,40 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str) -> str:
         values = [
             (item.time.isoformat(), item.precip, item.precip_kind)
             for item in weather_data.minutely
+        ]
+    elif normalized == "card":
+        day = weather_data.get_current_daily_forecast()
+        air = weather_data.air_quality
+        values = [
+            weather_data.now_temp,
+            weather_data.now_feels_like,
+            weather_data.now_text,
+            weather_data.now_icon,
+            weather_data.now_humidity,
+            weather_data.now_wind_dir,
+            weather_data.now_wind_scale,
+            weather_data.now_wind_speed,
+            weather_data.summary,
+            str(weather_data.source),
+            list(weather_data.attributions),
+            weather_data.update_time.strftime("%m-%d %H:%M"),
+            (
+                day.date.isoformat(),
+                day.temp_min,
+                day.temp_max,
+                day.text_day,
+                day.text_night,
+                day.precip,
+                day.precip_kind,
+                day.uv_index,
+                day.sunrise,
+                day.sunset,
+            )
+            if day is not None
+            else None,
+            [(a.level, a.title, a.text) for a in weather_data.alerts[:2]],
+            (air.display_value, air.category) if air is not None else None,
+            weather_data.yesterday.temp_max if weather_data.yesterday is not None else None,
         ]
     else:
         values = [

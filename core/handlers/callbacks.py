@@ -87,7 +87,9 @@ class CallbackHandlers:
         if action == "chart":
             # Ack immediately: fetching + rendering can take seconds and the
             # button would keep spinning until the query expires.
-            _ = await self._safe_answer(query, "⏳ 正在生成图表...")
+            target_type = normalize_chart_type(data_parts[2] if len(data_parts) > 2 else "temp")
+            ack_text = "⏳ 正在生成天气卡片..." if target_type == "card" else "⏳ 正在生成图表..."
+            _ = await self._safe_answer(query, ack_text)
             await self._handle_chart(update, context, data_parts)
             return
 
@@ -457,63 +459,80 @@ class CallbackHandlers:
         if is_inline and not file_id:
             file_id = await get_or_create_chart_file_id(context.bot, weather_data, chart_type)
 
-        if file_id:
-            if is_inline:
-                # Embed the chart INSIDE the rich weather message instead of
-                # turning the message into a photo. editMessageMedia would make
-                # it a media message, and Bot API cannot edit media back to
-                # text — the 「📝 文字天气」 button would dead-end (and captions
-                # cap at 1024 chars, too short for most views anyway).
-                keyboard = get_weather_keyboard(
-                    location, mode="chart", coords=weather_data.coords
-                )
-                if await edit_weather_view(
-                    context,
-                    weather_data,
-                    inline_message_id=query.inline_message_id,
-                    chart=PreparedChart(
-                        chart_type=chart_type, caption=caption, file_id=file_id
-                    ),
+        if file_id and is_inline:
+            # Embed the chart INSIDE the rich weather message instead of
+            # turning the message into a photo. editMessageMedia would make
+            # it a media message, and Bot API cannot edit media back to
+            # text — the 「📝 文字天气」 button would dead-end (and captions
+            # cap at 1024 chars, too short for most views anyway).
+            keyboard = get_weather_keyboard(
+                location, mode="chart", coords=weather_data.coords
+            )
+            if await edit_weather_view(
+                context,
+                weather_data,
+                inline_message_id=query.inline_message_id,
+                chart=PreparedChart(
+                    chart_type=chart_type, caption=caption, file_id=file_id
+                ),
+                reply_markup=keyboard,
+            ):
+                return
+            try:
+                _ = await query.edit_message_media(
+                    media=InputMediaPhoto(media=file_id, caption=caption),
                     reply_markup=keyboard,
-                ):
-                    return
-                try:
-                    _ = await query.edit_message_media(
-                        media=InputMediaPhoto(media=file_id, caption=caption),
-                        reply_markup=keyboard,
-                    )
-                except Exception as e:
-                    logger.error(f"Inline chart edit failed: {e}")
-                    await self._notify(update, context, "❌ 更新图表失败")
-            else:
-                _ = await context.bot.send_photo(
-                    chat_id=query.message.chat.id if query.message is not None else query.from_user.id,
-                    message_thread_id=topic_id(update),
-                    photo=file_id,
-                    caption=caption,
-                    reply_markup=get_weather_keyboard(
-                        location, mode="chart", coords=weather_data.coords
-                    ),
                 )
+            except Exception as e:
+                logger.error(f"Inline chart edit failed: {e}")
+                await self._notify(update, context, "❌ 更新图表失败")
             return
 
-        img_bytes = await render_chart_bytes_async(weather_data, chart_type)
-        if not img_bytes:
-            await self._notify(update, context, "⚠️ 暂无图表数据")
-            return
+        img_bytes: bytes | None = None
+        if not file_id:
+            img_bytes = await render_chart_bytes_async(weather_data, chart_type)
+            if not img_bytes:
+                await self._notify(update, context, "⚠️ 暂无图表数据")
+                return
 
         if is_inline:
-            await self._notify(update, context, "⚠️ 这条消息里暂时无法生成图表，请私聊 Bot 发送「/chart 城市」查看。")
+            if chart_type == "card":
+                await self._notify(update, context, "⚠️ 这条消息里暂时无法生成天气卡片，请私聊 Bot 发送「/card 城市」查看。")
+            else:
+                await self._notify(update, context, "⚠️ 这条消息里暂时无法生成图表，请私聊 Bot 发送「/chart 城市」查看。")
             return
+
+        keyboard = get_weather_keyboard(location, mode="chart", coords=weather_data.coords)
+
+        def make_media() -> str | InputFile:
+            if file_id:
+                return file_id
+            assert img_bytes is not None
+            return InputFile(io.BytesIO(img_bytes), filename=f"{chart_type}.png")
+
+        if isinstance(query.message, Message) and query.message.photo:
+            try:
+                edited = await query.edit_message_media(
+                    media=InputMediaPhoto(media=make_media(), caption=caption),
+                    reply_markup=keyboard,
+                )
+                if not file_id and isinstance(edited, Message):
+                    await remember_chart_file_id(weather_data, chart_type, edited)
+                return
+            except Exception as e:
+                if "message is not modified" in str(e).lower():
+                    return
+                logger.debug(f"Edit photo message failed, falling back to send_photo: {e}")
 
         sent = await context.bot.send_photo(
             chat_id=query.message.chat.id if query.message is not None else query.from_user.id,
             message_thread_id=topic_id(update),
-            photo=InputFile(io.BytesIO(img_bytes), filename=f"{chart_type}.png"),
+            photo=make_media(),
             caption=caption,
-            reply_markup=get_weather_keyboard(location, mode="chart", coords=weather_data.coords),
+            reply_markup=keyboard,
         )
-        await remember_chart_file_id(weather_data, chart_type, sent)
+        if not file_id:
+            await remember_chart_file_id(weather_data, chart_type, sent)
 
     @staticmethod
     def _parse_view_parts(data_parts: list[str]) -> tuple[str, int, int]:

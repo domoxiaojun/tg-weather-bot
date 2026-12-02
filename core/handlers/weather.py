@@ -29,6 +29,7 @@ from core.handlers.common import (
 )
 from core.handlers.messages import send_photo, send_text, send_weather_view, topic_id
 from services.chart_cache import (
+    ChartType,
     PreparedChart,
     CHART_PROFILES,
     get_cached_chart_file_id,
@@ -214,31 +215,15 @@ class WeatherHandlers:
             parse_mode=ParseMode.HTML,
         )
 
-    async def chart(self, update: Update, context: BotContext):
+    async def _send_chart_for_location(
+        self,
+        update: Update,
+        context: BotContext,
+        location: str,
+        chart_type: ChartType,
+    ) -> None:
         if update.effective_chat is None:
             return
-        """/chart [城市] [daily|hourly|rain] -> 发送趋势图"""
-        args = context.args
-        if not args:
-            # Same convention as bare /tq: fall back to the last queried city.
-            last = last_location(context.chat_data)
-            if last and last.get("coords"):
-                args = [last["coords"]]
-            else:
-                _ = await send_text(
-                    update,
-                    context,
-                    "⚠️ 用法：/chart 城市 [daily|hourly|rain]\n\n"
-                    + "示例：\n"
-                    + "• <code>/chart 北京</code> - 逐小时温度图\n"
-                    + "• <code>/chart 上海 daily</code> - 逐日温度图\n"
-                    + "• <code>/chart 广州 rain</code> - 逐小时降水概率",
-                    parse_mode=ParseMode.HTML,
-                )
-                return
-
-        location, requested_chart_type = parse_chart_request(list(args))
-        chart_type = normalize_chart_type(requested_chart_type)
         fire_and_forget(
             context,
             context.bot.send_chat_action(
@@ -290,6 +275,59 @@ class WeatherHandlers:
         )
         if sent is not None:
             await remember_chart_file_id(data, chart_type, sent)
+
+    async def card(self, update: Update, context: BotContext):
+        """/card [城市] -> 生成 PNG 天气卡片"""
+        if update.effective_chat is None:
+            return
+        args = list(context.args) if context.args else []
+        if args:
+            location = join_location_args(args)
+        else:
+            last = last_location(context.chat_data)
+            if last and last.get("coords"):
+                location = last["coords"]
+            else:
+                _ = await send_text(
+                    update,
+                    context,
+                    "⚠️ 用法：/card [城市]\n\n"
+                    + "示例：\n"
+                    + "• <code>/card 北京</code> - 生成北京天气卡片\n"
+                    + "• 先查一次天气后可直接发 <code>/card</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+        await self._send_chart_for_location(update, context, location, "card")
+
+    async def chart(self, update: Update, context: BotContext):
+        if update.effective_chat is None:
+            return
+        """/chart [城市] [daily|hourly|rain|card] -> 发送趋势图或天气卡片"""
+        args = context.args
+        if not args:
+            # Same convention as bare /tq: fall back to the last queried city.
+            last = last_location(context.chat_data)
+            if last and last.get("coords"):
+                args = [last["coords"]]
+            else:
+                _ = await send_text(
+                    update,
+                    context,
+                    "⚠️ 用法：/chart 城市 [daily|hourly|rain|card]\n\n"
+                    + "示例：\n"
+                    + "• <code>/chart 北京</code> - 逐小时温度图\n"
+                    + "• <code>/chart 上海 daily</code> - 逐日温度图\n"
+                    + "• <code>/chart 广州 rain</code> - 逐小时降水概率\n"
+                    + "• <code>/chart 潮安 card</code> - 天气卡片",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+        location, requested_chart_type = parse_chart_request(list(args))
+        chart_type = normalize_chart_type(requested_chart_type)
+        await self._send_chart_for_location(update, context, location, chart_type)
 
     async def handle_weather_request(self, update: Update, context: BotContext):
         """Handle /tq and location weather requests."""
