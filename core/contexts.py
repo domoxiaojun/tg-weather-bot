@@ -24,4 +24,6 @@ BotApplication = Application[ExtBot[int], BotContext, Data, Data, Data, JobQueue
 
 
 def context_types() -> ContextTypes[BotContext, Data, Data, Data]:
-    return ContextTypes(context=BotContext, user_data=Data, chat_data=Data, bot_data=Data)
+    # Data is only safe as an annotation. PTB persistence calls
+    # isinstance(..., typ), and parameterized generics raise TypeError.
+    return ContextTypes(context=BotContext, user_data=dict, chat_data=dict, bot_data=dict)
