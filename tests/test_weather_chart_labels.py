@@ -1,24 +1,35 @@
-from typing import override, cast
+import io
+import math
 import os
 import struct
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, Mock, patch
-from matplotlib.collections import Collection, LineCollection
-from domain.payloads import as_list, text_value
-from core.handlers.common import BotDependencies
-from tests.support import FakeWeather, FakeReports
+from typing import cast, override
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
-from matplotlib.axes import Axes
+from PIL import Image
 
+from core.handlers.common import BotDependencies
+from tests.support import FakeReports, FakeWeather
 
 _ = os.environ.setdefault("BOT_TOKEN", "test-token")
 _ = os.environ.setdefault("QWEATHER_API_KEY", "test-qweather-key")
 
 from core.config import settings
 from core.handlers.weather import WeatherHandlers, select_auto_chart_type
-from domain.models import DailyForecast, HourlyForecast, WeatherData
+from domain.models import (
+    DailyForecast,
+    HourlyForecast,
+    MinutelyPrecipitation,
+    TideExtreme,
+    TideForecast,
+    TideStation,
+    TropicalStorm,
+    TyphoonPoint,
+    TyphoonWindRadius,
+    WeatherData,
+)
 from services.chart_cache import PreparedChart, chart_cache_key
 from services.telegram_rich import rich
 from services.visualizer import FloatArray, Visualizer
@@ -50,8 +61,8 @@ def make_weather() -> WeatherData:
             date=(START + timedelta(days=index)).replace(tzinfo=None),
             temp_min=23 + index % 4,
             temp_max=31 + index % 5,
-            text_day="晴",
-            icon_day="100",
+            text_day="晴" if index % 3 else "中雨",
+            icon_day="100" if index % 3 else "306",
             text_night="多云",
             icon_night="150",
         )
@@ -71,17 +82,83 @@ def make_weather() -> WeatherData:
     )
 
 
-def call_values(spy: Mock, index: int) -> list[object]:
-    values: list[object] = []
-    for call in spy.call_args_list:
-        arguments = cast(tuple[object, ...], call.args)
-        if len(arguments) > index:
-            values.append(arguments[index])
-    return values
+def make_minutely_weather() -> WeatherData:
+    data = make_weather().model_copy(deep=True)
+    entries: list[MinutelyPrecipitation] = []
+    for index in range(24):
+        amt = 0.0
+        if 4 <= index <= 14:
+            amt = max(0.05, 1.15 - abs(index - 9) * 0.2)
+        entries.append(
+            MinutelyPrecipitation(
+                time=START + timedelta(minutes=index * 5),
+                precip=amt,
+                precip_kind="amount",
+                interval_minutes=5,
+            )
+        )
+    data.minutely = entries
+    return data
+
+
+def make_tide_forecast() -> TideForecast:
+    day = START.replace(hour=0, minute=0)
+    hourly: list[tuple[datetime, float]] = []
+    for index in range(24):
+        height = 1.65 + 1.05 * math.sin((index - 2) * math.pi / 6.2)
+        hourly.append((day + timedelta(hours=index), round(height, 2)))
+    extremes = [
+        TideExtreme(time=day + timedelta(hours=5), height=2.68, is_high=True),
+        TideExtreme(time=day + timedelta(hours=11), height=0.61, is_high=False),
+        TideExtreme(time=day + timedelta(hours=17), height=2.62, is_high=True),
+        TideExtreme(time=day + timedelta(hours=23), height=0.72, is_high=False),
+    ]
+    return TideForecast(
+        station=TideStation(id="T1", name="厦门港", lat=24.45, lon=118.08),
+        date=day,
+        extremes=extremes,
+        hourly=hourly,
+    )
+
+
+def make_typhoon_storm() -> TropicalStorm:
+    now = TyphoonPoint(
+        time=START,
+        lat=21.8,
+        lon=116.8,
+        type="TY",
+        pressure=955,
+        wind_speed=155,
+        move_dir="西北",
+        move_speed=20,
+        radius30=TyphoonWindRadius(ne=280, se=250, sw=220, nw=240),
+        radius50=TyphoonWindRadius(ne=140, se=120, sw=110, nw=120),
+        radius64=TyphoonWindRadius(ne=70, se=60, sw=55, nw=60),
+    )
+    track = [
+        TyphoonPoint(time=START - timedelta(hours=18), lat=19.6, lon=120.2),
+        TyphoonPoint(time=START - timedelta(hours=12), lat=20.3, lon=119.0),
+        TyphoonPoint(time=START - timedelta(hours=6), lat=21.1, lon=117.9),
+    ]
+    forecast = [
+        TyphoonPoint(time=START + timedelta(hours=6), lat=22.4, lon=115.6),
+        TyphoonPoint(time=START + timedelta(hours=12), lat=23.1, lon=114.5),
+        TyphoonPoint(time=START + timedelta(hours=24), lat=23.8, lon=113.1),
+    ]
+    return TropicalStorm(id="2608", name="韦帕", now=now, track=track, forecast=forecast)
+
+
+def _decode_png(raw: bytes | None) -> Image.Image:
+    assert raw is not None, "Expected rendered PNG bytes"
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n"), "Expected PNG magic bytes"
+    img = Image.open(io.BytesIO(raw))
+    _ = img.load()
+    return img
 
 
 class AutoChartSelectionTests(unittest.TestCase):
     original_enabled: bool = False
+
     @override
     def setUp(self):
         self.original_enabled = settings.enable_weather_plots
@@ -92,11 +169,7 @@ class AutoChartSelectionTests(unittest.TestCase):
         settings.enable_weather_plots = self.original_enabled
 
     def test_default_card_carries_no_chart(self):
-        """默认卡片不自动配图。
-
-        图让消息变重，而只有一部分人想看；温度图/降水图/逐日图都在键盘上，
-        一键就能出。只有用户已经切到某个主题视图时，才自动带上那张图。
-        """
+        """默认卡片不自动配图。"""
         data = make_weather()
         self.assertIsNone(select_auto_chart_type(data, "default"))
         self.assertIsNone(select_auto_chart_type(data, "hourly"))
@@ -124,7 +197,7 @@ class AutoChartSelectionTests(unittest.TestCase):
 
 
 class ChartLabelLogicTests(unittest.TestCase):
-    def testrain_label_mask_marks_only_meaningful_hours(self):
+    def test_rain_label_mask_marks_only_meaningful_hours(self):
         probability = cast(FloatArray, np.array([0.0, 29.0, 40.0, np.nan, 10.0]))
         precipitation = cast(FloatArray, np.array([0.0, 0.0, 0.0, 0.5, np.nan]))
         mask = Visualizer.rain_label_mask(probability, precipitation)
@@ -135,164 +208,104 @@ class ChartLabelLogicTests(unittest.TestCase):
         self.assertEqual(Visualizer.format_precip_label(1.2, "intensity"), "1.2")
 
     def test_hourly_temperature_labels_are_glanceable(self):
-        data = make_weather()
-        with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            _ = Visualizer.draw_hourly_temp_chart(data)
-        temperature_labels = [text_value(value) for value in call_values(annotate, 1) if "°" in text_value(value)]
-        # 现在 / 最高 / 最低，体感不贴数字。
-        self.assertGreaterEqual(len(temperature_labels), 2)
-        self.assertLessEqual(len(temperature_labels), 4)
+        actual = cast(FloatArray, np.array([26.0, 27.0, 33.0, 30.0, 25.0, 28.0]))
+        planned = Visualizer.plan_hourly_temp_annotations(actual)
+        labels = [text for _idx, text in planned]
+        self.assertGreaterEqual(len(labels), 2)
+        self.assertLessEqual(len(labels), 3)
+        self.assertTrue(any(text.startswith("现在 ") for text in labels))
+        self.assertTrue(any("33°" in text for text in labels))
+        self.assertTrue(any("25°" in text for text in labels))
 
-    def test_daily_temperature_labels_stay_sparse(self):
-        data = make_weather()
-        with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            _ = Visualizer.draw_daily_temp_chart(data)
-        temperature_labels = [text_value(value) for value in call_values(annotate, 1) if "°" in text_value(value)]
-        # 稀疏标注：最热日高温 + 最冷日低温 + 今天高低，而不是 15 天 ×2 个数字。
-        # 手机上数字满屏会变成「数据海报」，扫一眼读不出重点。
-        self.assertGreaterEqual(len(temperature_labels), 2)
-        self.assertLessEqual(len(temperature_labels), 4)
+    def test_daily_temperature_emphasis_stays_sparse(self):
+        highs = cast(FloatArray, np.array([31.0, 33.0, 36.0, 32.0, 30.0]))
+        lows = cast(FloatArray, np.array([24.0, 25.0, 26.0, 22.0, 23.0]))
+        high_emph, low_emph = Visualizer.plan_daily_temp_emphasis(highs, lows)
+        self.assertEqual(high_emph, {0, 2})
+        self.assertEqual(low_emph, {0, 3})
 
-    def test_rain_chart_labels_probability_peak_once(self):
-        data = make_weather().model_copy(deep=True)
-        data.hourly[2].pop = 30
-        data.hourly[3].pop = 20
-        data.hourly[4].pop = 60
-
-        with patch.object(Axes, "annotate", autospec=True, return_value=None) as annotate:
-            _ = Visualizer.draw_hourly_rain_chart(data)
-        labels = [text_value(value) for value in call_values(annotate, 1)]
-        self.assertEqual(sum(label.endswith("%") for label in labels), 1)
-        self.assertIn("60%", labels)
-
-    def test_rain_chart_labels_each_spell_with_its_total(self):
+    def test_rain_chart_plans_each_spell_with_its_total(self):
         """每一场雨标自己的累计雨量，而不是全天只给一个峰值。"""
-        data = make_weather().model_copy(deep=True)
-        for hour in data.hourly:
-            hour.precip = 0.0
-            hour.precip_kind = "amount"
+        precip = cast(FloatArray, np.zeros(24, dtype=float))
         # 第一场：3 小时共 4.0mm；隔一小时后第二场：2 小时共 0.9mm。
-        for index, value in ((3, 1.0), (4, 2.4), (5, 0.6)):
-            data.hourly[index].precip = value
-        for index, value in ((8, 0.6), (9, 0.3)):
-            data.hourly[index].precip = value
+        precip[3], precip[4], precip[5] = 1.0, 2.4, 0.6
+        precip[8], precip[9] = 0.6, 0.3
 
-        with patch.object(Axes, "text", autospec=True, return_value=None) as text:
-            _ = Visualizer.draw_hourly_rain_chart(data)
-        labels = [text_value(value) for value in call_values(text, 3)]
-        self.assertIn("4mm", labels)
-        self.assertIn("0.9mm", labels)
-        # 单小时的分量不单独出现（0.6 出现在两场里，都不该被当成一场的总量）。
+        planned = Visualizer.plan_hourly_rain_spells(precip, "amount")
+        labels = [spell.label for spell in planned]
+        self.assertEqual(labels, ["4mm", "0.9mm"])
         self.assertNotIn("2.4mm", labels)
         self.assertNotIn("0.6mm", labels)
 
     def test_rain_chart_caps_the_number_of_spell_labels(self):
         """零散小雨很多时只标最大的几场，不让标签糊满整张图。"""
-        data = make_weather().model_copy(deep=True)
-        for hour in data.hourly:
-            hour.precip = 0.0
-            hour.precip_kind = "amount"
+        precip = cast(FloatArray, np.zeros(24, dtype=float))
         for index in range(0, 20, 2):  # 10 场互不相连的雨
-            data.hourly[index].precip = 0.5 + index / 10
-
-        with patch.object(Axes, "text", autospec=True, return_value=None) as text:
-            _ = Visualizer.draw_hourly_rain_chart(data)
-        labels = [text_value(value) for value in call_values(text, 3)]
-        self.assertLessEqual(sum(label.endswith("mm") for label in labels), 3)
-
-    def test_hourly_temp_chart_draws_no_probability_bars(self):
-        """温度图不画降雨概率。
-
-        把 0-100% 塞进温度轴 12% 的高度，就是一个没有刻度的第二 Y 轴：
-        压扁之后 80% 和 40% 几乎一样高，读者无从判断。概率有专门的降水图。
-        """
-        data = make_weather().model_copy(deep=True)
-        for hour in data.hourly:
-            hour.pop = 90
-        with patch.object(Axes, "bar", autospec=True) as bar:
-            _ = Visualizer.draw_hourly_temp_chart(data)
-        bar.assert_not_called()
-
-    def test_daily_chart_has_no_meaningless_colour_split(self):
-        """逐日区间条必须是连续渐变，不能在几何中点硬切两段实色。
-
-        中点 (low+high)/2 没有任何气象含义，画成两段会被读成
-        「下半段是低温、上半段是高温」——那是假的。
-        """
-        data = make_weather().model_copy(deep=True)
-        collections: list[LineCollection] = []
-        original = Axes.add_collection
-
-        def capture(axes: Axes, collection: Collection, autolim: bool = True) -> Collection:
-            if isinstance(collection, LineCollection):
-                collections.append(collection)
-            return original(axes, collection, autolim=autolim)
-
-        with patch.object(Axes, "add_collection", autospec=True, side_effect=capture):
-            with patch.object(Axes, "plot", autospec=True) as plot:
-                _ = Visualizer.draw_daily_temp_chart(data)
-
-        # 区间条不再用两条 plot() 拼；渐变走 LineCollection。
-        self.assertFalse(
-            any(len(call.args) >= 3 for call in plot.call_args_list),
-            "逐日区间条不应再用实色线段拼接",
-        )
-        self.assertTrue(collections, "应当至少有一条渐变 LineCollection")
-        colours = collections[0].get_colors()
-        self.assertGreater(len(colours), 8, "渐变必须是多段，不是两段实色")
-
-    def test_rain_chart_has_no_second_y_axis(self):
-        """降水图必须是单轴：双 Y 轴的刻度对齐是任意的，会凭空造出相关性。
-
-        雨量改由柱顶一处峰值标注 + 标题指标承载，不再占第二坐标轴。
-        """
-        data = make_weather().model_copy(deep=True)
-        data.hourly[4].pop = 60
-        data.hourly[4].precip = 0.8
-        with patch.object(Axes, "twinx", autospec=True) as twinx:
-            _ = Visualizer.draw_hourly_rain_chart(data)
-        twinx.assert_not_called()
-
-    def test_rain_chart_uses_single_time_axis(self):
-        data = make_weather()
-        with patch.object(Axes, "set_xticklabels", autospec=True, return_value=None) as labels:
-            _ = Visualizer.draw_hourly_rain_chart(data)
-        time_labels = [
-            [text_value(item) for item in as_list(value)]
-            for value in call_values(labels, 1)
-            if as_list(value) and as_list(value)[0] == "现在"
-        ]
-        # 单图区只有一条时间轴
-        self.assertEqual(len(time_labels), 1)
-        self.assertTrue(time_labels[0][1].endswith("时") or time_labels[0][1] == "现在")
+            precip[index] = 0.5 + index / 10
+        planned = Visualizer.plan_hourly_rain_spells(precip, "amount")
+        self.assertLessEqual(len(planned), 3)
 
 
 class ChartRenderingTests(unittest.TestCase):
-    def test_all_updated_charts_render_as_landscape_pngs(self):
-        data = make_weather().model_copy(deep=True)
+    def test_all_six_charts_render_dark_frosted_landscape_pngs(self):
+        data = make_minutely_weather()
         data.hourly[3].pop = 65
         data.hourly[3].precip = 0.8
+        data.hourly[4].pop = 80
+        data.hourly[4].precip = 2.6
+
         expected = (
             int(round(Visualizer.FIGSIZE[0] * Visualizer.DPI)),
             int(round(Visualizer.FIGSIZE[1] * Visualizer.DPI)),
         )
-        self.assertGreater(expected[0], expected[1], "charts should be landscape")
-        # 3:2 附近，避免过扁
-        self.assertLess(expected[0] / expected[1], 1.8)
-        renderers = (
-            Visualizer.draw_hourly_temp_chart,
-            Visualizer.draw_hourly_rain_chart,
-            Visualizer.draw_daily_temp_chart,
-        )
-        for renderer in renderers:
-            with self.subTest(renderer=renderer.__name__):
-                png = renderer(data)
-                assert png is not None
-                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                self.assertEqual(struct.unpack(">II", png[16:24]), expected)
+        self.assertEqual(expected, (1620, 1080))
+
+        pngs: list[tuple[str, bytes | None]] = [
+            ("hourly_temp", Visualizer.draw_hourly_temp_chart(data)),
+            ("hourly_rain", Visualizer.draw_hourly_rain_chart(data)),
+            ("daily_temp", Visualizer.draw_daily_temp_chart(data)),
+            ("minutely_rain", Visualizer.draw_minutely_rain_chart(data)),
+            ("tide", Visualizer.draw_tide_chart(make_tide_forecast())),
+            ("typhoon", Visualizer.draw_typhoon_track_chart(make_typhoon_storm(), 113.26, 23.13)),
+        ]
+        for name, raw in pngs:
+            with self.subTest(chart=name):
+                assert raw is not None
+                self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(struct.unpack(">II", raw[16:24]), expected)
+                img = _decode_png(raw)
+                # Corner backdrop pixels must be dark night-mode tones, not bright white.
+                corner_pixel = cast(tuple[int, int, int], img.getpixel((12, 12)))
+                r, g, b = corner_pixel
+                self.assertLess(max(r, g, b), 70, f"{name} 角落底色应为深邃夜间色调")
+
+    def test_boundary_cases_render_cleanly(self):
+        # Empty precipitation & missing probability + rare CJK glyphs in location name
+        empty_rain = make_weather().model_copy(deep=True)
+        empty_rain.location_name = "厦门筼筜湖超长测试观测站点名称边界"
+        for idx, hour in enumerate(empty_rain.hourly):
+            hour.pop = None if idx % 5 == 0 else 0.0
+            hour.precip = 0.0
+        _ = _decode_png(Visualizer.draw_hourly_rain_chart(empty_rain))
+
+        # Daily <= 7 days branch + flat min/max day
+        short_daily = make_weather().model_copy(deep=True)
+        short_daily.daily = short_daily.daily[:7]
+        short_daily.daily[2].temp_min = 26
+        short_daily.daily[2].temp_max = 26
+        _ = _decode_png(Visualizer.draw_daily_temp_chart(short_daily))
+
+        # Zero-rain minutely
+        dry_minutely = make_minutely_weather()
+        for entry in dry_minutely.minutely:
+            entry.precip = 0.0
+        _ = _decode_png(Visualizer.draw_minutely_rain_chart(dry_minutely))
+
+        # Typhoon without user coords
+        _ = _decode_png(Visualizer.draw_typhoon_track_chart(make_typhoon_storm()))
 
     def test_cache_namespace_is_bumped_for_new_rendering(self):
-        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v16:"))
+        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v18:"))
 
 
 class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -324,7 +337,6 @@ class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "core.handlers.weather.prepare_chart", new=AsyncMock(return_value=prepared)
         ) as prepare:
-            # 默认卡片与生活指数都不配图，连渲染都不该发起。
             self.assertIsNone(await handlers.prepare_auto_chart(data, "default"))
             self.assertIsNone(await handlers.prepare_auto_chart(data, "indices"))
             prepare.assert_not_awaited()

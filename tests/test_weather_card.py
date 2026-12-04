@@ -100,6 +100,9 @@ class WeatherCardTests(unittest.TestCase):
         self.assertEqual(img.width, 1000)
         self.assertGreater(img.height, 900)
         self.assertLess(img.height, 2000)
+        # Edge backdrop pixel must be dark night-mode tone, not sunlit light canvas.
+        corner_px = cast(tuple[int, int, int], img.getpixel((10, 10)))
+        self.assertLess(max(corner_px), 75)
 
     def test_render_minimal_card_without_optional_fields(self) -> None:
         stamp = datetime(2026, 8, 25, 10, 46)
@@ -190,7 +193,7 @@ class WeatherCardTests(unittest.TestCase):
         _ = _decode_png(rendered)
 
         key_before = chart_cache_key(weather, "card")
-        self.assertTrue(key_before.startswith("chart:v17:"))
+        self.assertTrue(key_before.startswith("chart:v18:"))
         weather.now_temp += 2
         self.assertNotEqual(key_before, chart_cache_key(weather, "card"))
 

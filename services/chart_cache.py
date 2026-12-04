@@ -90,7 +90,7 @@ def get_chart_caption(weather_data: WeatherData, chart_type: str) -> str:
 
 def render_chart_bytes(
     weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
-) -> bytes | None:
+) -> (bytes) | None:
     normalized = normalize_chart_type(chart_type)
     if normalized == "rain":
         return Visualizer.draw_hourly_rain_chart(weather_data)
@@ -105,7 +105,7 @@ def render_chart_bytes(
 
 async def render_chart_bytes_async(
     weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
-) -> bytes | None:
+) -> (bytes) | None:
     return await run_chart_render(render_chart_bytes, weather_data, chart_type, as_of=as_of)
 
 
@@ -207,8 +207,7 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()[:16]
-    version = "v17" if normalized == "card" else "v16"
-    return f"chart:{version}:{weather_data.coords}:{normalized}:{fingerprint}"
+    return f"chart:v18:{weather_data.coords}:{normalized}:{fingerprint}"
 
 
 async def remember_chart_file_id(
@@ -239,7 +238,7 @@ async def remember_chart_file_id(
 
 async def get_cached_chart_file_id(
     weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
-) -> str | None:
+) -> (str) | None:
     cached = await cache.get(chart_cache_key(weather_data, chart_type, as_of=as_of))
     if cached == _CHART_FAILURE_SENTINEL:
         return None
@@ -248,7 +247,7 @@ async def get_cached_chart_file_id(
 
 async def get_or_create_chart_file_id(
     bot: Bot, weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
-) -> str | None:
+) -> (str) | None:
     if as_of is None and normalize_chart_type(chart_type) == "card":
         as_of = datetime.now(timezone.utc)
     cached = await get_cached_chart_file_id(weather_data, chart_type, as_of=as_of)
