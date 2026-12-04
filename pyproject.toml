@@ -8,27 +8,30 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "python-telegram-bot[all]==22.8",
-    "pydantic==2.13.4",
-    "pydantic-settings==2.14.2",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.16.2",
     "httpx[http2,brotli]==0.28.1",
-    "matplotlib==3.11.1",
-    "pillow==12.3.0",
-    "redis==8.0.1",
-    "loguru==0.7.3",
-    "cryptography==49.0.0",
-    "python-dotenv==1.2.2",
-    "numpy==2.5.1",
-    "scipy==1.18.0",
-    "openai==2.48.0",
-    "uvloop==0.22.1 ; sys_platform != 'win32'",
+    "matplotlib==3.11.2",
+    "pillow==13.0.0",
+    "redis==8.1.0",
+    "loguru==0.8.0",
+    "cryptography==50.0.2",
+    "python-dotenv==1.2.4",
+    "numpy==2.5.4",
+    "scipy==1.18.1",
+    "openai==3.49.0",
+    "uvloop==0.23.0 ; sys_platform != 'win32'",
+    "mcp==2.3.0",
+    "uvicorn==0.55.0",
+    "starlette==1.10.0",
 ]
 
 [project.optional-dependencies]
-assets = ["cairosvg==2.9.0"]
+assets = ["cairosvg==2.9.1"]
 
 [dependency-groups]
 dev = [
-    "ruff==0.16.0",
+    "ruff==0.17.4",
     "basedpyright==1.40.2",
 ]
 

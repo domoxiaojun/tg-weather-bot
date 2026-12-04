@@ -132,6 +132,26 @@ class Settings(BaseSettings):
     weather_api_timeout_seconds: float = Field(default=45.0, description="Maximum wall-clock time for one internal weather API request")
     weather_api_max_concurrency: int = Field(default=4, description="Maximum concurrent internal weather API requests")
     
+    weather_mcp_enabled: bool = False
+    weather_mcp_host: str = "127.0.0.1"
+    weather_mcp_port: int = Field(default=8081, ge=1, le=65535)
+    weather_mcp_public_origin: str = ""
+    weather_mcp_tokens_file: str = ""
+    weather_mcp_max_content_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+
+    @model_validator(mode="after")
+    def validate_public_mcp(self):
+        if self.weather_mcp_enabled:
+            origin = urlsplit(self.weather_mcp_public_origin)
+            if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+                    or origin.password is not None or origin.path or origin.query or origin.fragment
+                    or "*" in origin.netloc or any(c.isspace() for c in origin.netloc)):
+                raise ValueError("WEATHER_MCP_PUBLIC_ORIGIN must be an HTTPS origin without a path")
+            _ = origin.port  # Reject malformed or out-of-range ports during startup.
+            if not self.weather_mcp_tokens_file.strip():
+                raise ValueError("WEATHER_MCP_TOKENS_FILE is required when MCP is enabled")
+        return self
+
     # Logging
     log_level: str = Field(default="INFO", description="Logging Level")
     

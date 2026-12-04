@@ -1,7 +1,7 @@
 from core.handlers.common import parse_weather_request
 from adapters.qweather import profile_for_view
 from core.contexts import BotContext
-from typing import final, TypedDict
+from typing import cast, final, TypedDict
 from collections.abc import Sequence
 import asyncio
 import re
@@ -12,6 +12,7 @@ from telegram import InlineKeyboardMarkup, InlineQueryResultArticle, InputTextMe
 from telegram.constants import ParseMode
 
 from core.handlers.common import BotDependencies, parse_location_and_view
+from domain.payloads import as_object, as_list
 from core.handlers.special_queries import (
     extract_special_query,
     resolve_tide,
@@ -20,6 +21,25 @@ from core.handlers.special_queries import (
 from services.telegram_rich import RichBlock, input_rich_message_content, rich
 from utils.formatter import format_weather_response, get_weather_keyboard
 from utils.rich_formatter import build_weather_blocks
+
+
+def _quoted_rich_text(value: object, depth: int = 0) -> str:
+    """Read text only from 10.4 quote nodes; never treat IDs/URLs as a city."""
+    if depth > 12:
+        return ""
+    if isinstance(value, str):
+        return value[:81]
+    if isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        length = 0
+        for item in as_list(cast(object, value)):
+            part = _quoted_rich_text(item, depth + 1)
+            parts.append(part)
+            length += len(part)
+            if length > 80:
+                break
+        return "".join(parts)[:81]
+    return _quoted_rich_text(as_object(value).get("text", ""), depth + 1)
 
 
 def extract_guest_request(message: Message, bot_username: str | None) -> str:
@@ -33,6 +53,16 @@ def extract_guest_request(message: Message, bot_username: str | None) -> str:
         text = text[3:].strip()
     if text:
         return text
+
+    # In 10.4, quotes selected from Rich messages can have an empty .text.
+    # PTB keeps the newer rich_texts field in api_kwargs until it is typed.
+    if message.quote is not None:
+        quote = message.quote
+        rich_texts = cast(object, quote.api_kwargs.get("rich_texts"))
+        quoted = ("\n".join(_quoted_rich_text(item) for item in as_list(rich_texts)[:81])
+                  if rich_texts else quote.text).strip()
+        if quoted:
+            return quoted if len(quoted) <= 80 else ""
 
     # Mentioning the bot while replying to "珠海 明天" is a natural Guest
     # Mode interaction. Telegram supplies only that replied message, not chat

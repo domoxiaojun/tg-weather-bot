@@ -61,18 +61,19 @@ basedpyright 固定为 1.40.2、`recommended` 强度，覆盖业务代码、脚�
 ## 🤖 LLM Configuration
 
 - Select provider with `LLM_PROVIDER=openai` or `LLM_PROVIDER=gemini`.
-- OpenAI uses the official Python SDK `2.48.0` and defaults to `gpt-5.6-sol` through the Responses API.
-- Gemini model is configured with `GEMINI_MODEL`.
+- OpenAI uses the official Python SDK `3.49.0` (HTTPX2 transport) and defaults to `gpt-5.6-sol` through the Responses API. Telegram and weather APIs continue to use HTTPX 0.28.
+- Gemini uses the native `generateContent` / `streamGenerateContent` protocol. Configure `GEMINI_API_KEY`, `GEMINI_MODEL` and optionally `GEMINI_API_BASE` (host or a base ending in `/v1beta` or `/v1`; gateway path prefixes are preserved). API keys use the `x-goog-api-key` header, and system instructions are sent separately from weather data.
+- For Gemini 4 Argon, set `GEMINI_MODEL=gemini-4-argon`. Both streaming and non-streaming report paths are covered by protocol tests. The project uses direct HTTP, so there is no installed Google SDK to upgrade; model access still depends on your account or gateway. The fallback model remains `gemini-2.5-flash` unless explicitly configured.
 - `LLM_MODEL` is still supported as a legacy fallback when provider-specific model values are not set.
 - For GPT-5.6, tune reasoning with `OPENAI_REASONING_EFFORT=none|low|medium|high|xhigh|max` and output length tendency with `OPENAI_VERBOSITY=low|medium|high`; the migration baseline remains `medium`.
 - OpenAI defaults to `OPENAI_API_MODE=responses`; set `OPENAI_API_MODE=chat_completions` only for compatible proxies or legacy flows.
 - AI weather report style can be overridden with `LLM_WEATHER_REPORT_PROMPT` or `LLM_WEATHER_REPORT_PROMPT_FILE`; the built-in prompt already asks the LLM to use Telegram HTML, emoji headers, and blank-line sectioning.
-- AI reports stream by default: the bot progressively edits the Telegram message while GPT generates (`LLM_STREAMING=true`). Gemini falls back to single-shot output.
+- AI reports stream by default for both OpenAI and Gemini (`LLM_STREAMING=true`). Set it to `false` for single-shot output; Gemini streams must finish with `STOP` before their body can be cached, and thought parts are excluded.
 - Reports are cached for `LLM_REPORT_CACHE_TTL_SECONDS` (default 4h, 0 disables). Cache identity includes the location's local date, warning revisions/content, provider, model, prompt and generation settings. Same-key concurrent callers share one generation while receiving independent progress updates.
 - Only a completed response with nonempty cleaned body is successful. Empty, failed, timed-out or incomplete output is never cached; canceling one caller or failing its progress delivery does not interrupt other callers.
 - If AI reports feel slow, lower `OPENAI_REASONING_EFFORT`, set `OPENAI_VERBOSITY=low`, and set `OPENAI_MAX_OUTPUT_TOKENS`; `LLM_REPORT_TIMEOUT_SECONDS` (default 60s) controls when the bot gives up. Gemini HTTP timeout is configured with `GEMINI_TIMEOUT_SECONDS`.
 
-## Rich Messages (Bot API 10.1–10.3)
+## Rich Messages (Bot API 10.1–10.4)
 
 Rich output is **enabled by default** (`ENABLE_RICH_MESSAGES=true`) through a thin wrapper over PTB's public `Bot.do_api_request` escape hatch — `python-telegram-bot 22.8` is typed only through Bot API 10.0, so the newer methods are called directly while every surface keeps its MarkdownV2/HTML fallback.
 
@@ -82,12 +83,15 @@ Rich output is **enabled by default** (`ENABLE_RICH_MESSAGES=true`) through a th
 - **One-message `/tq` charts**: the automatically selected chart is embedded as a Rich `photo` block, including first-time multipart uploads; refresh and view switches edit the same message.
 - **Native streaming** for AI reports in private chats via `sendRichMessageDraft` (an animated 30-second preview using the `thinking` block), finalized with `sendRichMessage`; groups and inline messages use throttled rich edits instead.
 - **Rich Inline Mode results** via `InputRichMessageContent`, including weather tables, the help card, life indices and the AI-report placeholder.
+- **Inline AI report buttons** edit the shared weather message directly. Selection feedback and manual generation share the same workflow; repeated concurrent clicks are ignored, and failures provide a retry button.
+- **10.4 callback-only notices**: inline errors and subscription instructions can be shown only to the clicker, without a chat ID. Unsupported servers fall back to callback alerts.
+- **10.4 Rich quotes**: Guest Mode accepts a short city query selected from a Rich message; explicit text after the bot mention takes priority.
 - **Guest Mode** (`ENABLE_GUEST_MODE=true`): mention the bot in a chat it has not joined and it replies once with the same rich weather card via `answerGuestQuery`.
 - **Rain alerts stay Rich even with charts**: cached charts embed as a `photo` block; a first-time upload is sent as a visual lead followed by the full Rich alert card.
 - **Ephemeral messages** (`ENABLE_EPHEMERAL_MESSAGES=true`): in groups, subscription management replies are visible only to the requesting user, and those commands are registered with `is_ephemeral`.
 - Unsupported servers/proxies are detected once (`EndPointNotFound`) and the capability is disabled for the process — functionality degrades, nothing breaks.
 
-See [the local Bot API 10.0–10.3 integration record](docs/telegram-bot-api-update-2026-07.md) for the verified wire format, PTB 22.8 transport audit, Inline/Guest implementation and deliberate ephemeral boundary.
+See [the Bot API 10.4 and SDK upgrade record](docs/telegram-bot-api-104-2026-11.md) for current adaptation decisions and [the historical 10.0–10.3 record](docs/telegram-bot-api-update-2026-07.md) for earlier wire-format work.
 
 ## 🐳 Docker Compose（本地构建）
 
@@ -197,7 +201,7 @@ QWEATHER_JWT_SUB=<Project ID>
 ## ⚙️ BotFather Checklist
 
 - **Inline mode**: enable via `/setinline`.
-- **Inline feedback**: set `/setinlinefeedback` to **Enabled (100%)** — the inline AI report relies on `chosen_inline_result` to replace its placeholder message; without feedback the placeholder never updates.
+- **Inline feedback**: set `/setinlinefeedback` to **Enabled (100%)** for automatic AI generation after selecting a report. Without feedback, press **生成日报** on the sent placeholder; the **AI日报** button on a weather card also works directly.
 - **Guest Mode**: open the BotFather MiniApp → Bot Settings → **Guest Mode** and enable it. Code startup logs whether Telegram reports `supports_guest_queries=true`.
 
 ## 📄 License
@@ -210,10 +214,12 @@ You may use, modify, and distribute the code (including for commercial self-host
 
 - [天气 API 本地文档索引与双源策略](docs/weather-api-index.md)
 - [外部聊天 Agent 天气调用使用指南](docs/external-weather-api-guide.md)
+- [公网天气 MCP 接入与使用说明（HTTPS + Bearer Token）](docs/mcp-agent-guide.md)
 - [项目命令、API 调用与成本路由](docs/commands-api-mapping.md)
 - [彩云天气当前套餐 API 整理](docs/caiyun-api-reference-2026-07.md)
 - [和风天气完整 API 整理](docs/qweather-api-reference-2026-07.md)
 - [和风天气 2026-07 更新核对](docs/qweather-api-update-2026-07.md)
 - [和风图标 → Telegram 自定义 Emoji](docs/weather-custom-emoji.md)（映射：`resources/weather_custom_emoji.json`，Docker `./data` 卷可覆盖）
 - [Telegram Bot API 10.0–10.3 与 PTB 兼容性核对](docs/telegram-bot-api-update-2026-07.md)
+- [Telegram Bot API 10.4、SDK 升级与 Gemini 原生流式](docs/telegram-bot-api-104-2026-11.md)
 - [OpenAI SDK 2.48 与 GPT-5.6 Sol 迁移记录](docs/openai-gpt-5p6-upgrade-2026-07.md)

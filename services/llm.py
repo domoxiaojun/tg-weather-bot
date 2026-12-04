@@ -117,7 +117,7 @@ class OpenAIProvider(LLMProvider):
         self.client = openai.AsyncClient(
             api_key=api_key,
             base_url=base_url,
-            timeout=httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds)),
+            timeout=openai.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds)),
         )
         self.model = model
         self.api_mode = api_mode
@@ -299,37 +299,76 @@ class OpenAIProvider(LLMProvider):
 class GeminiProvider(LLMProvider):
     def __init__(self, api_key: str, base_url: (str) | None = None, model: str = "gemini-2.5-flash"):
         self.api_key = api_key
-        # Ensure base_url is set, defaulting to Google's official if None
-        self.base_url = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-        self.model = model
+        self.base_url = (base_url or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+        if self.base_url.rsplit("/", 1)[-1] not in {"v1", "v1beta", "v1alpha"}:
+            self.base_url += "/v1beta"
+        self.model = model.removeprefix("models/")
         self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.gemini_timeout_seconds, connect=10.0)
+            timeout=httpx.Timeout(settings.gemini_timeout_seconds, connect=min(10.0, settings.gemini_timeout_seconds))
         )
 
     @override
     def cache_identity(self) -> ObjectMap:
-        return {**super().cache_identity(), "base_url": self.base_url}
+        return {**super().cache_identity(), "base_url": self.base_url, "api_mode": "generate_content"}
 
     @override
     async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
-        url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
-        payload = self._build_payload(system_prompt, user_prompt)
-        params = {"key": self.api_key}
-        headers = {"Content-Type": "application/json"}
+        response = await self.client.post(
+            f"{self.base_url}/models/{self.model}:generateContent",
+            json=self._build_payload(system_prompt, user_prompt),
+            headers={"x-goog-api-key": self.api_key},
+        )
+        self._check_response(response)
+        return self._extract_text(as_object(decode_json(response.content)))
 
-        try:
-            response = await self.client.post(url, json=payload, params=params, headers=headers)
-            if response.status_code != 200:
-                logger.error(f"Gemini API Error {response.status_code}: {response.text}")
-                raise Exception(f"HTTP {response.status_code} - {response.text[:100]}")
-            
-            data = as_object(decode_json(response.content))
-            return self._extract_text(data)
-        except Exception as e:
-            # 改进错误日志：显示异常类型和详细信息
-            error_msg = f"{type(e).__name__}: {str(e)}" if str(e) else type(e).__name__
-            logger.error(f"Gemini Request Failed: {error_msg}")
-            raise
+    @override
+    async def generate_report_stream(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
+        completed = False
+        async with self.client.stream(
+            "POST", f"{self.base_url}/models/{self.model}:streamGenerateContent",
+            params={"alt": "sse"},
+            headers={"x-goog-api-key": self.api_key},
+            json=self._build_payload(system_prompt, user_prompt),
+        ) as response:
+            self._check_response(response)
+            async for data in self._stream_events(response):
+                candidate = self._candidate(data)
+                if not candidate:
+                    continue  # Usage-only events do not change the completion state.
+                reason = candidate.get("finishReason")
+                if reason and reason != "STOP":
+                    raise ReportGenerationError("report_incomplete")
+                delta = self._candidate_text(candidate)
+                if completed and delta:
+                    raise ReportGenerationError("report_incomplete")
+                if delta:
+                    yield delta
+                if reason == "STOP":
+                    completed = True
+        if not completed:
+            raise ReportGenerationError("report_incomplete")
+
+    @staticmethod
+    def _check_response(response: httpx.Response) -> None:
+        if response.status_code != 200:
+            # Provider error bodies can echo credentials or request contents.
+            logger.error("Gemini API HTTP {}", response.status_code)
+            raise ReportGenerationError("report_failed")
+
+    @staticmethod
+    async def _stream_events(response: httpx.Response) -> AsyncGenerator[ObjectMap, None]:
+        lines: list[str] = []
+        async for line in response.aiter_lines():
+            if line.startswith("data:"):
+                lines.append(line[5:].removeprefix(" "))
+            elif not line and lines:
+                payload = "\n".join(lines)
+                lines.clear()
+                if payload.strip() != "[DONE]":
+                    yield as_object(decode_json(payload))
+        # A partial SSE event at EOF is not a completion signal.
+        if lines:
+            raise ReportGenerationError("report_incomplete")
 
     @override
     async def aclose(self) -> None:
@@ -339,19 +378,32 @@ class GeminiProvider(LLMProvider):
 
     def _build_payload(self, system_prompt: str, user_prompt: str) -> ObjectMap:
         return {
-            "contents": [{
-                "parts": [{"text": f"{system_prompt}\n\nUser Data:\n{user_prompt}"}]
-            }]
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         }
 
+    @staticmethod
+    def _candidate(data: ObjectMap) -> ObjectMap:
+        if "error" in data:
+            raise ReportGenerationError("report_failed")
+        if as_object(data.get("promptFeedback")).get("blockReason"):
+            raise ReportGenerationError("report_incomplete")
+        for candidate in as_objects(data.get("candidates")):
+            if candidate.get("index", 0) == 0:
+                return candidate
+        return {}
+
+    @staticmethod
+    def _candidate_text(candidate: ObjectMap) -> str:
+        return "".join(text for part in as_objects(as_object(candidate.get("content")).get("parts"))
+                       if not part.get("thought") and isinstance(text := part.get("text"), str))
+
     def _extract_text(self, data: ObjectMap) -> str:
+        candidate = self._candidate(data)
         if "candidates" in data:
-            candidates = as_objects(data["candidates"])
-            if not candidates or candidates[0].get("finishReason") != "STOP":
+            if not candidate or candidate.get("finishReason") != "STOP":
                 raise ReportGenerationError("report_incomplete")
-            return "".join(text_value(part.get("text")) for part in
-                           as_objects(as_object(candidates[0].get("content")).get("parts"))
-                           if not part.get("thought"))
+            return self._candidate_text(candidate)
         if "choices" in data:
             choices = as_objects(data["choices"])
             if not choices or choices[0].get("finish_reason") != "stop":

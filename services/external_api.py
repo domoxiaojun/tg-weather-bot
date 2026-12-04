@@ -7,6 +7,8 @@ services, so provider/LLM caches and shutdown lifecycle remain consistent.
 
 from __future__ import annotations
 from typing import final, Protocol, cast
+from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
 from collections.abc import Awaitable, Callable
 from adapters.qweather import WeatherProfile
 from domain.models import WeatherData
@@ -41,6 +43,22 @@ class ReportGenerator(Protocol):
     @property
     def provider(self) -> object | None: ...
     async def generate_weather_report_result(self, data: WeatherData, on_progress: Callable[[str], Awaitable[None]] | None = None) -> WeatherReportResult: ...
+
+
+def parse_weather_query(city: str | None, location: str | None, include: str = "") -> tuple[str, set[str]]:
+    name = (city or location or "").strip()
+    if not name:
+        raise ValueError("missing_city")
+    if len(name) > 100:
+        raise ValueError("city_too_long")
+    parts = {part.strip().lower() for part in include.split(",") if part.strip()}
+    if parts - {"report", "image"}:
+        raise ValueError("invalid_include")
+    return name, parts
+
+
+class QueryCapacityError(Exception):
+    """All shared HTTP/MCP query slots are busy."""
 
 
 @final
@@ -191,8 +209,8 @@ class ExternalWeatherApi:
 
         parsed = urlsplit(target)
         if parsed.path == "/healthz":
-            healthy, status = check_health(self.health.path) if self.health is not None else (True, "ok")
-            await self._write(writer, self._json_response(200 if healthy else 503, {"ok": healthy, "service": "weather-api", "status": status}))
+            status, health = self.health_payload()
+            await self._write(writer, self._json_response(status, health))
             return
         if not self.authorized(headers):
             await self._write(writer, self._json_response(401, {"ok": False, "error": "unauthorized"}))
@@ -204,34 +222,40 @@ class ExternalWeatherApi:
             return
 
         query = parse_qs(parsed.query, keep_blank_values=True)
-        location = (query.get("city") or query.get("location") or [""])[0].strip()
-        if not location:
-            await self._write(writer, self._json_response(400, {"ok": False, "error": "missing_city"}))
-            return
-        if len(location) > 100:
-            await self._write(writer, self._json_response(400, {"ok": False, "error": "city_too_long"}))
-            return
-
-        include = {item.strip().lower() for item in (query.get("include") or [""])[0].split(",") if item.strip()}
-        invalid_include = include - {"report", "image"}
-        if invalid_include:
-            await self._write(writer, self._json_response(400, {"ok": False, "error": "invalid_include"}))
+        try:
+            location, include = parse_weather_query(
+                (query.get("city") or [None])[0], (query.get("location") or [None])[0],
+                (query.get("include") or [""])[0],
+            )
+        except ValueError as error:
+            await self._write(writer, self._json_response(400, {"ok": False, "error": str(error)}))
             return
         if parsed.path == "/v1/weather/report":
             include = {"report"}
 
         try:
-            _ = await asyncio.wait_for(self._semaphore.acquire(), timeout=CONCURRENCY_ACQUIRE_TIMEOUT)
-        except asyncio.TimeoutError:
+            async with self.query_slot():
+                if parsed.path == "/v1/weather/card.png":
+                    status, body, content_type = await self.card_image(location)
+                    await self._write(writer, self._response(status, body, content_type))
+                    return
+                status, payload = await self.weather_payload(location, include)
+                await self._write(writer, self._json_response(status, payload))
+        except QueryCapacityError:
             await self._write(writer, self._json_response(429, {"ok": False, "error": "too_many_requests"}))
-            return
+
+    def health_payload(self) -> tuple[int, ObjectMap]:
+        healthy, status = check_health(self.health.path) if self.health is not None else (True, "ok")
+        return (200 if healthy else 503), {"ok": healthy, "service": "weather-api", "status": status}
+
+    @asynccontextmanager
+    async def query_slot(self) -> AsyncGenerator[None]:
         try:
-            if parsed.path == "/v1/weather/card.png":
-                status, body, content_type = await self._card_image(location)
-                await self._write(writer, self._response(status, body, content_type))
-                return
-            status, payload = await self.weather_payload(location, include)
-            await self._write(writer, self._json_response(status, payload))
+            _ = await asyncio.wait_for(self._semaphore.acquire(), timeout=CONCURRENCY_ACQUIRE_TIMEOUT)
+        except TimeoutError as error:
+            raise QueryCapacityError from error
+        try:
+            yield
         finally:
             self._semaphore.release()
 
@@ -310,7 +334,7 @@ class ExternalWeatherApi:
                     payload["report"] = {"available": False, "error": "report_failed", "text": None}
         return 200, payload
 
-    async def _card_image(self, location: str) -> tuple[int, bytes, str]:
+    async def card_image(self, location: str) -> tuple[int, bytes, str]:
         try:
             data = await self._fetch(location, profile="card")
         except asyncio.TimeoutError:

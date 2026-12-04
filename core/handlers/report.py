@@ -5,16 +5,17 @@ from domain.models import WeatherData
 from core.handlers.common import last_location
 import re
 import time
-from html import escape
+from html import escape, unescape
 
 from loguru import logger
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType, ParseMode
 
 from core.config import settings
 from core.handlers.common import BotDependencies, fire_and_forget, join_location_args
 from core.handlers.messages import send_text
 from services.telegram_rich import FEATURE_DRAFT, FEATURE_SEND, next_draft_id, rich, thinking
+from utils.formatter import callback_location_token
 from utils.rich_formatter import build_report_blocks
 
 
@@ -31,6 +32,7 @@ def plain_stream_preview(text: str) -> str:
 class ReportHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
+        self._inline_in_progress: set[str] = set()
 
     def _make_stream_editor(self, edit_func: Callable[[str], Awaitable[object]], title: str, min_interval: float = 2.0) -> Callable[[str], Awaitable[None]]:
         """Build a throttled on_progress callback that live-edits one message.
@@ -266,20 +268,36 @@ class ReportHandlers:
             logger.error("No inline_message_id found to edit.")
             return
 
+        await self.send_inline_report(context, location, inline_message_id)
+
+    async def send_inline_report(self, context: BotContext, location: str, inline_message_id: str) -> None:
+        """Edit the shared inline message for either selection or button callbacks."""
+        if inline_message_id in self._inline_in_progress:
+            return
+        self._inline_in_progress.add(inline_message_id)
+        token = callback_location_token(location)
+        weather_button = InlineKeyboardButton("🌤 普通天气", callback_data=f"tq|{token}|default|0|0")
+        retry_keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 重试日报", callback_data=f"report|{token}"), weather_button,
+        ]])
+        loading_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("⏳ 生成中…", callback_data="noop")]])
+
+        async def edit_notice(text: str) -> None:
+            _ = await context.bot.edit_message_text(
+                inline_message_id=inline_message_id, text=text, reply_markup=retry_keyboard,
+            )
+
         try:
+            if not self.deps.llm_service.provider:
+                await edit_notice("⚠️ AI 天气日报功能尚未配置。")
+                return
+            _ = await context.bot.edit_message_text(
+                inline_message_id=inline_message_id, text="⏳ 正在读取天气并生成 AI 日报…",
+                reply_markup=loading_keyboard,
+            )
             weather_data = await self.deps.weather_service.get_fused_weather(location, profile="full")
             if not weather_data:
-                _ = await context.bot.edit_message_text(
-                    inline_message_id=inline_message_id,
-                    text=f"❌ 获取数据失败：{location}",
-                )
-                return
-
-            if not self.deps.llm_service.provider:
-                _ = await context.bot.edit_message_text(
-                    inline_message_id=inline_message_id,
-                    text="⚠️ LLM 服务未配置，无法生成日报。",
-                )
+                await edit_notice(f"❌ 获取数据失败：{location}")
                 return
 
             title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
@@ -289,15 +307,25 @@ class ReportHandlers:
                     inline_message_id=inline_message_id,
                     text=text_html,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=loading_keyboard,
                 )
 
             # Inline edits share stricter rate limits; throttle harder.
             on_progress = self._make_stream_editor(edit_inline, title, min_interval=2.5)
 
-            report_text = await self.deps.llm_service.generate_weather_report(
+            result = await self.deps.llm_service.generate_weather_report_result(
                 weather_data,
                 on_progress=on_progress,
             )
+            if not result.available or not result.text:
+                await edit_notice({
+                    "report_timeout": "⏱️ AI 响应超时，请重试。",
+                    "report_empty": "❌ AI 未返回有效正文，请重试。",
+                    "report_incomplete": "❌ AI 输出未完成，请重试。",
+                }.get(result.error or "", "❌ 生成日报失败，请稍后重试。"))
+                return
+            report_text = result.text
+            final_keyboard = InlineKeyboardMarkup([[weather_button]])
             if await rich.edit_rich(
                 context.bot,
                 inline_message_id=inline_message_id,
@@ -307,6 +335,7 @@ class ReportHandlers:
                     weather=weather_data,
                     collapse_tail=True,
                 ),
+                reply_markup=final_keyboard,
             ):
                 return
             try:
@@ -314,22 +343,23 @@ class ReportHandlers:
                     inline_message_id=inline_message_id,
                     text=f"{title}\n\n{report_text}",
                     parse_mode=ParseMode.HTML,
+                    reply_markup=final_keyboard,
                 )
             except Exception as e:
-                if "Message is not modified" in str(e):
+                if "message is not modified" in str(e).lower():
                     return
                 logger.warning(f"HTML parsing failed in inline mode, using plain text: {e}")
                 _ = await context.bot.edit_message_text(
                     inline_message_id=inline_message_id,
-                    text=f"🤖 {weather_data.location_name} 天气日报\n\n{report_text}",
+                    text=f"🤖 {weather_data.location_name} 天气日报\n\n{unescape(plain_stream_preview(report_text))}",
                     parse_mode=None,
+                    reply_markup=final_keyboard,
                 )
         except Exception as e:
             logger.error(f"Async inline generation failed: {e}")
             try:
-                _ = await context.bot.edit_message_text(
-                    inline_message_id=inline_message_id,
-                    text="❌ 生成失败，请稍后重试。",
-                )
+                await edit_notice("❌ 生成失败，请稍后重试。")
             except Exception:
                 pass
+        finally:
+            self._inline_in_progress.discard(inline_message_id)

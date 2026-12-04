@@ -12,7 +12,8 @@ from datetime import timedelta
 from typing import final, override
 from unittest.mock import PropertyMock, patch
 
-import httpx
+import httpx as gemini_httpx
+import httpx2 as httpx
 from openai import AsyncOpenAI
 
 from domain.models import AirQuality, WarningAlert
@@ -186,7 +187,7 @@ class ProviderTerminalTests(unittest.IsolatedAsyncioTestCase):
         for reason in ("STOP", "MAX_TOKENS", None):
             provider = GeminiProvider("test")
             await provider.client.aclose()
-            provider.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"candidates": [{"finishReason": reason, "content": {"parts": [{"text": "内部推理", "thought": True}, {"text": "天气正文"}]}}]})))
+            provider.client = gemini_httpx.AsyncClient(transport=gemini_httpx.MockTransport(lambda _request: gemini_httpx.Response(200, json={"candidates": [{"finishReason": reason, "content": {"parts": [{"text": "内部推理", "thought": True}, {"text": "天气正文"}]}}]})))
             try:
                 if reason == "STOP":
                     self.assertEqual(await provider.generate_report("s", "u"), "天气正文")

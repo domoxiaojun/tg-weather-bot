@@ -34,6 +34,7 @@ from core.handlers.subscriptions import SubscriptionHandlers
 from core.handlers.weather import WeatherHandlers
 from services.fusion import WeatherFusionService
 from services.external_api import ExternalWeatherApi
+from services.mcp_http import WeatherMCPListener
 from services.llm import LLMService
 from services.health import HealthMonitor, register_monitor, unregister_monitor
 from utils.cache import cache
@@ -169,12 +170,15 @@ def create_app() -> BotApplication:
     rotate_persistence_backups(PERSISTENCE_PATH, settings.persistence_backup_count)
     persistence = PicklePersistence[Data, Data, Data](filepath=PERSISTENCE_PATH, context_types=context_types())
 
+    weather_service = WeatherFusionService()
     deps = BotDependencies(
-        weather_service=WeatherFusionService(),
+        weather_service=weather_service,
         llm_service=LLMService(),
     )
     health = HealthMonitor()
     external_api = ExternalWeatherApi(deps.weather_service, deps.llm_service, health=health)
+
+    mcp_listener = WeatherMCPListener(external_api, weather_service)
 
     async def post_init(application: BotApplication):
         from domain.subscriptions import validate_subscriptions
@@ -189,8 +193,10 @@ def create_app() -> BotApplication:
         await health.start()
         await _register_bot_commands(application)
         await external_api.start()
+        await mcp_listener.start()
 
     async def close_resources(application: BotApplication):
+        await mcp_listener.stop()
         await external_api.stop()
         await health.stop()
         unregister_monitor(application)

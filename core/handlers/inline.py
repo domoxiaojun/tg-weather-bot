@@ -201,6 +201,7 @@ class InlineHandlers:
                     "广州 24h — 逐小时",
                     "深圳 降水 — 降水预报",
                     "杭州 指数 — 生活指数",
+                    "AI 日报 — 选择日报结果，或点天气卡片上的 AI日报按钮",
                     "台风 / 台风 珠海 — 活跃台风与影响",
                     "潮汐 青岛 — 当日高低潮",
                 ]),
@@ -215,6 +216,7 @@ class InlineHandlers:
                 + "   • <code>广州 24h</code> - 逐小时\n"
                 + "   • <code>深圳 降水</code> - 降水预报\n"
                 + "   • <code>杭州 指数</code> - 生活指数\n"
+                + "   • AI 日报 - 选择日报结果，或点天气卡片上的 AI日报按钮\n"
                 + "   • <code>台风</code> / <code>台风 珠海</code> - 活跃台风\n"
                 + "   • <code>潮汐 青岛</code> - 当日高低潮"
             )
@@ -367,32 +369,26 @@ class InlineHandlers:
                     rich_results.insert(0, rich_results.pop(index))
                     plain_results.insert(0, plain_results.pop(index))
 
-            loading_keyboard = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("⏳ 生成中...", callback_data="noop")]]
-            )
-            ai_rich, ai_plain = _article_variants(
-                result_id=f"ai_report:{data.coords}",
-                title=f"🤖 {data.location_name} · AI 天气日报",
-                description="点击发送，Bot 将实时生成日报",
-                blocks=[
-                    heading(
-                        [
-                            weather_icon_rich(data.now_icon),
-                            f" {data.location_name} · AI 天气日报",
-                        ],
-                        size=4,
+            if self.deps.llm_service.provider:
+                ai_rich, ai_plain = _article_variants(
+                    result_id=f"ai_report:{data.coords}",
+                    title=f"🤖 {data.location_name} · AI 天气日报",
+                    description="发送后生成日报；未自动开始时可点消息按钮",
+                    blocks=[
+                        heading([weather_icon_rich(data.now_icon), f" {data.location_name} · AI 天气日报"], size=4),
+                        paragraph("⏳ 日报准备中，通常需要 10-30 秒…"),
+                        paragraph("若未自动开始，请点击下方「生成日报」。"),
+                    ],
+                    fallback_text=(
+                        f"⏳ 正在为 {data.location_name} 准备 AI 天气日报…\n"
+                        + "通常需要 10-30 秒；若未自动开始，请点击下方「生成日报」。"
                     ),
-                    paragraph("⏳ 正在撰写，通常需要 10-30 秒…"),
-                    paragraph("若长时间没有更新，请回到输入框重新选择一次。"),
-                ],
-                fallback_text=(
-                    f"⏳ 正在为 {data.location_name} 撰写 AI 天气日报…\n"
-                    + "通常需要 10-30 秒；若长时间没有更新，请回到输入框重新选择一次。"
-                ),
-                reply_markup=loading_keyboard,
-            )
-            rich_results.insert(1, ai_rich)
-            plain_results.insert(1, ai_plain)
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("🤖 生成日报", callback_data=f"report|{data.coords}"),
+                    ]]),
+                )
+                rich_results.insert(1, ai_rich)
+                plain_results.insert(1, ai_plain)
 
             # Normal city queries must never wait for optional upstream lookups.
             for mode, enabled in (("typhoon", settings.enable_typhoon_alerts), ("tide", settings.enable_tide)):

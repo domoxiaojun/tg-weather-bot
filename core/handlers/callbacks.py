@@ -50,6 +50,12 @@ class CallbackHandlers:
         query = update.callback_query
         if query is None:
             return
+        if query.inline_message_id:
+            from services.telegram_rich import rich
+
+            if await rich.send_callback_ephemeral(context.bot, query.id, text):
+                _ = await self._safe_answer(query)
+                return
         if await self._safe_answer(query, text, show_alert=True):
             return
         chat = update.effective_chat
@@ -271,17 +277,14 @@ class CallbackHandlers:
         query = update.callback_query
         if query is None:
             return
-        if query.inline_message_id:
-            _ = await query.answer(
-                "⚠️ Inline 消息不支持此按钮，请在 @bot 的结果里直接选择「AI 天气日报」。",
-                show_alert=True,
-            )
-            return
         if self.report_handlers is None or not self.deps.llm_service.provider:
-            _ = await query.answer("⚠️ AI 日报功能未配置。", show_alert=True)
+            await self._notify(update, context, "⚠️ AI 日报功能未配置。")
             return
 
         _ = await self._safe_answer(query, "🤖 正在生成 AI 日报...")
+        if query.inline_message_id:
+            await self.report_handlers.send_inline_report(context, location, query.inline_message_id)
+            return
         try:
             weather_data = await self.deps.weather_service.get_fused_weather(location, profile="full")
             if not weather_data:
@@ -733,7 +736,7 @@ class CallbackHandlers:
         if query is None:
             return
         if query.inline_message_id:
-            _ = await self._safe_answer(query, "请在与 Bot 的私聊或群组中订阅。", show_alert=True)
+            await self._notify(update, context, "请在与 Bot 的私聊或群组中订阅。")
             return
         _ = await self._safe_answer(query, "正在处理订阅…")
         from core.handlers.subscriptions import SubscriptionHandlers

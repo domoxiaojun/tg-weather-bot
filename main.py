@@ -34,7 +34,8 @@ def _stamp_cst(record: Record) -> None:
 
 logger.remove()
 _ = logger.configure(patcher=_stamp_cst)
-_ = logger.add(sys.stderr, level=settings.log_level.upper())
+# Traceback locals can include the Telegram bot token and other credentials.
+_ = logger.add(sys.stderr, level=settings.log_level.upper(), diagnose=False)
 
 # File sink follows LOG_LEVEL too (owner decision 2026-07-27): one knob
 # controls both sinks instead of a hardcoded DEBUG black box.
@@ -43,6 +44,7 @@ _ = logger.add(
     rotation="10 MB",
     retention="10 days",
     level=settings.log_level.upper(),
+    diagnose=False,
 )
 
 def main():

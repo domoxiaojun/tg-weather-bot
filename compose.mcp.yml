@@ -1,0 +1,8 @@
+# Optional overlay for a TLS reverse proxy running on the host.
+services:
+  bot:
+    environment:
+      WEATHER_MCP_ENABLED: "true"
+      WEATHER_MCP_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:${WEATHER_MCP_PORT:-8081}:${WEATHER_MCP_PORT:-8081}"

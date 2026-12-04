@@ -1,4 +1,4 @@
-"""Bot API 10.1–10.3 rich + ephemeral message support.
+"""Bot API 10.1–10.4 rich + ephemeral message support.
 
 python-telegram-bot 22.8 only carries typed support through Bot API 10.0, so
 these newer methods are issued through :meth:`telegram.Bot.do_api_request` —
@@ -46,6 +46,7 @@ FEATURE_DRAFT = "send_rich_message_draft"
 FEATURE_INLINE = "inline_rich_message"
 FEATURE_GUEST = "guest_rich_message"
 FEATURE_EPHEMERAL = "ephemeral_message"
+FEATURE_CALLBACK_EPHEMERAL = "callback_ephemeral_message"
 
 _draft_ids = itertools.count(1)
 
@@ -348,7 +349,7 @@ class RichMessenger:
         return bool(settings.enable_rich_messages)
 
     def supports(self, feature: str) -> bool:
-        if feature == FEATURE_EPHEMERAL:
+        if feature in {FEATURE_EPHEMERAL, FEATURE_CALLBACK_EPHEMERAL}:
             if not settings.enable_ephemeral_messages:
                 return False
         elif feature == FEATURE_GUEST:
@@ -382,7 +383,7 @@ class RichMessenger:
             # Some proxies report unsupported methods/parameters as HTTP 400.
             # Match explicit protocol statements only; parse/chat/empty-text
             # errors are request-local and must never disable a capability.
-            field = "ephemeral_message_parameters" if feature == FEATURE_EPHEMERAL else "rich_message"
+            field = "ephemeral_message_parameters" if feature in {FEATURE_EPHEMERAL, FEATURE_CALLBACK_EPHEMERAL} else "rich_message"
             normalized = message.casefold().removeprefix("bad request:").strip()
             if normalized in {
                 "method not found", "unknown method", "method is not supported",
@@ -553,6 +554,20 @@ class RichMessenger:
             return_type=SentGuestMessage,
         )
         return isinstance(sent, SentGuestMessage)
+
+    async def send_callback_ephemeral(self, bot: Bot, callback_query_id: str, text: str) -> bool:
+        """10.4: reply only to the clicker, including inline chats we haven't joined.
+
+        Omit chat_id and receiver_user_id together. The caller must separately
+        answer the callback; failure falls back to an alert, never a public send.
+        """
+        if not self.supports(FEATURE_CALLBACK_EPHEMERAL):
+            return False
+        result = await self._call(bot, "sendMessage", {
+            "text": text,
+            "ephemeral_message_parameters": {"callback_query_id": callback_query_id},
+        }, FEATURE_CALLBACK_EPHEMERAL)
+        return result is not None
 
     async def send_ephemeral(
         self,
