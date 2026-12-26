@@ -263,7 +263,8 @@ class TyphoonWindRadius(BaseModel):
 
     def for_bearing(self, bearing: float) -> (float) | None:
         """Radius in the quadrant a location falls into, measured from north."""
-        quadrant = int((bearing % 360) // 90)
+        # Guard against Python float modulo edge (-1e-17 % 360.0 == 360.0).
+        quadrant = int((bearing % 360.0) // 90.0) % 4
         return (self.ne, self.se, self.sw, self.nw)[quadrant]
 
 
@@ -370,8 +371,8 @@ class WeatherData(BaseModel):
             from core.config import settings
             try:
                 return self.update_time.astimezone(ZoneInfo(self.timezone or settings.timezone)).date()
-            except ZoneInfoNotFoundError:
-                pass
+            except (ZoneInfoNotFoundError, ValueError):
+                return self.update_time.astimezone(ZoneInfo(settings.timezone)).date()
         return self.update_time.date()
 
     @property
@@ -380,7 +381,7 @@ class WeatherData(BaseModel):
         from core.config import settings
         try:
             zone = ZoneInfo(self.timezone or settings.timezone)
-        except ZoneInfoNotFoundError:
+        except (ZoneInfoNotFoundError, ValueError):
             zone = ZoneInfo(settings.timezone)
         return datetime.now(zone).date()
 

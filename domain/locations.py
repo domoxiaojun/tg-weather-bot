@@ -51,6 +51,16 @@ class ResolvedLocation:
     grid: bool
 
 
+EARTH_RADIUS_KM = 6371.0
+
+
+def haversine_distance_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Great-circle distance between two (lon, lat) points, in kilometres."""
+    rlon1, rlat1, rlon2, rlat2 = map(radians, (lon1, lat1, lon2, lat2))
+    h = sin((rlat2 - rlat1) / 2) ** 2 + cos(rlat1) * cos(rlat2) * sin((rlon2 - rlon1) / 2) ** 2
+    return 2.0 * EARTH_RADIUS_KM * asin(min(1.0, sqrt(h)))
+
+
 def resolve_effective_location(
     query: str, geo: GeoLocation, *, grid_distance_km: float, default_timezone: str
 ) -> ResolvedLocation:
@@ -58,9 +68,7 @@ def resolve_effective_location(
     requested = parse_coordinates(query)
     grid = False
     if requested is not None:
-        lon1, lat1, lon2, lat2 = map(radians, (*requested, *city))
-        h = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
-        grid = 2 * 6371.0 * asin(min(1.0, sqrt(h))) > grid_distance_km
+        grid = haversine_distance_km(*requested, *city) > grid_distance_km
     effective = requested if grid and requested is not None else city
     name = geo.get("name") or query
     if grid:

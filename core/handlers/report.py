@@ -3,6 +3,7 @@ from typing import final
 from collections.abc import Callable, Awaitable
 from domain.models import WeatherData
 from core.handlers.common import last_location
+import asyncio
 import re
 import time
 from html import escape, unescape
@@ -13,9 +14,10 @@ from telegram.constants import ChatAction, ChatType, ParseMode
 
 from core.config import settings
 from core.handlers.common import BotDependencies, fire_and_forget, join_location_args
-from core.handlers.messages import send_text
+from core.handlers.messages import send_text, topic_id
+from domain.payloads import as_object
 from services.telegram_rich import FEATURE_DRAFT, FEATURE_SEND, next_draft_id, rich, thinking
-from utils.formatter import callback_location_token
+from utils.formatter import callback_location_token, styled_button
 from utils.rich_formatter import build_report_blocks
 
 
@@ -33,6 +35,34 @@ class ReportHandlers:
     def __init__(self, deps: BotDependencies):
         self.deps = deps
         self._inline_in_progress: set[str] = set()
+        self._active_drafts: dict[tuple[int, int], asyncio.Task[str]] = {}
+        self._stopped_drafts: set[tuple[int, int]] = set()
+
+    @staticmethod
+    def _report_actions_keyboard(weather_data: WeatherData) -> InlineKeyboardMarkup:
+        token = callback_location_token(weather_data.location_name, weather_data.coords)
+        return InlineKeyboardMarkup([[
+            styled_button("🌤 普通天气", callback_data=f"tq|{token}|default|0|0"),
+            styled_button("🪪 天气卡片", ui_icon="detail", callback_data=f"chart|{token}|card"),
+            styled_button("🔄 重试日报", callback_data=f"report|{token}"),
+        ]])
+
+    async def handle_stopped_generation(self, update: Update, context: BotContext) -> None:
+        """Handle Bot API 10.3 ``stopped_message_generation`` updates."""
+        _ = context
+        stopped = as_object(update.api_kwargs.get("stopped_message_generation"))
+        if not stopped:
+            return
+        chat_id = as_object(stopped.get("chat")).get("id")
+        draft_id = stopped.get("draft_id")
+        if not isinstance(chat_id, int) or not isinstance(draft_id, int):
+            return
+        key = (chat_id, draft_id)
+        self._stopped_drafts.add(key)
+        task = self._active_drafts.get(key)
+        if task is not None and not task.done():
+            _ = task.cancel()
+            logger.info("Cancelled AI report draft per user stop request: chat={} draft={}", chat_id, draft_id)
 
     def _make_stream_editor(self, edit_func: Callable[[str], Awaitable[object]], title: str, min_interval: float = 2.0) -> Callable[[str], Awaitable[None]]:
         """Build a throttled on_progress callback that live-edits one message.
@@ -64,7 +94,7 @@ class ReportHandlers:
     async def report(self, update: Update, context: BotContext):
         """Handle /report command for AI-generated summary."""
         if not context.args:
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             if not last.get("coords"):
                 _ = await send_text(
                     update, context, "请提供城市名称，例如：<code>/report 北京</code>", parse_mode=ParseMode.HTML
@@ -84,6 +114,14 @@ class ReportHandlers:
 
         if update.effective_chat is None:
             return
+        checker = getattr(self.deps.llm_service, "check_user_quota", None)
+        recorder = getattr(self.deps.llm_service, "record_user_call", None)
+        scope_key = str(update.effective_user.id if update.effective_user else update.effective_chat.id)
+        if callable(checker):
+            quota_msg = checker(scope_key)
+            if isinstance(quota_msg, str) and quota_msg:
+                _ = await send_text(update, context, quota_msg)
+                return
         fire_and_forget(
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING),
@@ -94,6 +132,8 @@ class ReportHandlers:
             if not weather_data:
                 _ = await send_text(update, context, f"❌ 未找到城市：{location}")
                 return
+            if callable(recorder):
+                _ = recorder(scope_key)
             await self.send_report_for_weather(update, context, weather_data)
         except Exception as e:
             logger.error(f"Report generation failed: {e}")
@@ -141,17 +181,24 @@ class ReportHandlers:
             return False
 
         draft_id = next_draft_id()
+        thread = topic_id(update)
         state = {"last_time": 0.0, "alive": True}
+        draft_key = (chat.id, draft_id)
 
         # Probe once with an empty-ish draft: if the server rejects it we can
         # still fall back before the user has seen anything.
         if not await rich.stream_draft(
-            context.bot, chat.id, draft_id, blocks=[thinking("正在读取天气数据…")]
+            context.bot,
+            chat.id,
+            draft_id,
+            blocks=[thinking("正在读取天气数据…")],
+            message_thread_id=thread,
+            can_stop=True,
         ):
             return False
 
         async def on_progress(partial: str):
-            if not state["alive"]:
+            if not state["alive"] or draft_key in self._stopped_drafts:
                 return
             now = time.monotonic()
             if now - state["last_time"] < 1.2:
@@ -161,26 +208,52 @@ class ReportHandlers:
             if not preview:
                 return
             if not await rich.stream_draft(
-                context.bot, chat.id, draft_id, blocks=[thinking(preview)]
+                context.bot,
+                chat.id,
+                draft_id,
+                blocks=[thinking(preview)],
+                message_thread_id=thread,
+                can_stop=True,
             ):
                 state["alive"] = False
 
-        report_text = await self.deps.llm_service.generate_weather_report(
-            weather_data, on_progress=on_progress
+        gen_task: asyncio.Task[str] = asyncio.create_task(
+            self.deps.llm_service.generate_weather_report(weather_data, on_progress=on_progress)
         )
+        self._active_drafts[draft_key] = gen_task
+        try:
+            report_text = await gen_task
+        except asyncio.CancelledError:
+            if draft_key in self._stopped_drafts:
+                return True
+            raise
+        finally:
+            _ = self._active_drafts.pop(draft_key, None)
+
+        if draft_key in self._stopped_drafts:
+            self._stopped_drafts.discard(draft_key)
+            return True
 
         # The draft expires on its own; deliver the finished report as rich
         # BLOCKS (never rich html= — that collapses newlines into one blob).
         blocks = build_report_blocks(
             report_text, title=plain_title, weather=weather_data, collapse_tail=True
         )
-        if await rich.send_rich(context.bot, chat.id, blocks=blocks) is not None:
+        reply_markup = self._report_actions_keyboard(weather_data)
+        if await rich.send_rich(
+            context.bot,
+            chat.id,
+            blocks=blocks,
+            message_thread_id=thread,
+            reply_markup=reply_markup,
+        ) is not None:
             return True
         _ = await send_text(
             update,
             context,
             f"{title_html}\n\n{report_text}",
             parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
         )
         return True
 
@@ -193,6 +266,7 @@ class ReportHandlers:
         """Send a streaming AI report into the chat (shared by /report and buttons)."""
         title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
         plain_title = f"🤖 {weather_data.location_name} 天气日报"
+        reply_markup = self._report_actions_keyboard(weather_data)
 
         if await self._stream_via_rich_draft(update, context, weather_data, title, plain_title):
             return
@@ -230,25 +304,26 @@ class ReportHandlers:
                     weather=weather_data,
                     collapse_tail=True,
                 ),
+                reply_markup=reply_markup,
             ):
                 return
             try:
-                _ = await placeholder.edit_text(final_html, parse_mode=ParseMode.HTML)
+                _ = await placeholder.edit_text(final_html, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
             except Exception as e:
                 if "Message is not modified" in str(e):
                     return
                 logger.warning(f"HTML edit failed, using plain text: {e}")
                 try:
-                    _ = await placeholder.edit_text(final_plain)
+                    _ = await placeholder.edit_text(final_plain, reply_markup=reply_markup)
                 except Exception as edit_error:
                     logger.error(f"Report final edit failed: {edit_error}")
-                    _ = await send_text(update, context, final_plain, parse_mode=None)
+                    _ = await send_text(update, context, final_plain, parse_mode=None, reply_markup=reply_markup)
         else:
             try:
-                _ = await send_text(update, context, final_html, parse_mode=ParseMode.HTML)
+                _ = await send_text(update, context, final_html, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
             except Exception as e:
                 logger.warning(f"HTML parsing failed, using plain text: {e}")
-                _ = await send_text(update, context, final_plain, parse_mode=None)
+                _ = await send_text(update, context, final_plain, parse_mode=None, reply_markup=reply_markup)
 
     async def handle_chosen_inline_result(self, update: Update, context: BotContext):
         """Generate AI reports after the user chooses an inline AI placeholder."""

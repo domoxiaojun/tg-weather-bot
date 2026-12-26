@@ -56,6 +56,8 @@ def main():
 
         from telegram import Update
 
+        allowed_updates = [*Update.ALL_TYPES, "stopped_message_generation"]
+
         # Choose mode based on configuration
         if settings.bot_mode.lower() == "webhook":
             # Webhook Mode (Production)
@@ -73,12 +75,12 @@ def main():
                 url_path=settings.webhook_path,
                 webhook_url=f"{settings.webhook_url}{settings.webhook_path}",
                 secret_token=settings.webhook_secret,
-                allowed_updates=Update.ALL_TYPES
+                allowed_updates=allowed_updates,
             )
         else:
             # Polling Mode (Development/Default)
             logger.info(f"Bot is starting in POLLING mode... (User: {settings.super_admin_id or 'Unknown'})")
-            app.run_polling(allowed_updates=Update.ALL_TYPES)
+            app.run_polling(allowed_updates=allowed_updates)
 
     except Exception:
         # Exit non-zero so systemd/Docker restart policies can kick in.

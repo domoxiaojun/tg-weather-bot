@@ -13,7 +13,7 @@ import io
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import numpy as np
@@ -151,7 +151,7 @@ _MOOD_THEMES: dict[WeatherMood, _MoodTheme] = {
 
 
 @dataclass(frozen=True)
-class _BadgeStyle:
+class BadgeStyle:
     text: str
     bg: RGBAColor
     border: RGBAColor
@@ -163,7 +163,7 @@ class _BentoItem:
     icon: str
     label: str
     value: str
-    badge: _BadgeStyle | None = None
+    badge: BadgeStyle | None = None
     trend: Literal["up", "down", "flat"] | None = None
 
 
@@ -200,7 +200,13 @@ def card_rows(data: WeatherData) -> list[tuple[str, str]]:
         rows.append(("紫外线", str(day.uv_index)))
     if day is not None and (day.sunrise or day.sunset):
         rows.append(("日出/日落", f"{day.sunrise or '—'} / {day.sunset or '—'}"))
-    if data.yesterday is not None and day is not None and data.yesterday.temp_max is not None:
+    if (
+        data.yesterday is not None
+        and day is not None
+        and data.yesterday.temp_max is not None
+        and day.date.date() == data.local_update_date
+        and data.yesterday.date.date() == data.local_update_date - timedelta(days=1)
+    ):
         delta = day.temp_max - data.yesterday.temp_max
         rows.append(("比昨天", f"最高 {'+' if delta >= 0 else ''}{_fmt(round(delta, 1))}°"))
     if data.air_quality is not None:
@@ -262,39 +268,39 @@ def _mood_for_icon(icon_code: str) -> WeatherMood:
     return "cloudy"
 
 
-def _uv_badge(value: str | float) -> tuple[str, _BadgeStyle]:
+def _uv_badge(value: str | float) -> tuple[str, BadgeStyle]:
     try:
         index = float(value)
     except (TypeError, ValueError):
-        return str(value), _BadgeStyle("", _GLASS_PILL_BG, _GLASS_PILL_BORDER, _INK_SECONDARY)
+        return str(value), BadgeStyle("", _GLASS_PILL_BG, _GLASS_PILL_BORDER, _INK_SECONDARY)
 
     number = format_weather_number(index, 0)
     if index <= 2:
-        return number, _BadgeStyle("弱", (16, 78, 54, 185), (52, 211, 153, 140), (110, 231, 183))
+        return number, BadgeStyle("弱", (16, 78, 54, 185), (52, 211, 153, 140), (110, 231, 183))
     if index <= 5:
-        return number, _BadgeStyle("中等", (20, 56, 108, 185), (56, 189, 248, 140), (125, 211, 252))
+        return number, BadgeStyle("中等", (20, 56, 108, 185), (56, 189, 248, 140), (125, 211, 252))
     if index <= 7:
-        return number, _BadgeStyle("强", (92, 58, 14, 185), (251, 191, 36, 145), (253, 224, 71))
+        return number, BadgeStyle("强", (92, 58, 14, 185), (251, 191, 36, 145), (253, 224, 71))
     if index <= 10:
-        return number, _BadgeStyle("很强", (104, 42, 16, 190), (251, 146, 60, 155), (253, 186, 116))
-    return number, _BadgeStyle("极强", (102, 22, 42, 195), (244, 63, 94, 165), (253, 164, 175))
+        return number, BadgeStyle("很强", (104, 42, 16, 190), (251, 146, 60, 155), (253, 186, 116))
+    return number, BadgeStyle("极强", (102, 22, 42, 195), (244, 63, 94, 165), (253, 164, 175))
 
 
-def _air_badge(category: str) -> _BadgeStyle | None:
+def air_badge_style(category: str) -> BadgeStyle | None:
     text = category.strip()
     if not text:
         return None
     if "优" in text or "Good" in text:
-        return _BadgeStyle(text, (16, 78, 54, 185), (52, 211, 153, 145), (110, 231, 183))
+        return BadgeStyle(text, (16, 78, 54, 185), (52, 211, 153, 145), (110, 231, 183))
     if "良" in text or "Moderate" in text:
-        return _BadgeStyle(text, (92, 68, 16, 185), (250, 204, 21, 145), (253, 224, 71))
+        return BadgeStyle(text, (92, 68, 16, 185), (250, 204, 21, 145), (253, 224, 71))
+    if "重度" in text or "严重" in text or "Hazardous" in text or "Very Unhealthy" in text:
+        return BadgeStyle(text, (76, 29, 108, 195), (192, 132, 252, 165), (233, 213, 255))
     if "轻度" in text or "Sensitive" in text:
-        return _BadgeStyle(text, (104, 42, 16, 190), (251, 146, 60, 155), (253, 186, 116))
+        return BadgeStyle(text, (104, 42, 16, 190), (251, 146, 60, 155), (253, 186, 116))
     if "中度" in text or "Unhealthy" in text:
-        return _BadgeStyle(text, (102, 22, 42, 195), (244, 63, 94, 165), (253, 164, 175))
-    if "重度" in text or "严重" in text or "Hazardous" in text:
-        return _BadgeStyle(text, (76, 29, 108, 195), (192, 132, 252, 165), (233, 213, 255))
-    return _BadgeStyle(text, _GLASS_PILL_BG, _GLASS_PILL_BORDER, _INK_SECONDARY)
+        return BadgeStyle(text, (102, 22, 42, 195), (244, 63, 94, 165), (253, 164, 175))
+    return BadgeStyle(text, _GLASS_PILL_BG, _GLASS_PILL_BORDER, _INK_SECONDARY)
 
 
 def _alert_colors(level: str) -> tuple[RGBAColor, RGBAColor, RGBColor, RGBColor, RGBColor, RGBColor]:
@@ -390,11 +396,17 @@ def _bento_items(data: WeatherData) -> list[_BentoItem]:
         air = data.air_quality
         aqi_str = air.display_value
         value = f"AQI {aqi_str}" if aqi_str else (air.category or "")
-        badge = _air_badge(air.category) if aqi_str and air.category else None
+        badge = air_badge_style(air.category) if aqi_str and air.category else None
         if value:
             items.append(_BentoItem(icon="air", label="空气质量", value=value, badge=badge))
 
-    if data.yesterday is not None and day is not None and data.yesterday.temp_max is not None:
+    if (
+        data.yesterday is not None
+        and day is not None
+        and data.yesterday.temp_max is not None
+        and day.date.date() == data.local_update_date
+        and data.yesterday.date.date() == data.local_update_date - timedelta(days=1)
+    ):
         delta = round(day.temp_max - data.yesterday.temp_max, 1)
         if delta == 0:
             items.append(_BentoItem(icon="trend", label="比昨天", value="最高持平", trend="flat"))

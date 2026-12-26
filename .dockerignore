@@ -1,6 +1,8 @@
 __pycache__
 .venv
 .git
+.github
+.claude
 .gitignore
 .uv-cache
 .pytest_cache
@@ -21,7 +23,16 @@ data/**
 !data/weather_custom_emoji.json
 !data/weather_custom_emoji.json.example
 docs
+tests
+typings
 logs
+CLAUDE.md
+README.md
+WEBHOOK_GUIDE.md
+plan.md
+todos.md
+docker-compose.yml
+compose.*.yml
 bot_data.pickle
 *.log
 *.pyc

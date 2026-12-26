@@ -20,20 +20,25 @@ services:
       # QWeather JWT 私钥（只读挂载；QWEATHER_JWT_PRIVATE_KEY_FILE 指向 secrets/ 下的文件）
       - ./secrets:/app/secrets:ro
     ports:
-      # Webhook 模式需要暴露 Bot 监听端口给宿主机/1Panel 反代；Polling 模式可删除或注释本段。
-      # 左侧是宿主机端口，右侧是容器内 WEBHOOK_PORT；默认使用 8443。
-      - "${WEBHOOK_PORT:-8443}:${WEBHOOK_PORT:-8443}"
+      # Webhook 模式由本机反向代理（如 Nginx/1Panel/Caddy）转发；Polling 模式可删除本段。
+      - "127.0.0.1:${WEBHOOK_PORT:-8443}:${WEBHOOK_PORT:-8443}"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
     networks:
       - weather_net
     # Read the atomic process heartbeat and scheduler progress snapshot.
     # Provider failures are recorded as degraded, separately from a stalled loop.
     healthcheck:
-      test: ["CMD", "uv", "run", "--frozen", "--no-dev", "python", "scripts/healthcheck.py"]
+      test: ["CMD", "/app/.venv/bin/python", "scripts/healthcheck.py"]
       interval: 30s
-      timeout: 15s
-      retries: 1
+      timeout: 10s
+      retries: 3
       start_period: 30s
     logging:
       driver: json-file
@@ -42,13 +47,29 @@ services:
         max-file: "5"
 
   redis:
-    image: redis:alpine
+    image: redis:7-alpine
     container_name: weather_redis
     restart: always
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     volumes:
       - redis_data:/data
     networks:
       - weather_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
 
 volumes:
   redis_data:

@@ -20,9 +20,17 @@ class LastLocation(TypedDict):
     coords: str
 
 
-def last_location(data: Mapping[str, object] | None) -> LastLocation:
-    raw = as_object(data.get("last_location") if data is not None else None)
-    return LastLocation(name=text_value(raw.get("name")), coords=text_value(raw.get("coords")))
+def last_location(
+    data: Mapping[str, object] | None,
+    user_data: Mapping[str, object] | None = None,
+) -> LastLocation:
+    for source in (user_data, data):
+        raw = as_object(source.get("last_location") if source is not None else None)
+        name = text_value(raw.get("name"))
+        coords = text_value(raw.get("coords"))
+        if name or coords:
+            return LastLocation(name=name, coords=coords)
+    return LastLocation(name="", coords="")
 
 
 DAILY_WORDS = {"daily", "day", "days", "forecast", "预报", "未来"}

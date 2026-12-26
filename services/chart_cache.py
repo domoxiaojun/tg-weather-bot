@@ -44,10 +44,14 @@ CHART_CACHE_TTL = 1800
 CHART_FAILURE_TTL = 120
 _CHART_FAILURE_SENTINEL = "__chart_failed__"
 
-# Matplotlib rendering is CPU-bound; charts are drawn with the thread-safe
-# OO API (Figure + FigureCanvasAgg) on a small worker pool to keep the
-# asyncio event loop free while allowing concurrent renders.
+# Chart rendering is CPU-bound (Pillow + NumPy); run on a small worker pool
+# to keep the asyncio event loop free while bounding peak memory.
 _RENDER_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chart-render")
+
+
+def shutdown_chart_executor() -> None:
+    """Best-effort shutdown hook called during application teardown."""
+    _RENDER_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
 
 async def run_chart_render[R, **P](func: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
@@ -139,18 +143,37 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
     normalized = normalize_chart_type(chart_type)
     if normalized == "rain":
         values = [
-            (hour.time.isoformat(), hour.pop, hour.precip, hour.precip_kind)
-            for hour in weather_data.hourly[:Visualizer.HOURLY_POINT_LIMIT]
+            weather_data.update_time.strftime("%m-%d %H:%M"),
+            [
+                (hour.time.isoformat(), hour.pop, hour.precip, hour.precip_kind)
+                for hour in weather_data.hourly[:Visualizer.HOURLY_POINT_LIMIT]
+            ],
         ]
     elif normalized == "daily":
         values = [
-            (day.date.isoformat(), day.temp_min, day.temp_max, day.precip, day.precip_kind, day.text_day, day.text_night)
-            for day in weather_data.get_daily_forecasts()
+            weather_data.update_time.strftime("%m-%d %H:%M"),
+            [
+                (
+                    day.date.isoformat(),
+                    day.temp_min,
+                    day.temp_max,
+                    day.precip,
+                    day.precip_kind,
+                    day.text_day,
+                    day.text_night,
+                    day.icon_day,
+                )
+                for day in weather_data.get_daily_forecasts()
+            ],
         ]
     elif normalized == "minutely":
         values = [
-            (item.time.isoformat(), item.precip, item.precip_kind)
-            for item in weather_data.minutely
+            weather_data.update_time.strftime("%m-%d %H:%M"),
+            weather_data.summary,
+            [
+                (item.time.isoformat(), item.precip, item.precip_kind, item.interval_minutes)
+                for item in weather_data.minutely
+            ],
         ]
     elif normalized == "card":
         day = weather_data.get_current_daily_forecast()
@@ -190,12 +213,12 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
         ]
     else:
         values = [
-            (hour.time.isoformat(), hour.temp, hour.feels_like, hour.feels_like_source)
-            for hour in weather_data.hourly[:Visualizer.HOURLY_POINT_LIMIT]
+            weather_data.update_time.strftime("%m-%d %H:%M"),
+            [
+                (hour.time.isoformat(), hour.temp, hour.feels_like, hour.feels_like_source)
+                for hour in weather_data.hourly[:Visualizer.HOURLY_POINT_LIMIT]
+            ],
         ]
-    # update_time deliberately excluded: values already cover every rendered
-    # datum, and qw:now refreshes update_time every 10 min — keeping it here
-    # invalidated identical charts long before the data actually changed.
     fingerprint_payload = {
         "location": weather_data.location_name,
         "values": values,
@@ -207,7 +230,7 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()[:16]
-    return f"chart:v18:{weather_data.coords}:{normalized}:{fingerprint}"
+    return f"chart:v19:{weather_data.coords}:{normalized}:{fingerprint}"
 
 
 async def remember_chart_file_id(

@@ -58,8 +58,15 @@ def main() -> int:
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
-    _ = private_path.write_bytes(private_pem)
-    os.chmod(private_path, stat.S_IRUSR | stat.S_IWUSR)  # 0600
+    # Create private key atomically with 0600 permissions to avoid TOCTOU exposure.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if not args.force:
+        flags |= os.O_EXCL
+    descriptor = os.open(private_path, flags, stat.S_IRUSR | stat.S_IWUSR)
+    with os.fdopen(descriptor, "wb") as handle:
+        _ = handle.write(private_pem)
+        handle.flush()
+        os.fsync(handle.fileno())
     _ = public_path.write_bytes(public_pem)
 
     print(public_pem.decode().strip())

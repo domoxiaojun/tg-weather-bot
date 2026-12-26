@@ -11,13 +11,14 @@ import glob
 import io
 import math
 import os
+import struct
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 
 import numpy as np
-from matplotlib.ft2font import FT2Font
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 RGBColor = tuple[int, int, int]
@@ -87,8 +88,108 @@ _SYSTEM_FONT_CANDIDATES: tuple[tuple[str, str], ...] = (
 )
 
 
-class _FTFontProtocol(Protocol):
-    def get_charmap(self) -> dict[int, int]: ...
+def _read_sfnt_cmap_codepoints(data: bytes, font_offset: int) -> frozenset[int]:
+    """Parse TrueType/OpenType ``cmap`` (format 12 or format 4) without external deps."""
+    if font_offset + 12 > len(data):
+        return frozenset()
+    num_tables: int = struct.unpack_from(">H", data, font_offset + 4)[0]
+    cmap_offset: int | None = None
+    record_base = font_offset + 12
+    for index in range(num_tables):
+        pos = record_base + index * 16
+        if pos + 16 > len(data):
+            break
+        if data[pos:pos + 4] == b"cmap":
+            cmap_offset = struct.unpack_from(">I", data, pos + 8)[0]
+            break
+    if cmap_offset is None or cmap_offset + 4 > len(data):
+        return frozenset()
+
+    num_subtables: int = struct.unpack_from(">H", data, cmap_offset + 2)[0]
+    best_fmt12: int | None = None
+    best_fmt4: int | None = None
+    for index in range(num_subtables):
+        rec = cmap_offset + 4 + index * 8
+        if rec + 8 > len(data):
+            break
+        platform_id, encoding_id, rel_offset = struct.unpack_from(">HHI", data, rec)
+        sub = cmap_offset + rel_offset
+        if sub + 2 > len(data):
+            continue
+        fmt: int = struct.unpack_from(">H", data, sub)[0]
+        is_unicode = platform_id == 0 or (platform_id == 3 and encoding_id in (1, 10))
+        if not is_unicode:
+            continue
+        if fmt == 12 and best_fmt12 is None:
+            best_fmt12 = sub
+        elif fmt == 4 and best_fmt4 is None:
+            best_fmt4 = sub
+
+    codepoints: set[int] = set()
+    if best_fmt12 is not None and best_fmt12 + 16 <= len(data):
+        num_groups: int = struct.unpack_from(">I", data, best_fmt12 + 12)[0]
+        pos = best_fmt12 + 16
+        for _ in range(num_groups):
+            if pos + 12 > len(data):
+                break
+            start_cp, end_cp, start_gid = struct.unpack_from(">III", data, pos)
+            pos += 12
+            if end_cp >= start_cp and end_cp <= 0x10FFFF:
+                # Guard against corrupt ranges while covering full Unicode planes.
+                if start_gid > 0:
+                    codepoints.update(range(start_cp, end_cp + 1))
+                elif end_cp > start_cp:
+                    codepoints.update(range(start_cp + 1, end_cp + 1))
+        if codepoints:
+            return frozenset(codepoints)
+
+    if best_fmt4 is not None and best_fmt4 + 14 <= len(data):
+        seg_count_x2: int = struct.unpack_from(">H", data, best_fmt4 + 6)[0]
+        seg_count = seg_count_x2 // 2
+        end_codes_off = best_fmt4 + 14
+        start_codes_off = end_codes_off + seg_count_x2 + 2
+        id_delta_off = start_codes_off + seg_count_x2
+        id_range_off = id_delta_off + seg_count_x2
+        if id_range_off + seg_count_x2 > len(data):
+            return frozenset()
+        for index in range(seg_count):
+            end_cp: int = struct.unpack_from(">H", data, end_codes_off + index * 2)[0]
+            start_cp: int = struct.unpack_from(">H", data, start_codes_off + index * 2)[0]
+            if start_cp == 0xFFFF and end_cp == 0xFFFF:
+                break
+            id_delta: int = struct.unpack_from(">h", data, id_delta_off + index * 2)[0]
+            range_word_pos = id_range_off + index * 2
+            range_offset: int = struct.unpack_from(">H", data, range_word_pos)[0]
+            if range_offset == 0:
+                for cp in range(start_cp, end_cp + 1):
+                    if ((cp + id_delta) & 0xFFFF) != 0:
+                        codepoints.add(cp)
+            else:
+                for cp in range(start_cp, end_cp + 1):
+                    glyph_pos = range_word_pos + range_offset + (cp - start_cp) * 2
+                    if glyph_pos + 2 > len(data):
+                        break
+                    gid: int = struct.unpack_from(">H", data, glyph_pos)[0]
+                    if gid != 0 and ((gid + id_delta) & 0xFFFF) != 0:
+                        codepoints.add(cp)
+    return frozenset(codepoints)
+
+
+def parse_font_charmap(path: str) -> frozenset[int]:
+    """Return Unicode codepoints supported by a TTF, OTF, or TTC font file."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return frozenset()
+    if len(data) < 12:
+        return frozenset()
+    if data[:4] == b"ttcf":
+        if len(data) < 16:
+            return frozenset()
+        first_offset: int = struct.unpack_from(">I", data, 12)[0]
+        return _read_sfnt_cmap_codepoints(data, first_offset)
+    return _read_sfnt_cmap_codepoints(data, 0)
 
 
 @dataclass(frozen=True)
@@ -261,23 +362,56 @@ def _font_paths() -> tuple[str | None, str | None, str | None, str | None]:
     return (None, None, None, None)
 
 
+def pillow_font_status() -> tuple[str | None, str | None, str | None]:
+    """Return (primary_regular, primary_bold, fallback_regular) resolved for Pillow."""
+    prim_reg, prim_bold, fb_reg, _fb_bold = _font_paths()
+    return (prim_reg, prim_bold, fb_reg)
+
+
 @lru_cache(maxsize=8)
 def _font_charmap(path: str) -> frozenset[int]:
-    try:
-        face = cast(_FTFontProtocol, cast(object, FT2Font(path)))
-        return frozenset(face.get_charmap().keys())
-    except Exception:
-        return frozenset()
+    return parse_font_charmap(path)
 
 
-@lru_cache(maxsize=96)
+_THREAD_LOCAL = threading.local()
+_THREAD_FONT_CACHE_MAX = 64
+
+
+def _thread_font_cache() -> dict[tuple[str | None, int], FontType]:
+    cache_map = cast(dict[tuple[str | None, int], FontType] | None, getattr(_THREAD_LOCAL, "fonts", None))
+    if cache_map is None:
+        cache_map = {}
+        _THREAD_LOCAL.fonts = cache_map
+    return cache_map
+
+
+def _thread_measure_draw() -> ImageDraw.ImageDraw:
+    draw = cast(ImageDraw.ImageDraw | None, getattr(_THREAD_LOCAL, "measure_draw", None))
+    if draw is None:
+        draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        _THREAD_LOCAL.measure_draw = draw
+    return draw
+
+
 def _load_pil_font(path: str | None, pixel_size: int) -> FontType:
+    """Load a per-thread FreeTypeFont instance to avoid cross-thread FT_Face races."""
+    key = (path, max(1, pixel_size))
+    cache_map = _thread_font_cache()
+    cached = cache_map.get(key)
+    if cached is not None:
+        return cached
+    font: FontType
     if path and os.path.exists(path):
         try:
-            return ImageFont.truetype(path, size=max(1, pixel_size))
+            font = ImageFont.truetype(path, size=key[1])
         except OSError:
-            pass
-    return ImageFont.load_default()
+            font = ImageFont.load_default()
+    else:
+        font = ImageFont.load_default()
+    if len(cache_map) >= _THREAD_FONT_CACHE_MAX:
+        _ = cache_map.pop(next(iter(cache_map)), None)
+    cache_map[key] = font
+    return font
 
 
 def _split_glyph_runs(text: str, *, bold: bool) -> list[tuple[str, str | None]]:
@@ -345,16 +479,13 @@ def _measure_runs(
     )
 
 
-_MEASURE_DRAW = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-
-
 def measure_text(text: str, size: float, *, bold: bool = False) -> tuple[int, int]:
     """Measure rendered pixel (width, height) in 2x canvas pixels."""
     if not text:
         return (0, 0)
     pixel_size = s(size)
     runs = _split_glyph_runs(text, bold=bold)
-    w, h, _, _ = _measure_runs(_MEASURE_DRAW, runs, pixel_size)
+    w, h, _, _ = _measure_runs(_thread_measure_draw(), runs, pixel_size)
     return (w, h)
 
 
@@ -405,11 +536,11 @@ def draw_text(
     return (w, h)
 
 
-def create_backdrop(atmosphere_name: str) -> Image.Image:
-    """Create a deep atmospheric gradient backdrop with soft radial light orbs."""
+@lru_cache(maxsize=8)
+def _cached_backdrop(atmosphere_name: str) -> Image.Image:
     atmo = ATMOSPHERES.get(atmosphere_name, ATMOSPHERES["rain"])
     # Compute smooth backdrop at 1/4 resolution (810x540) then BICUBIC upscale:
-    # fast (~10ms) and completely free of 8-bit banding.
+    # cached per atmosphere so repeated renders skip NumPy + upscale completely.
     bw, bh = CANVAS_W // 4, CANVAS_H // 4
     yy = np.linspace(0.0, 1.0, bh, dtype=np.float32)[:, None, None]
     c_top = np.array(atmo.top, dtype=np.float32)[None, None, :]
@@ -440,13 +571,18 @@ def create_backdrop(atmosphere_name: str) -> Image.Image:
     vignette = 1.0 - np.clip((nx ** 2 + ny ** 2) - 0.45, 0.0, 1.2) * 0.16
     rgb *= vignette[..., None]
 
-    # Tiny deterministic film grain prevents smooth gradient quantization
+    # Subtle deterministic dither suppresses 8-bit banding while staying PNG-friendly.
     rng = np.random.default_rng(42)
-    noise = rng.uniform(-0.85, 0.85, size=(bh, bw, 3)).astype(np.float32)
+    noise = rng.uniform(-0.4, 0.4, size=(bh, bw, 3)).astype(np.float32)
     rgb = np.clip(rgb + noise, 0.0, 255.0).astype(np.uint8)
     alpha = np.full((bh, bw, 1), 255, dtype=np.uint8)
     small = Image.fromarray(np.concatenate([rgb, alpha], axis=2), mode="RGBA")
     return small.resize((CANVAS_W, CANVAS_H), Image.Resampling.BICUBIC)
+
+
+def create_backdrop(atmosphere_name: str) -> Image.Image:
+    """Return a mutable copy of the cached deep atmospheric gradient backdrop."""
+    return _cached_backdrop(atmosphere_name).copy()
 
 
 def rounded_mask(size: tuple[int, int], radius: int) -> Image.Image:
@@ -1318,5 +1454,5 @@ def export_png(canvas: Image.Image) -> bytes:
     """Downsample 2x canvas to 1620x1080 RGB PNG bytes via LANCZOS."""
     final = canvas.convert("RGB").resize((LOGICAL_W, LOGICAL_H), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    final.save(buf, format="PNG", optimize=True)
+    final.save(buf, format="PNG", compress_level=6)
     return buf.getvalue()

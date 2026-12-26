@@ -38,7 +38,7 @@
 | Ruff（开发） | 0.16.0 | [0.17.4](https://pypi.org/project/ruff/0.17.4/) | 更新 |
 | basedpyright（开发） | 1.40.2 | [1.40.2](https://pypi.org/project/basedpyright/1.40.2/) | 已最新 |
 
-Gemini、和风、彩云都使用项目自己的 HTTP 适配器；它们没有单独安装供应商 SDK。Google 推荐的官方 Python SDK 是 [google-genai，当前稳定版 3.2.0](https://pypi.org/project/google-genai/3.2.0/)；旧 `google-generativeai` 已停止积极维护。本项目二者均未使用，因此此次没有“升级 Google SDK”操作。[Google 官方库说明](https://ai.google.dev/gemini-api/docs/libraries)
+Gemini 使用 Google 官方 Python SDK `google-genai==3.12.0`。项目默认通过 SDK 的 Interactions API 生成和流式输出天气日报，同时保留 `generate_content` 模式兼容旧网关。旧 `google-generativeai` 不再作为本项目依赖。[Google 官方库说明](https://ai.google.dev/gemini-api/docs/libraries)
 
 ## 最新 Bot API 适配取舍
 

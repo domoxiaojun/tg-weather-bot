@@ -4,11 +4,14 @@ from typing import final
 import asyncio
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
+
+from loguru import logger
 
 
 @dataclass(slots=True)
@@ -27,45 +30,81 @@ class HealthMonitor:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else Path("data/health.json")
         self.jobs: dict[str, JobHealth] = {}
+        self.subsystems: dict[str, str] = {}
+        self._lock = threading.RLock()
         self.task: asyncio.Task[None] | None = None
         self.stopped = False
 
     def register(self, name: str, interval: float) -> None:
-        self.jobs[name] = JobHealth(interval=interval, progress=time.time())
+        with self._lock:
+            self.jobs[name] = JobHealth(interval=interval, progress=time.time())
+
+    def set_subsystem(self, name: str, state: str) -> None:
+        with self._lock:
+            self.subsystems[name] = state
 
     def begin(self, name: str) -> None:
-        job = self.jobs[name]
-        job.started = job.progress = time.time()
-        job.running = True
-        job.error = None
+        with self._lock:
+            job = self.jobs[name]
+            job.started = job.progress = time.time()
+            job.running = True
+            job.error = None
 
     def progress(self, name: str, error: str | None = None) -> None:
-        job = self.jobs.get(name)
-        if job is not None:
-            job.progress = time.time()
-            if error:
-                job.error = error
+        with self._lock:
+            job = self.jobs.get(name)
+            if job is not None:
+                job.progress = time.time()
+                if error:
+                    job.error = error
 
     def finish(self, name: str) -> None:
-        job = self.jobs[name]
-        job.finished = job.progress = time.time()
-        job.running = False
-        if job.error is None:
-            job.succeeded = job.finished
+        with self._lock:
+            job = self.jobs[name]
+            job.finished = job.progress = time.time()
+            job.running = False
+            if job.error is None:
+                job.succeeded = job.finished
 
     def snapshot(self, now: float | None = None) -> dict[str, object]:
         now = time.time() if now is None else now
-        overdue = [name for name, job in self.jobs.items() if now - job.progress > max(2 * job.interval, 300)]
-        degraded = [name for name, job in self.jobs.items() if job.error is not None]
+        with self._lock:
+            jobs_copy = {
+                name: (
+                    job.interval,
+                    job.progress,
+                    job.started,
+                    job.finished,
+                    job.succeeded,
+                    job.running,
+                    job.error,
+                )
+                for name, job in self.jobs.items()
+            }
+            subsystems_copy = dict(self.subsystems)
+            stopped = self.stopped
+        overdue = [name for name, item in jobs_copy.items() if now - item[1] > max(2 * item[0], 300)]
+        degraded = [name for name, item in jobs_copy.items() if item[6] is not None]
         return {
-            "heartbeat": now, "pid": os.getpid(),
-            "status": "stopped" if self.stopped else "unhealthy" if overdue else "degraded" if degraded else "ok",
-            "overdue_jobs": overdue, "degraded_jobs": degraded,
-            "jobs": {name: {
-                "interval": job.interval, "last_progress": job.progress,
-                "last_started": job.started, "last_finished": job.finished,
-                "last_success": job.succeeded, "running": job.running, "error": job.error,
-            } for name, job in self.jobs.items()},
+            "heartbeat": now,
+            "monotonic": time.monotonic(),
+            "pid": os.getpid(),
+            "status": "stopped" if stopped else "unhealthy" if overdue else "degraded" if degraded else "ok",
+            "overdue_jobs": overdue,
+            "degraded_jobs": degraded,
+            "subsystems": subsystems_copy,
+            "jobs": {
+                name: {
+                    "interval": item[0],
+                    "last_progress": item[1],
+                    "last_started": item[2],
+                    "last_finished": item[3],
+                    "last_success": item[4],
+                    "running": item[5],
+                    "error": item[6],
+                }
+                for name, item in jobs_copy.items()
+            },
         }
 
     def write(self) -> None:
@@ -78,18 +117,22 @@ class HealthMonitor:
                 handle.flush()
                 os.fsync(handle.fileno())
             _ = temporary.replace(self.path)
+            temporary = None
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
     async def start(self) -> None:
         self.stopped = False
-        self.write()
+        await asyncio.to_thread(self.write)
 
         async def heartbeat() -> None:
             while True:
                 await asyncio.sleep(30)
-                await asyncio.to_thread(self.write)
+                try:
+                    await asyncio.to_thread(self.write)
+                except Exception as error:
+                    logger.warning("Health heartbeat write failed (will retry): {}", type(error).__name__)
 
         self.task = asyncio.create_task(heartbeat(), name="health-heartbeat")
 
@@ -99,7 +142,10 @@ class HealthMonitor:
             _ = await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
         self.stopped = True
-        self.write()
+        try:
+            await asyncio.to_thread(self.write)
+        except Exception as error:
+            logger.warning("Health stop snapshot failed: {}", type(error).__name__)
 
 
 _MONITORS: dict[int, HealthMonitor] = {}
@@ -107,6 +153,10 @@ _MONITORS: dict[int, HealthMonitor] = {}
 
 def register_monitor(application: object, monitor: HealthMonitor) -> None:
     _MONITORS[id(application)] = monitor
+
+
+def get_monitor(application: object) -> HealthMonitor | None:
+    return _MONITORS.get(id(application))
 
 
 def unregister_monitor(application: object) -> None:
@@ -129,7 +179,7 @@ def check_health(path: Path, now: float | None = None) -> tuple[bool, str]:
         if not isinstance(heartbeat, (int, float)):
             return False, "missing heartbeat"
         age = (time.time() if now is None else now) - heartbeat
-        if age > 90 or age < -5:
+        if age > 90 or age < -60:
             return False, "event-loop heartbeat expired"
         if snapshot.get("status") not in {"ok", "degraded"}:
             return False, "process stopped or scheduler stalled"

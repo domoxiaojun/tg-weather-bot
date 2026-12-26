@@ -2,7 +2,7 @@
 
 Renders 2x supersampled (3240x2160 -> 1620x1080) PNG charts for hourly rain,
 hourly temperature, daily temperature, minutely rain, ocean tide, and typhoon
-tracks using Pillow + NumPy + SciPy with bundled CJK rounded typography.
+tracks using pure Pillow + NumPy with bundled CJK rounded typography.
 """
 
 from __future__ import annotations
@@ -10,22 +10,19 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from math import asin, ceil, cos, floor, log10, pow as fpow, radians, sin, sqrt
+from math import ceil, cos, floor, log10, pow as fpow, radians, sin, sqrt
 import os
 import threading
 from typing import cast, final, SupportsIndex
 
 from loguru import logger
-import matplotlib
-from matplotlib import font_manager
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.interpolate import PchipInterpolator
 
+from domain.locations import haversine_distance_km
 from domain.models import TideForecast, TropicalStorm, TyphoonWindRadius, WeatherData
 from services import chart_canvas as cc
 from services.chart_canvas import LegendStyle, RGBAColor, RGBColor, s, sf
-from utils.mpl_types import add_font
 
 type FloatArray = np.ndarray[tuple[int], np.dtype[np.float64]]
 type IntArray = np.ndarray[tuple[int], np.dtype[np.intp]]
@@ -37,8 +34,58 @@ def number_at(values: FloatArray | IntArray, index: SupportsIndex) -> float:
     return float(cast(float, values.item(int(index))))
 
 
-# Keep Matplotlib Agg backend configured for check_cjk_font compatibility.
-matplotlib.use("Agg")
+def pchip_interpolate(x: FloatArray, y: FloatArray, x_eval: FloatArray) -> FloatArray:
+    """Monotone piecewise cubic Hermite interpolation (Fritsch-Carlson / PCHIP).
+
+    Pure-NumPy replacement for ``scipy.interpolate.PchipInterpolator`` — zero
+    overshoot on sharp weather transitions and mathematically equivalent.
+    """
+    n = len(x)
+    if n < 2:
+        return cast(FloatArray, np.full_like(x_eval, number_at(y, 0) if n == 1 else np.nan, dtype=np.float64))
+    h = np.diff(x).astype(np.float64)
+    if np.any(h <= 0):
+        raise ValueError("x must be strictly increasing")
+    delta = cast(FloatArray, np.diff(y).astype(np.float64) / h)
+    if n == 2:
+        d0 = number_at(delta, 0)
+        return cast(FloatArray, number_at(y, 0) + d0 * (x_eval - number_at(x, 0)))
+
+    d = np.zeros(n, dtype=np.float64)
+    for k in range(1, n - 1):
+        d_prev = number_at(delta, k - 1)
+        d_next = number_at(delta, k)
+        if d_prev * d_next > 0.0:
+            h_prev = number_at(h, k - 1)
+            h_next = number_at(h, k)
+            w1 = 2.0 * h_next + h_prev
+            w2 = h_next + 2.0 * h_prev
+            d[k] = (w1 + w2) / (w1 / d_prev + w2 / d_next)
+
+    def _edge_slope(h0: float, h1: float, m0: float, m1: float) -> float:
+        slope = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+        if slope * m0 <= 0.0:
+            return 0.0
+        if (m0 * m1 <= 0.0) and abs(slope) > abs(3.0 * m0):
+            return 3.0 * m0
+        return slope
+
+    d[0] = _edge_slope(number_at(h, 0), number_at(h, 1), number_at(delta, 0), number_at(delta, 1))
+    d[n - 1] = _edge_slope(
+        number_at(h, n - 2), number_at(h, n - 3), number_at(delta, n - 2), number_at(delta, n - 3)
+    )
+
+    idx = cast(IntArray, np.clip(np.searchsorted(x, x_eval, side="right") - 1, 0, n - 2))
+    hk = h[idx]
+    t = (x_eval - x[idx]) / hk
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return cast(FloatArray, h00 * y[idx] + h10 * hk * d[idx] + h01 * y[idx + 1] + h11 * hk * d[idx + 1])
+
 
 # Logical layout geometry (1620 x 1080 space; scaled via cc.s / cc.sf)
 _PANEL_BOX: tuple[float, float, float, float] = (56.0, 178.0, 1564.0, 1002.0)
@@ -122,49 +169,15 @@ class Visualizer:
 
     @classmethod
     def _setup_style(cls) -> None:
-        """Detect bundled/system CJK font metadata (kept for check_cjk_font smoke test)."""
+        """Detect bundled/system CJK font metadata via the real Pillow font path."""
         with cls._style_lock:
             if cls._style_ready:
                 return
-
-            candidates = cls._discover_bundled_fonts() + cls._CJK_FONT_CANDIDATES
-            for regular_path, bold_path in candidates:
-                if not os.path.exists(regular_path):
-                    continue
-                try:
-                    add_font(regular_path)
-                    if bold_path != regular_path and os.path.exists(bold_path):
-                        add_font(bold_path)
-                    cls._cjk_font_family = font_manager.FontProperties(
-                        fname=regular_path
-                    ).get_name()
-                    break
-                except Exception:
-                    continue
-
-            if cls._cjk_font_family:
-                available = sorted(
-                    {
-                        int(entry.weight)
-                        for entry in font_manager.fontManager.ttflist
-                        if entry.name == cls._cjk_font_family and entry.weight
-                    }
-                )
-                if available:
-                    cls._weight_regular = min(available, key=lambda weight: abs(weight - 400))
-                    cls._weight_bold = min(available, key=lambda weight: abs(weight - 700))
-                    if cls._weight_bold == cls._weight_regular and len(available) >= 2:
-                        cls._weight_bold = max(available)
-
-            # Register only the discovered family + DejaVu Sans so findfont stays silent.
-            families = [f for f in (cls._cjk_font_family, "DejaVu Sans") if f]
-            matplotlib.rcdefaults()
-            matplotlib.rcParams.update({
-                "font.family": families,
-                "font.sans-serif": families,
-                "font.weight": cls._weight_regular,
-                "axes.unicode_minus": False,
-            })
+            prim_reg, prim_bold, _fb_reg = cc.pillow_font_status()
+            if prim_reg:
+                cls._cjk_font_family = os.path.splitext(os.path.basename(prim_reg))[0]
+                cls._weight_regular = 400
+                cls._weight_bold = 700 if (prim_bold and prim_bold != prim_reg) else 400
             cls._style_ready = True
 
     @classmethod
@@ -278,7 +291,7 @@ class Visualizer:
                     max(28, len(indices) * 16),
                 )
                 try:
-                    smooth_y = cast(FloatArray, PchipInterpolator(segment_x, segment_y)(smooth_x))
+                    smooth_y = pchip_interpolate(segment_x, segment_y, smooth_x)
                     segments.append((smooth_x, smooth_y))
                     continue
                 except (TypeError, ValueError):
@@ -867,19 +880,22 @@ class Visualizer:
             precip_series = amount if has_amount else intensity if has_intensity else None
             precip_style = "amount" if has_amount else "intensity"
             spells = cls.plan_hourly_rain_spells(precip_series, precip_style)
+            if spells:
+                span_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
+                sd = ImageDraw.Draw(span_layer)
+                for spell in spells:
+                    span_x0 = x_to_px(float(spell.head)) - bar_w / 2.0
+                    span_x1 = x_to_px(float(spell.tail)) + bar_w / 2.0
+                    sd.rounded_rectangle(
+                        (span_x0, bot_px - s(5), span_x1, bot_px),
+                        radius=s(2.5),
+                        fill=(56, 189, 248, 220),
+                    )
+                canvas.alpha_composite(span_layer)
             for spell in spells:
                 head, tail = spell.head, spell.tail
                 span_x0 = x_to_px(float(head)) - bar_w / 2.0
                 span_x1 = x_to_px(float(tail)) + bar_w / 2.0
-                # Glowing rain-span underline just above X baseline
-                span_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-                sd = ImageDraw.Draw(span_layer)
-                sd.rounded_rectangle(
-                    (span_x0, bot_px - s(5), span_x1, bot_px),
-                    radius=s(2.5),
-                    fill=(56, 189, 248, 220),
-                )
-                canvas.alpha_composite(span_layer)
 
                 span_pops = probability[head:tail + 1]
                 valid_span = span_pops[np.isfinite(span_pops)]
@@ -1481,6 +1497,7 @@ class Visualizer:
         grid_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
         gd = ImageDraw.Draw(grid_layer)
         gd.line([(span_left, bot_px), (span_right, bot_px)], fill=(255, 255, 255, 58), width=s(1.4))
+        threshold_pills: list[tuple[float, str, RGBColor]] = []
         for threshold, word, tag_col in (
             (2.5, "中雨", (56, 189, 248)),
             (8.0, "大雨", (129, 140, 248)),
@@ -1490,9 +1507,12 @@ class Visualizer:
                 continue
             py = y_to_px(threshold)
             cc.draw_dashed_line(gd, (span_left, py), (span_right, py), (255, 255, 255, 32), s(1.0), dash=s(6), gap=s(6))
-            canvas.alpha_composite(grid_layer)
-            grid_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-            gd = ImageDraw.Draw(grid_layer)
+            threshold_pills.append((py, word, tag_col))
+        # Now highlight line at start (drawn onto same overlay to avoid extra 26MB allocation)
+        now_x = x_to_px(0.0)
+        gd.rectangle((now_x - s(1.5), top_px, now_x + s(1.5), bot_px), fill=(255, 255, 255, 56))
+        canvas.alpha_composite(grid_layer)
+        for py, word, tag_col in threshold_pills:
             _ = cc.draw_pill(
                 canvas,
                 span_right + s(42),
@@ -1506,16 +1526,6 @@ class Visualizer:
                 pad_y=3,
                 bold=True,
             )
-        canvas.alpha_composite(grid_layer)
-
-        # Now highlight line at start
-        now_x = x_to_px(0.0)
-        now_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        ImageDraw.Draw(now_layer).rectangle(
-            (now_x - s(1.5), top_px, now_x + s(1.5), bot_px),
-            fill=(255, 255, 255, 56),
-        )
-        canvas.alpha_composite(now_layer)
 
         # Smooth area + glowing curve
         curve_col: RGBColor = (56, 189, 248)
@@ -1668,19 +1678,22 @@ class Visualizer:
                 glow_alpha=100,
             )
 
-        # High / low tide extreme markers with non-overlapping pills
-        stamp_to_index = {moment.strftime("%Y%m%d%H%M"): idx for idx, moment in enumerate(times)}
+        # High / low tide extreme markers placed by continuous timestamp interpolation
+        # (real tide extrema almost never land on an exact :00 hour boundary).
+        origin = times[0]
+        time_offsets = cast(FloatArray, np.array([(m - origin).total_seconds() for m in times], dtype=np.float64))
         obstacles: list[tuple[float, float, float, float]] = []
         clamp_x = (span_left + s(6), span_right - s(6))
         clamp_y = (top_px - s(10), bot_px - s(12))
 
         for extreme in forecast.extremes:
             naive = extreme.time.replace(tzinfo=None) if extreme.time.tzinfo else extreme.time
-            idx = stamp_to_index.get(naive.strftime("%Y%m%d%H%M"))
-            if idx is None:
+            offset_sec = (naive - origin).total_seconds()
+            if offset_sec < number_at(time_offsets, 0) - 1800 or offset_sec > number_at(time_offsets, -1) + 1800:
                 continue
-            px = x_to_px(float(idx))
-            py = y_to_px(number_at(heights, idx))
+            pos = float(np.interp(offset_sec, time_offsets, x))
+            px = x_to_px(pos)
+            py = y_to_px(float(extreme.height))
             marker_col: RGBColor = (251, 146, 60) if extreme.is_high else (56, 189, 248)
             cc.draw_glow_dot(canvas, px, py, 6.8, marker_col, halo_alpha=120)
 
@@ -1749,11 +1762,7 @@ class Visualizer:
 
     @staticmethod
     def _haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-        r_km = 6371.0
-        dlon = radians(lon2 - lon1)
-        dlat = radians(lat2 - lat1)
-        a = sin(dlat / 2.0) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2.0) ** 2
-        return 2.0 * r_km * asin(min(1.0, sqrt(a)))
+        return haversine_distance_km(lon1, lat1, lon2, lat2)
 
     @classmethod
     def _draw_wind_circle(

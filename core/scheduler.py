@@ -28,7 +28,8 @@ from services.health import HealthMonitor, job_progress
 from domain.models import WeatherData, HourlyForecast, TropicalStorm, WarningAlert, normalize_warning_level
 from domain.locations import parse_coordinates
 from domain.subscriptions import (
-    BriefDelivery, Subscription, ChatData, RainLevel, list_subscriptions, get_subscription, remove_subscription,
+    BriefDelivery, Subscription, ChatData, RainLevel, list_subscriptions, get_subscription,
+    prune_brief_history, remove_subscription,
 )
 from services.telegram_rich import FEATURE_SEND, RichBlock, photo_block, rich
 from services.typhoon import assess_storms, format_threat_summary
@@ -398,22 +399,24 @@ async def dispatch_daily_briefs(
                 continue
             try:
                 sent = None
+                keyboard = push_keyboard(record["location"], record["query"], "daily")
                 if delivery["outcome"] == "sent":
                     sent = await rich.send_rich(
                         context.bot, chat_id,
                         blocks=build_report_blocks(delivery["text"], weather=weather, collapse_tail=True),
                         message_thread_id=record["thread_id"],
-                        reply_markup=push_keyboard(record["location"], record["query"], "daily"),
+                        reply_markup=keyboard,
                     )
                 if sent is None:
                     _ = await context.bot.send_message(
                         chat_id=chat_id, text=delivery["text"], parse_mode=ParseMode.HTML,
                         message_thread_id=record["thread_id"],
+                        reply_markup=keyboard,
                     )
                 delivery["status"] = delivery["outcome"]
                 delivery["text"] = ""  # retain the outcome, not duplicated report bodies
+                _ = prune_brief_history(record, keep_days=14)
                 dirty.add(chat_id)
-                _ = await _persist_chat_data(app, {chat_id})
             except Forbidden:
                 _ = remove_subscription(data, "daily", record["id"])
                 dirty.add(chat_id)
@@ -958,6 +961,25 @@ def setup_scheduler(
             name="daily-brief",
         )
         daily_status = "ON"
+
+    if settings.persistence_backup_count > 0 and settings.persistence_backup_interval_hours > 0:
+        from utils.persistence_backup import DEFAULT_PERSISTENCE_PATH, rotate_persistence_backups
+
+        backup_interval = max(300.0, settings.persistence_backup_interval_hours * 3600.0)
+
+        async def _periodic_backup(_context: BotContext) -> None:
+            await asyncio.to_thread(
+                rotate_persistence_backups,
+                DEFAULT_PERSISTENCE_PATH,
+                settings.persistence_backup_count,
+            )
+
+        _ = job_queue.run_repeating(
+            tracked(_periodic_backup, "persistence-backup", backup_interval),
+            interval=backup_interval,
+            first=backup_interval,
+            name="persistence-backup",
+        )
 
     logger.info(
         "Scheduler initialized: Rain Alerts [{}], Daily Brief [{}], Warning Push [{}]",

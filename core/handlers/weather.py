@@ -108,7 +108,8 @@ class WeatherHandlers:
         from services.telegram_rich import FEATURE_SEND, bold, code, heading, paragraph, rich
 
         chat = update.effective_chat
-        last = last_location(context.chat_data)
+        thread = topic_id(update)
+        last = last_location(context.chat_data, context.user_data)
 
         # Quick-start card: the things a new user actually does next.
         if last.get("name"):
@@ -148,6 +149,7 @@ class WeatherHandlers:
                         paragraph(["查天气：直接发城市名，例如 ", code("北京"), " 或 ", code("北京明天")]),
                         paragraph("也可以点下面的按钮发送位置 📍"),
                     ],
+                    message_thread_id=thread,
                     reply_markup=location_keyboard,
                 )
             if intro_sent is None:
@@ -167,6 +169,7 @@ class WeatherHandlers:
                     context.bot,
                     chat.id,
                     blocks=[paragraph("下雨提前叫我、每天早上一份 AI 简报——点这里开启：")],
+                    message_thread_id=thread,
                     reply_markup=quick_keyboard,
                 )
             if quick_sent is None:
@@ -188,6 +191,7 @@ class WeatherHandlers:
                     paragraph(["查天气：", code("/tq 城市名")]),
                     paragraph("订阅降雨提醒/早安简报请点下面按钮（群共享）。"),
                 ],
+                message_thread_id=thread,
                 reply_markup=quick_keyboard,
             )
         if group_sent is None:
@@ -287,7 +291,7 @@ class WeatherHandlers:
         if args:
             location = join_location_args(args)
         else:
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             if last and last.get("coords"):
                 location = last["coords"]
             else:
@@ -311,7 +315,7 @@ class WeatherHandlers:
         args = context.args
         if not args:
             # Same convention as bare /tq: fall back to the last queried city.
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             if last and last.get("coords"):
                 args = [last["coords"]]
             else:
@@ -349,7 +353,7 @@ class WeatherHandlers:
             location_query, view_type, start_day, limit = parse_location_and_view(list(context.args))
         else:
             # 无参数时回落到上次查询的城市，新用户才给用法提示。
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             if last["coords"]:
                 location_query = last["coords"]
             else:
@@ -553,23 +557,21 @@ class WeatherHandlers:
             chart = await run_chart_render(Visualizer.draw_tide_chart, forecast)
 
         if rich.supports(FEATURE_SEND):
+            attachments: dict[str, InputFile] | None = None
+            send_blocks = list(blocks)
             if chart:
-                # Upload once so the chart can ride inside the rich message.
-                sent_photo = await context.bot.send_photo(
-                    chat_id=settings.super_admin_id or update.effective_chat.id,
-                    photo=InputFile(io.BytesIO(chart), filename="tide.png"),
-                    message_thread_id=None if settings.super_admin_id else topic_id(update),
-                    disable_notification=True,
+                send_blocks.insert(2, photo_block("attach://tide_chart", "潮位曲线"))
+                attachments = {"tide_chart": InputFile(io.BytesIO(chart), filename="tide.png")}
+            if (
+                await rich.send_rich(
+                    context.bot,
+                    update.effective_chat.id,
+                    blocks=send_blocks,
+                    message_thread_id=topic_id(update),
+                    attachments=attachments,
                 )
-                photos = sent_photo.photo
-                if photos and settings.super_admin_id:
-                    try:
-                        _ = await sent_photo.delete()
-                    except Exception:
-                        pass
-                    blocks.insert(2, photo_block(photos[-1].file_id, "潮位曲线"))
-                    chart = None
-            if await rich.send_rich(context.bot, update.effective_chat.id, blocks=blocks, message_thread_id=topic_id(update)) is not None:
+                is not None
+            ):
                 return
 
         lines = [f"🌊 <b>{escape(forecast.station.name)} 潮汐</b> · {forecast.date.strftime('%m-%d')}"]
@@ -593,11 +595,54 @@ class WeatherHandlers:
         if message is None or not message.text:
             return
         text = message.text.strip()
-        # 太长/多行的内容基本不是城市查询，安静忽略避免误伤闲聊。
-        if not text or len(text) > 20 or "\n" in text:
+        # 太长/多行/明显闲聊句子安静忽略，放宽到 48 字符以覆盖完整中文区县与英文城市名。
+        if not text or len(text) > 48 or "\n" in text or any(ch in text for ch in "。！？!?"):
             return
         context.args = text.split()
         await self.handle_weather_request(update, context)
+
+    async def handle_write_access_allowed(self, update: Update, context: BotContext) -> None:
+        """Welcome users invited via Bot API 10.5 ``https://t.me/botinvite/...`` links."""
+        message = update.effective_message
+        if message is None or message.write_access_allowed is None:
+            return
+        if message.write_access_allowed.api_kwargs.get("inviter") is None:
+            return
+        await self.start(update, context)
+
+    async def diag(self, update: Update, context: BotContext) -> None:
+        """/diag - 管理员脱敏运行状态自检（仅 SUPER_ADMIN_ID 可用）."""
+        user = update.effective_user
+        if not settings.super_admin_id or user is None or user.id != settings.super_admin_id:
+            return
+        from domain.payloads import as_object
+        from services.health import get_monitor
+        from utils.cache import cache
+
+        monitor = get_monitor(context.application)
+        snapshot: dict[str, object] = monitor.snapshot() if monitor is not None else {"status": "unknown", "jobs": {}}
+        unsupported = sorted(rich.unsupported_features) or ["无（全部可用）"]
+        provider_obj = self.deps.llm_service.provider
+        llm_label = f"{settings.llm_provider}/{getattr(provider_obj, 'model', 'none')}" if provider_obj else "disabled"
+        cache_stats = cache.stats()
+        lines = [
+            "🩺 <b>DomoWeather 诊断摘要</b>",
+            f"• 总体状态：<code>{escape(str(snapshot.get('status', 'unknown')))}</code>",
+            f"• 缓存后端：<code>{escape(str(cache_stats['backend']))}</code>（命中 {cache_stats['hits']} / 未命中 {cache_stats['misses']}）",
+            f"• LLM：{escape(llm_label)}",
+            f"• 彩云融合：<code>{'ON' if settings.enable_caiyun_api and settings.caiyun_api_token else 'OFF'}</code>",
+            f"• Bot API 降级能力：{escape(', '.join(unsupported))}",
+            f"• 订阅总会话数：<code>{len(context.application.chat_data)}</code>",
+        ]
+        jobs = as_object(snapshot.get("jobs"))
+        if jobs:
+            lines.append("• 定时任务：")
+            for name, raw_job in jobs.items():
+                job_obj = as_object(raw_job)
+                if job_obj:
+                    err = str(job_obj.get("error") or "ok")
+                    lines.append(f"  - <code>{escape(name)}</code>: {escape(err)}")
+        _ = await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def _offer_geo_choices(
         self,
@@ -677,7 +722,7 @@ class WeatherHandlers:
             return
 
         if not data:
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             not_found_keyboard = None
             if last.get("name"):
                 token = callback_location_token(last["name"], last.get("coords"))
@@ -694,11 +739,14 @@ class WeatherHandlers:
             )
             return
 
+        saved_loc = {
+            "coords": data.coords,
+            "name": data.location_name,
+        }
         if context.chat_data is not None:
-            context.chat_data["last_location"] = {
-                "coords": data.coords,
-                "name": data.location_name,
-            }
+            context.chat_data["last_location"] = saved_loc
+        if context.user_data is not None:
+            context.user_data["last_location"] = dict(saved_loc)
 
         if context.args and view_type == "daily":
             _, local_view, local_start, local_limit = parse_weather_request(list(context.args), data)

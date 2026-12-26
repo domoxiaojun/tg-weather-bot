@@ -7,17 +7,15 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from collections.abc import Sequence
 from domain.payloads import as_object, text_value, optional_text
-from telegram.constants import ParseMode
-
-from telegram.constants import ChatType
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 
 from core.config import settings
 from domain.subscriptions import (
-    ChatData, SubscriptionKind, RainLevel, add_subscription, find_subscription,
+    ChatData, Subscription, SubscriptionKind, RainLevel, add_subscription, find_subscription,
     get_subscription, list_subscriptions, new_subscription, remove_subscription,
 )
 from core.handlers.common import BotDependencies
-from core.handlers.messages import send_personal_text
+from core.handlers.messages import send_personal_text, topic_id
 from services.telegram_rich import FEATURE_SEND, RichBlock, bold, bullet_list, heading, paragraph, rich
 from services.telegram_rich import footer as footer_block
 from core.scheduler import (
@@ -241,6 +239,42 @@ def build_empty_subscription_blocks(kind: SubscriptionKind, prefix: (str) | None
     return blocks
 
 
+async def can_manage_group_subscription(
+    update: Update,
+    context: BotContext,
+    record: Subscription | None = None,
+    *,
+    creating: bool = False,
+) -> bool:
+    """Enforce ``GROUP_SUBSCRIPTION_POLICY`` for shared group subscriptions."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat is None or chat.type == ChatType.PRIVATE:
+        return True
+    policy = settings.group_subscription_policy
+    if policy == "all":
+        return True
+    if user is None:
+        return False
+    if settings.super_admin_id and user.id == settings.super_admin_id:
+        return True
+    if policy == "admin_or_creator":
+        if creating:
+            return True
+        if record is not None:
+            creator = record.get("created_by")
+            # Legacy records have no creator recorded; keep them editable.
+            if creator is None or creator == user.id:
+                return True
+    try:
+        member = await context.bot.get_chat_member(chat.id, user.id)
+        return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
+    except Exception:
+        # When admin lookup is unavailable (e.g. anonymous/restricted contexts),
+        # fail closed for admin_only and fail open only for legacy creation.
+        return False
+
+
 async def send_subscription_card(update: Update, context: BotContext, kind: SubscriptionKind, *, prefix: str | None = None) -> Message | None:
     """Send the subscription card: rich blocks in private chats, HTML fallback.
 
@@ -251,6 +285,7 @@ async def send_subscription_card(update: Update, context: BotContext, kind: Subs
         return None
     text, keyboard = render_subscription_list(context.chat_data, kind)
     chat = update.effective_chat
+    thread = topic_id(update)
     if text is None:
         empty_text, empty_keyboard = render_empty_card(context.chat_data, kind)
         if chat is not None and chat.type == ChatType.PRIVATE and rich.supports(FEATURE_SEND):
@@ -258,22 +293,25 @@ async def send_subscription_card(update: Update, context: BotContext, kind: Subs
                 context.bot,
                 chat.id,
                 blocks=build_empty_subscription_blocks(kind, prefix=prefix),
+                message_thread_id=thread,
                 reply_markup=empty_keyboard,
             )
             if sent is not None:
                 return sent
         combined = f"{prefix}\n\n{empty_text}" if prefix else empty_text
-        return await send_personal_text(update, context, combined, reply_markup=empty_keyboard)
+        return await send_personal_text(update, context, combined, message_thread_id=thread, reply_markup=empty_keyboard)
 
     if chat is not None and chat.type == ChatType.PRIVATE and rich.supports(FEATURE_SEND):
         blocks = build_subscription_blocks(context.chat_data, kind, prefix=prefix)
-        sent = await rich.send_rich(context.bot, chat.id, blocks=blocks, reply_markup=keyboard)
+        sent = await rich.send_rich(
+            context.bot, chat.id, blocks=blocks, message_thread_id=thread, reply_markup=keyboard
+        )
         if sent is not None:
             return sent
 
     combined = f"{escape(prefix)}\n\n{text}" if prefix else text
     return await send_personal_text(
-        update, context, combined, parse_mode=ParseMode.HTML, reply_markup=keyboard
+        update, context, combined, parse_mode=ParseMode.HTML, message_thread_id=thread, reply_markup=keyboard
     )
 
 
@@ -345,6 +383,13 @@ class SubscriptionHandlers:
             if legacy is not None and legacy["query"] == legacy["location"]:
                 record = legacy
         existed = record is not None
+        if not await can_manage_group_subscription(update, context, record, creating=not existed):
+            _ = await send_personal_text(
+                update,
+                context,
+                "⚠️ 仅群管理员或该订阅创建者可以修改本群共享订阅。",
+            )
+            return
         if record is None:
             if subscription_limit_reached(list_subscriptions(context.chat_data, kind)):
                 _ = await send_personal_text(
@@ -352,12 +397,18 @@ class SubscriptionHandlers:
                     reply_markup=subscription_limit_keyboard(kind),
                 )
                 return
-            record = new_subscription(kind, resolved.name, query=resolved.coords, timezone_name=resolved.timezone)
+            user = update.effective_user
+            record = new_subscription(
+                kind,
+                resolved.name,
+                query=resolved.coords,
+                timezone_name=resolved.timezone,
+                created_by=user.id if user is not None else None,
+            )
             add_subscription(context.chat_data, record)
         record["timezone"] = resolved.timezone
         record["query"] = resolved.coords
-        message = update.effective_message
-        record["thread_id"] = message.message_thread_id if message else None
+        record["thread_id"] = topic_id(update)
         if level is not None:
             record["rain_level"] = level
         if brief_time is not None:
@@ -411,6 +462,13 @@ class SubscriptionHandlers:
                 pass
         if record is None:
             prefix = f"你没有订阅 {location}，当前订阅如下："
+        elif not await can_manage_group_subscription(update, context, record):
+            _ = await send_personal_text(
+                update,
+                context,
+                "⚠️ 仅群管理员或该订阅创建者可以取消本群共享订阅。",
+            )
+            return
         else:
             removed = remove_subscription(context.chat_data, kind, record["id"])
             prefix = f"✅ 已取消 {removed} 的订阅。"

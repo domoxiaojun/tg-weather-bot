@@ -62,8 +62,8 @@ basedpyright 固定为 1.40.2、`recommended` 强度，覆盖业务代码、脚�
 
 - Select provider with `LLM_PROVIDER=openai` or `LLM_PROVIDER=gemini`.
 - OpenAI uses the official Python SDK `3.49.0` (HTTPX2 transport) and defaults to `gpt-5.6-sol` through the Responses API. Telegram and weather APIs continue to use HTTPX 0.28.
-- Gemini uses the native `generateContent` / `streamGenerateContent` protocol. Configure `GEMINI_API_KEY`, `GEMINI_MODEL` and optionally `GEMINI_API_BASE` (host or a base ending in `/v1beta` or `/v1`; gateway path prefixes are preserved). API keys use the `x-goog-api-key` header, and system instructions are sent separately from weather data.
-- For Gemini 4 Argon, set `GEMINI_MODEL=gemini-4-argon`. Both streaming and non-streaming report paths are covered by protocol tests. The project uses direct HTTP, so there is no installed Google SDK to upgrade; model access still depends on your account or gateway. The fallback model remains `gemini-2.5-flash` unless explicitly configured.
+- Gemini uses the official `google-genai` 3.12.0 SDK and defaults to the Interactions API. Configure `GEMINI_API_KEY`, `GEMINI_MODEL`, and optionally `GEMINI_API_BASE`. Set `GEMINI_API_MODE=generate_content` for a legacy gateway that only supports `generateContent` / `streamGenerateContent`. `GEMINI_API_VERSION` controls the Developer API version, and `GEMINI_THINKING_LEVEL` plus `GEMINI_MAX_OUTPUT_TOKENS` are optional generation controls.
+- Model access depends on the account, selected API version, and gateway. The fallback model remains `gemini-2.5-flash` unless explicitly configured.
 - `LLM_MODEL` is still supported as a legacy fallback when provider-specific model values are not set.
 - For GPT-5.6, tune reasoning with `OPENAI_REASONING_EFFORT=none|low|medium|high|xhigh|max` and output length tendency with `OPENAI_VERBOSITY=low|medium|high`; the migration baseline remains `medium`.
 - OpenAI defaults to `OPENAI_API_MODE=responses`; set `OPENAI_API_MODE=chat_completions` only for compatible proxies or legacy flows.
@@ -73,9 +73,12 @@ basedpyright 固定为 1.40.2、`recommended` 强度，覆盖业务代码、脚�
 - Only a completed response with nonempty cleaned body is successful. Empty, failed, timed-out or incomplete output is never cached; canceling one caller or failing its progress delivery does not interrupt other callers.
 - If AI reports feel slow, lower `OPENAI_REASONING_EFFORT`, set `OPENAI_VERBOSITY=low`, and set `OPENAI_MAX_OUTPUT_TOKENS`; `LLM_REPORT_TIMEOUT_SECONDS` (default 60s) controls when the bot gives up. Gemini HTTP timeout is configured with `GEMINI_TIMEOUT_SECONDS`.
 
-## Rich Messages (Bot API 10.1–10.4)
+## Rich Messages (Bot API 10.1–10.5)
 
 Rich output is **enabled by default** (`ENABLE_RICH_MESSAGES=true`) through a thin wrapper over PTB's public `Bot.do_api_request` escape hatch — `python-telegram-bot 22.8` is typed only through Bot API 10.0, so the newer methods are called directly while every surface keeps its MarkdownV2/HTML fallback.
+
+- **Bot API 10.5 compatibility**: `expandable_blockquote` emits the 10.5 `blocks` schema; `getMe` reads `BotFullInfo` fields; optional `AUTO_SYNC_BOT_SETTINGS=true` configures inline mode, location requests, 100% inline feedback, Guest Mode, and private-chat topic sidebar (`has_topic_sidebar`) via `setMySettings` on startup; private-chat replies preserve `message_thread_id`; invited users (`https://t.me/botinvite/...`) receive an automatic welcome.
+- **Bot API 9.4+ button icons & 10.3 interactive polish**: weather buttons carry QWeather `icon_custom_emoji_id` when custom weather emoji are enabled; private AI report drafts enable `can_stop` and honor `stopped_message_generation` updates; group ephemeral subscription/help cards edit in place via `editEphemeralMessageText`.
 
 - **Tables** for the hourly and daily views (real column alignment instead of emoji-prefixed text runs), with a full-width date separator row when the hourly table crosses midnight.
 - **Compact weather-card hierarchy**: realtime observations and daily details use separate two-column tables; all available life indices sit in their own two-column section immediately before air quality.
@@ -124,6 +127,7 @@ Polling 模式无需公开端口，但仓库 Compose 默认仍发布 `WEBHOOK_PO
 - `/report <city>` - **AI Weather Report** (Requires OpenAI/Gemini Key).
 - `/typhoon [city]` - Active tropical cyclones and whether they reach that location (basin NP only).
 - `/tide [coastal city]` - Nearest tide station's high/low tide table plus the tide curve.
+- `/diag` - Admin-only sanitized runtime diagnostics (`SUPER_ADMIN_ID`).
 - `/rain_sub <city> [level]` / `/rain_unsub <city>` / `/rain_my` - Manage rain alerts. Each subscription
   carries its own sensitivity: 全部降雨 (any measurable rain) / 一般降雨 (default, skips drizzle) /
   仅大雨 (≥8mm/h only, and never on probability alone). `/rain_my` opens a card (rich blocks in private

@@ -18,7 +18,7 @@ from telegram.ext import (
     CommandHandler,
     InlineQueryHandler,
     MessageHandler,
-    PicklePersistence,
+    TypeHandler,
     filters,
 )
 
@@ -38,7 +38,12 @@ from services.mcp_http import WeatherMCPListener
 from services.llm import LLMService
 from services.health import HealthMonitor, register_monitor, unregister_monitor
 from utils.cache import cache
-from utils.persistence_backup import preserve_pre_migration_backup, rotate_persistence_backups
+from utils.persistence_backup import (
+    AtomicPicklePersistence,
+    preserve_pre_migration_backup,
+    recover_corrupted_persistence,
+    rotate_persistence_backups,
+)
 from utils.weather_icons import describe_custom_emoji_status, reload_custom_emoji_map
 
 PERSISTENCE_PATH = "data/bot_data.pickle"
@@ -141,18 +146,36 @@ async def _register_bot_commands(application: BotApplication):
         except Exception as error:
             logger.warning(f"设置 Bot {label} 失败: {error}")
 
+    if settings.auto_sync_bot_settings:
+        from services.telegram_rich import rich
+
+        synced = await rich.set_my_settings(
+            application.bot,
+            supports_inline_queries=True,
+            inline_query_placeholder="输入城市名，如：北京 明天 / 台风 / 潮汐",
+            needs_inline_query_location=True,
+            inline_feedback_share_denominator=1,
+            supports_guest_queries=settings.enable_guest_mode,
+            has_topics_enabled=True if settings.enable_private_topic_sidebar else None,
+            has_topic_sidebar=True if settings.enable_private_topic_sidebar else None,
+        )
+        if synced:
+            logger.info("✅ Bot API 10.5 setMySettings 已同步")
+
     if settings.enable_guest_mode:
-        try:
-            me = await application.bot.get_me()
-            if me.supports_guest_queries:
+        from services.telegram_rich import rich
+
+        info = await rich.get_bot_full_info(application.bot)
+        if info is not None:
+            if info.get("supports_guest_queries"):
                 logger.info("✅ Telegram Guest Mode 已启用")
             else:
                 logger.warning(
                     "Guest Mode 代码已就绪，但 BotFather 尚未开启；"
-                    + "请在 BotFather MiniApp > Bot Settings > Guest Mode 中启用"
+                    + "可开启 AUTO_SYNC_BOT_SETTINGS=true 或在 BotFather MiniApp > Bot Settings > Guest Mode 中启用"
                 )
-        except Exception as error:
-            logger.warning(f"无法核对 Guest Mode 状态: {error}")
+            if info.get("has_topic_sidebar"):
+                logger.info("✅ Telegram 私聊话题侧边栏（Bot API 10.5）已启用")
 
 
 def create_app() -> BotApplication:
@@ -166,9 +189,11 @@ def create_app() -> BotApplication:
     reload_custom_emoji_map()
     logger.info(describe_custom_emoji_status())
     os.makedirs("data", exist_ok=True)
+    # Recover automatically from a truncated pickle before rotating backups.
+    _ = recover_corrupted_persistence(PERSISTENCE_PATH, settings.persistence_backup_count)
     # Snapshot the previous run's subscriptions before PTB starts rewriting it.
     rotate_persistence_backups(PERSISTENCE_PATH, settings.persistence_backup_count)
-    persistence = PicklePersistence[Data, Data, Data](filepath=PERSISTENCE_PATH, context_types=context_types())
+    persistence = AtomicPicklePersistence[Data, Data, Data](filepath=PERSISTENCE_PATH, context_types=context_types())
 
     weather_service = WeatherFusionService()
     deps = BotDependencies(
@@ -193,12 +218,22 @@ def create_app() -> BotApplication:
         await health.start()
         await _register_bot_commands(application)
         await external_api.start()
+        health.set_subsystem("external_api", "running" if settings.weather_api_enabled else "disabled")
         await mcp_listener.start()
+        health.set_subsystem("mcp", "running" if settings.weather_mcp_enabled else "disabled")
 
     async def close_resources(application: BotApplication):
-        await mcp_listener.stop()
-        await external_api.stop()
-        await health.stop()
+        from services.chart_cache import shutdown_chart_executor
+
+        for label, closer in (
+            ("mcp_listener", mcp_listener.stop),
+            ("external_api", external_api.stop),
+            ("health", health.stop),
+        ):
+            try:
+                await closer()
+            except Exception as error:
+                logger.warning("Shutdown step {} failed: {}", label, type(error).__name__)
         unregister_monitor(application)
         await cache.cancel_inflight()
         _ = await asyncio.gather(
@@ -207,6 +242,7 @@ def create_app() -> BotApplication:
             return_exceptions=True,
         )
         await cache.close()
+        shutdown_chart_executor()
 
     builder = (
         ApplicationBuilder()
@@ -233,17 +269,26 @@ def create_app() -> BotApplication:
     reports = ReportHandlers(deps)
     inline = InlineHandlers(deps)
     guest = GuestHandlers(deps)
-    callbacks = CallbackHandlers(deps, weather_handlers=weather, report_handlers=reports)
     subscriptions = SubscriptionHandlers(deps)
+    callbacks = CallbackHandlers(
+        deps,
+        weather_handlers=weather,
+        report_handlers=reports,
+        subscription_handlers=subscriptions,
+    )
 
+    # Bot API 10.3 stopped_message_generation lives in update.api_kwargs under PTB 22.8.
+    app.add_handler(TypeHandler(Update, reports.handle_stopped_generation), group=-1)
     if settings.enable_guest_mode:
         # Guest updates can contain command-like text and can belong to private
         # chats, so they must win group 0 before normal command/text handlers.
         app.add_handler(
             MessageHandler(filters.UpdateType.GUEST_MESSAGE, guest.handle_guest_message)
         )
+    app.add_handler(MessageHandler(filters.StatusUpdate.WRITE_ACCESS_ALLOWED, weather.handle_write_access_allowed))
     app.add_handler(CommandHandler("start", weather.start))
     app.add_handler(CommandHandler("help", guide_help_command))
+    app.add_handler(CommandHandler("diag", weather.diag))
     app.add_handler(CommandHandler("tq", weather.handle_weather_request))
     app.add_handler(CommandHandler("card", weather.card))
     app.add_handler(CommandHandler("chart", weather.chart))

@@ -37,7 +37,7 @@ SKYCON_MAP = {
     "STORM_SNOW": ("暴雪", "403"),
     "DUST": ("浮尘", "504"),
     "SAND": ("沙尘", "503"),
-    "WIND": ("大风", "900"),
+    "WIND": ("大风", "1006"),
 }
 
 @final
@@ -116,10 +116,13 @@ class CaiyunAdapter(WeatherAdapter):
 
     @classmethod
     def _probability_pct(cls, value: object) -> (float) | None:
-        if value in (None, ""):
+        """Caiyun v2.6 precipitation[].probability is already in [0, 100]."""
+        parsed = cls._optional_float(value)
+        if parsed is None:
             return None
-        probability = cls._safe_float(value)
-        return probability * 100 if probability <= 1 else probability
+        if parsed < 0 or parsed > 100:
+            return None
+        return parsed
 
     @staticmethod
     def _normalize_location(location: str) -> (tuple[str, str]) | None:
@@ -147,6 +150,8 @@ class CaiyunAdapter(WeatherAdapter):
             for marker in ("token", "auth", "quota", "credit", "balance", "次数", "额度", "余额")
         )
 
+    _GLOBAL_COOLDOWN_KEY = "caiyun:global:cooldown"
+
     async def _set_failure_cooldown(
         self,
         key: str,
@@ -156,16 +161,16 @@ class CaiyunAdapter(WeatherAdapter):
     ) -> None:
         from utils.cache import cache
 
+        is_account_failure = self._requires_long_cooldown(status_code, error_text)
         ttl = (
             settings.caiyun_cache_ttl_seconds
-            if self._requires_long_cooldown(status_code, error_text)
+            if is_account_failure
             else settings.caiyun_failure_cooldown_seconds
         )
-        await cache.set(
-            key,
-            {"status_code": status_code, "failure": True},
-            ttl=ttl,
-        )
+        payload = {"status_code": status_code, "failure": True}
+        await cache.set(key, payload, ttl=ttl)
+        if is_account_failure:
+            await cache.set(self._GLOBAL_COOLDOWN_KEY, payload, ttl=ttl)
 
     async def _get_payload(
         self,
@@ -185,14 +190,14 @@ class CaiyunAdapter(WeatherAdapter):
             logger.debug(f"Caiyun cache hit: {cache_location}")
             return as_object(cached)
 
-        if await cache.get(cooldown_key) is not None:
+        if await cache.get(self._GLOBAL_COOLDOWN_KEY) is not None or await cache.get(cooldown_key) is not None:
             logger.warning(f"Caiyun request skipped during failure cooldown: {cache_location}")
             return None
 
         async def fetch_payload() -> (ObjectMap) | None:
             # Another waiter may have established a cooldown before this loader
             # starts. Checking again avoids an unnecessary paid call.
-            if await cache.get(cooldown_key) is not None:
+            if await cache.get(self._GLOBAL_COOLDOWN_KEY) is not None or await cache.get(cooldown_key) is not None:
                 return None
 
             logger.info(f"Caiyun cache miss: {cache_location}")

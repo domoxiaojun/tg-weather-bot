@@ -1,48 +1,44 @@
-# Base Image
-FROM python:3.12-slim-trixie
+# Multi-stage build: resolve Python dependencies with uv, ship a minimal non-root runtime.
+FROM python:3.12-slim-trixie AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /usr/local/bin/uv
 
-# Set Environment Variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+
+FROM python:3.12-slim-trixie AS runtime
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
-    # matplotlib 字体缓存目录（避免容器内写 home 失败）
-    MPLCONFIGDIR=/tmp/matplotlib \
-    UV_LINK_MODE=copy
+    PATH="/app/.venv/bin:$PATH"
 
-# System deps: CJK fonts (Regular+Bold) for weather charts.
-# The official Python image already includes tzdata.
-# fonts-noto-cjk ≈ 90MB，提供 NotoSansCJK-Regular/Bold.ttc（图表字重探测依赖）
-# fontconfig 用于 fc-cache，确保 matplotlib 能扫到字体
+# System fallback CJK fonts for rare glyphs beyond the bundled GB2312 rounded font.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-noto-cjk=1:20240730+repack1-1 \
-        fontconfig=2.15.0-2.3 \
-    && fc-cache -f \
     && test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
     && test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc \
     && rm -rf /var/lib/apt/lists/*
 
-# Work Directory
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
 WORKDIR /app
 
-# Install Python Dependencies
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev && \
-    mkdir -p /tmp/matplotlib && \
-    uv run --frozen --no-dev python -c "import matplotlib.font_manager as fm; fm._load_fontmanager(try_read_cache=False)"
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
+COPY --chown=appuser:appuser . .
 
-# Copy Application Code
-COPY . .
+RUN mkdir -p /app/data /app/logs && chown -R appuser:appuser /app/data /app/logs
 
-# 项目自带圆体中文（思源柔黑，放在 resources/fonts/）装进系统字体目录并刷新缓存。
-# 目录为空（尚未提交字体文件）时静默跳过，镜像回退到 Noto CJK，不影响构建。
-RUN mkdir -p /usr/share/fonts/opentype/bundled && \
-    for font in resources/fonts/*.otf resources/fonts/*.ttf resources/fonts/*.ttc; do \
-        if [ -f "$font" ]; then cp "$font" /usr/share/fonts/opentype/bundled/; fi; \
-    done && \
-    fc-cache -f && \
-    uv run --frozen --no-dev python -c "import matplotlib.font_manager as fm; fm._load_fontmanager(try_read_cache=False)"
+USER appuser
 
-# Run the Bot
-CMD ["uv", "run", "--frozen", "--no-dev", "python", "main.py"]
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["/app/.venv/bin/python", "scripts/healthcheck.py"]
+
+CMD ["/app/.venv/bin/python", "main.py"]

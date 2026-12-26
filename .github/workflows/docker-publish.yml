@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
@@ -29,7 +28,17 @@ jobs:
     needs: validate
     name: Build and publish amd64/arm64 image
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - name: Validate manual tag format
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if ! [[ "${{ inputs.tag }}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid Docker image tag: ${{ inputs.tag }}" >&2
+            exit 1
+          fi
       - name: Check out
         uses: actions/checkout@v4
 

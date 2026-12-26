@@ -12,7 +12,7 @@ import re
 from telegram import InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
 
-from core.handlers.messages import send_personal_text
+from core.handlers.messages import send_personal_text, topic_id
 from services.telegram_rich import FEATURE_SEND, heading, rich
 from utils.rich_formatter import build_report_blocks
 from utils.formatter import styled_button
@@ -102,6 +102,7 @@ async def help_command(update: Update, context: BotContext):
             context.bot,
             chat.id,
             blocks=build_guide_blocks(GUIDE_DEFAULT_PAGE),
+            message_thread_id=topic_id(update),
             reply_markup=keyboard,
         )
         if sent is not None:

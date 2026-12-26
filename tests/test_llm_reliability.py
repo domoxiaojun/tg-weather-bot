@@ -185,8 +185,9 @@ class ProviderTerminalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gemini_terminal_reason_and_non_thought_text(self) -> None:
         for reason in ("STOP", "MAX_TOKENS", None):
-            provider = GeminiProvider("test")
-            await provider.client.aclose()
+            provider = GeminiProvider("test", api_mode="generate_content")
+            if provider.client is not None:
+                await provider.client.aclose()
             provider.client = gemini_httpx.AsyncClient(transport=gemini_httpx.MockTransport(lambda _request: gemini_httpx.Response(200, json={"candidates": [{"finishReason": reason, "content": {"parts": [{"text": "内部推理", "thought": True}, {"text": "天气正文"}]}}]})))
             try:
                 if reason == "STOP":

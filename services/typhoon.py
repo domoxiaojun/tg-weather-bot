@@ -7,16 +7,15 @@ that report no radii.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
-from math import asin, atan2, cos, degrees, radians, sin, sqrt
+from datetime import datetime, timezone
+from math import atan2, cos, degrees, radians, sin
 
 
 from loguru import logger
 
 from core.config import settings
+from domain.locations import haversine_distance_km
 from domain.models import TropicalStorm, TyphoonPoint
-
-EARTH_RADIUS_KM = 6371.0
 
 STORM_TYPE_LABELS = {
     "TD": "热带低压",
@@ -41,9 +40,7 @@ def storm_type_label(raw: str) -> str:
 
 
 def distance_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-    rlon1, rlat1, rlon2, rlat2 = map(radians, (lon1, lat1, lon2, lat2))
-    h = sin((rlat2 - rlat1) / 2) ** 2 + cos(rlat1) * cos(rlat2) * sin((rlon2 - rlon1) / 2) ** 2
-    return 2 * EARTH_RADIUS_KM * asin(min(1.0, sqrt(h)))
+    return haversine_distance_km(lon1, lat1, lon2, lat2)
 
 
 def bearing_deg(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
@@ -105,7 +102,7 @@ def assess_storm(storm: TropicalStorm, lon: float, lat: float) -> (StormThreat) 
             continue
         wind_label, level, gap = hit
         rank = [tier[1] for tier in WIND_CIRCLE_TIERS].index(wind_label)
-        if best_hit is None or rank < best_hit[0]:
+        if best_hit is None or rank < best_hit[0] or (rank == best_hit[0] and gap < best_hit[3]):
             best_hit = (rank, wind_label, level, gap, point)
 
     if best_hit is not None:
@@ -157,8 +154,11 @@ def hours_until(point_time: (datetime) | None) -> (float) | None:
     """Hours from now to a forecast point, or None if it has no timestamp."""
     if point_time is None:
         return None
-    now = datetime.now(point_time.tzinfo) if point_time.tzinfo else datetime.now()
-    delta = (point_time - now).total_seconds() / 3600
+    if point_time.tzinfo is not None:
+        now = datetime.now(timezone.utc)
+        delta = (point_time.astimezone(timezone.utc) - now).total_seconds() / 3600
+    else:
+        delta = (point_time - datetime.now()).total_seconds() / 3600
     return delta if delta > 0 else None
 
 

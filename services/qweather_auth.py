@@ -30,6 +30,8 @@ from core.config import settings
 MAX_TOKEN_TTL_SECONDS = 86400
 # Re-sign slightly before expiry so an in-flight request cannot use a dead token.
 REFRESH_MARGIN_SECONDS = 60
+# QWeather docs recommend backdating iat by 30s to absorb small clock skew.
+CLOCK_SKEW_BUFFER_SECONDS = 30
 
 
 def _b64url(raw: bytes) -> str:
@@ -73,7 +75,7 @@ class QWeatherJWTSigner:
         header = {"alg": "EdDSA", "kid": self.key_id}
         payload = {
             "sub": self.subject,
-            "iat": issued_at,
+            "iat": issued_at - CLOCK_SKEW_BUFFER_SECONDS,
             "exp": issued_at + self.ttl_seconds,
         }
         signing_input = ".".join(
@@ -88,7 +90,8 @@ class QWeatherJWTSigner:
     def token(self) -> str:
         """A valid token, re-signed only when the cached one is about to expire."""
         now = time.time()
-        if self._token is not None and now < self._expires_at - REFRESH_MARGIN_SECONDS:
+        margin = min(REFRESH_MARGIN_SECONDS, max(5, self.ttl_seconds // 3))
+        if self._token is not None and now < self._expires_at - margin:
             return self._token
         issued_at = int(now)
         self._token = self._sign(issued_at)

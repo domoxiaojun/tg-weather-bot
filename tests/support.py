@@ -91,6 +91,8 @@ class FakeGeo:
         self.geo: GeoLocation | None = parse_geo_location({
             "id": "101", "name": "珠海", "adm1": "广东省", "lon": coords[0], "lat": coords[1], "tz": "Asia/Shanghai",
         })
+        self.tide_stations: list[TideStation] = []
+        self.tide_forecast: TideForecast | None = None
 
     async def get_geo_location(self, location: str) -> GeoLocation | None:
         _ = location
@@ -105,12 +107,12 @@ class FakeGeo:
         return []
 
     async def get_tide_stations(self, lon: float, lat: float, limit: int = 5) -> list[TideStation]:
-        _ = lon, lat, limit
-        return []
+        _ = lon, lat
+        return self.tide_stations[:limit]
 
     async def get_tide(self, station: TideStation, target_date: date | None = None) -> TideForecast | None:
         _ = station, target_date
-        return None
+        return self.tide_forecast
 
 
 @final
@@ -171,12 +173,33 @@ class TelegramHarness:
     def respond(self, request: httpx.Request) -> httpx.Response:
         endpoint = request.url.path.rsplit("/", 1)[-1]
         payload: ObjectMap = {}
-        for key, values in parse_qs(request.content.decode()).items():
-            raw = values[0]
-            try:
-                payload[key] = decode_json(raw)
-            except ValueError:
-                payload[key] = raw
+        content_type = str(cast(object, request.headers.get("content-type", "")))
+        if "multipart/form-data" in content_type and "boundary=" in content_type:
+            boundary = content_type.split("boundary=", 1)[1].strip().strip('"').encode("ascii")
+            for part in request.content.split(b"--" + boundary):
+                if b"Content-Disposition:" not in part or b"\r\n\r\n" not in part:
+                    continue
+                head_raw, body_raw = part.split(b"\r\n\r\n", 1)
+                body_raw = body_raw.removesuffix(b"\r\n")
+                head = head_raw.decode("utf-8", errors="ignore")
+                if 'name="' not in head:
+                    continue
+                name = head.split('name="', 1)[1].split('"', 1)[0]
+                if 'filename="' in head:
+                    payload[name] = f"<file:{len(body_raw)}B>"
+                else:
+                    raw = body_raw.decode("utf-8", errors="replace")
+                    try:
+                        payload[name] = decode_json(raw)
+                    except ValueError:
+                        payload[name] = raw
+        else:
+            for key, values in parse_qs(request.content.decode()).items():
+                raw = values[0]
+                try:
+                    payload[key] = decode_json(raw)
+                except ValueError:
+                    payload[key] = raw
         if endpoint == "getMe":
             result: object = {"id": 1, "is_bot": True, "first_name": "Domo", "username": "DomoWeatherBot"}
         else:
@@ -208,14 +231,23 @@ class TelegramHarness:
     async def close(self) -> None:
         await self.bot.shutdown()
 
-    def context(self, chat_id: int | None = 42) -> BotContext:
-        return BotContext(self.app, chat_id=chat_id, user_id=42)
+    def context(self, chat_id: int | None = 42, *, user_id: int = 42) -> BotContext:
+        return BotContext(self.app, chat_id=chat_id, user_id=user_id)
 
-    def message(self, text: str = "", *, thread_id: int | None = None, guest: str | None = None, reply: Message | None = None, chat_id: int = 42) -> Message:
+    def message(
+        self,
+        text: str = "",
+        *,
+        thread_id: int | None = None,
+        guest: str | None = None,
+        reply: Message | None = None,
+        chat_id: int = 42,
+        user_id: int = 42,
+    ) -> Message:
         message = Message(
             message_id=1, date=datetime.now(timezone.utc), text=text,
             chat=Chat(chat_id, "private" if chat_id > 0 else "supergroup"),
-            from_user=User(42, "User", False), message_thread_id=thread_id,
+            from_user=User(user_id, "User", False), message_thread_id=thread_id,
             is_topic_message=True if thread_id is not None else None,
             guest_query_id=guest, reply_to_message=reply,
         )
@@ -227,10 +259,18 @@ class TelegramHarness:
         query.set_bot(self.bot)
         return Update(1, inline_query=query)
 
-    def callback_update(self, data: str, *, inline: bool = False, message: Message | None = None) -> Update:
+    def callback_update(
+        self,
+        data: str,
+        *,
+        inline: bool = False,
+        message: Message | None = None,
+        chat_id: int = 42,
+        user_id: int = 42,
+    ) -> Update:
         query = CallbackQuery(
-            "callback-1", User(42, "User", False), "chat-instance", data=data,
-            message=message or self.message() if not inline else None,
+            "callback-1", User(user_id, "User", False), "chat-instance", data=data,
+            message=(message or self.message(chat_id=chat_id, user_id=user_id)) if not inline else None,
             inline_message_id="inline-1" if inline else None,
         )
         query.set_bot(self.bot)

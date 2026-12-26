@@ -17,6 +17,8 @@ from domain.models import (
 )
 from utils.weather_icons import (  # noqa: F401  — re-export for existing imports
     WEATHER_ICONS as WEATHER_ICONS,
+    custom_emoji_id_for,
+    ui_icon_code,
     ui_icon_md,
     weather_icon as weather_icon,
     weather_icon_html as weather_icon_html,
@@ -248,7 +250,7 @@ def format_realtime_weather(
         data.now_wind_speed,
     )
     if wind_parts:
-        lines.append(f"{ui_icon_md('dust')} 风况: {' '.join(wind_parts)}")
+        lines.append(f"{ui_icon_md('wind')} 风况: {' '.join(wind_parts)}")
 
     moisture_parts: list[str] = []
     if data.now_humidity is not None:
@@ -731,14 +733,32 @@ class ButtonOptions(TypedDict, total=False):
     switch_inline_query_current_chat: str
 
 
-def styled_button(text: str, style: str | None = None, **kwargs: Unpack[ButtonOptions]) -> InlineKeyboardButton:
-    """Inline button with an optional Bot API 10.x colour.
+def styled_button(
+    text: str,
+    style: str | None = None,
+    *,
+    icon_code: str | None = None,
+    ui_icon: str | None = None,
+    **kwargs: Unpack[ButtonOptions],
+) -> InlineKeyboardButton:
+    """Inline button with optional Bot API 9.4+ custom emoji icon and 10.x colour.
 
-    ``style`` is not typed by PTB 22.8, so it rides along via ``api_kwargs``
-    (verified to reach ``to_dict``); older clients simply ignore it. Only
+    Both ``style`` and ``icon_custom_emoji_id`` ride along via ``api_kwargs``
+    (verified to reach ``to_dict``); older clients simply ignore them. Only
     semantic actions get colour — colouring everything is noise.
     """
-    return InlineKeyboardButton(text, api_kwargs={"style": style} if style else None, **kwargs)
+    extra: dict[str, object] = {}
+    if style:
+        extra["style"] = style
+    resolved_code = icon_code or (ui_icon_code(ui_icon) if ui_icon else None)
+    if resolved_code:
+        from core.config import settings
+
+        if settings.enable_custom_weather_emoji and settings.enable_button_custom_emoji:
+            emoji_id = custom_emoji_id_for(resolved_code)
+            if emoji_id:
+                extra["icon_custom_emoji_id"] = emoji_id
+    return InlineKeyboardButton(text, api_kwargs=extra or None, **kwargs)
 
 
 def callback_location_token(location_query: str, coords: (str) | None = None) -> str:
@@ -770,13 +790,13 @@ def get_weather_keyboard(
         # 图表模式：三种图表与天气卡片可互切，并提供回到文字天气的出口。
         keyboard = [
             [
-                InlineKeyboardButton("🌡️ 温度趋势", callback_data=f"chart|{token}|temp"),
-                InlineKeyboardButton("🌧️ 降水趋势", callback_data=f"chart|{token}|rain"),
-                InlineKeyboardButton("📅 逐日图", callback_data=f"chart|{token}|daily"),
+                styled_button("🌡️ 温度趋势", ui_icon="hot", callback_data=f"chart|{token}|temp"),
+                styled_button("🌧️ 降水趋势", ui_icon="rain", callback_data=f"chart|{token}|rain"),
+                styled_button("📅 逐日图", ui_icon="sun", callback_data=f"chart|{token}|daily"),
             ],
             [
-                InlineKeyboardButton("🪪 天气卡片", callback_data=f"chart|{token}|card"),
-                InlineKeyboardButton("📝 文字天气", callback_data=f"tq|{token}|default|0|0"),
+                styled_button("🪪 天气卡片", ui_icon="detail", callback_data=f"chart|{token}|card"),
+                styled_button("📝 文字天气", callback_data=f"tq|{token}|default|0|0"),
             ],
         ]
         return InlineKeyboardMarkup(keyboard)
@@ -793,8 +813,8 @@ def get_weather_keyboard(
             "🔄 刷新",
             callback_data=f"refresh|{token}|{current_args[0]}|{current_args[1]}|{current_args[2]}",
         ),
-        styled_button("🔔 降雨提醒", style="success", callback_data=f"sub|{token}"),
-        InlineKeyboardButton("📅 早安简报", callback_data=f"dsub|{token}"),
+        styled_button("🔔 降雨提醒", style="success", ui_icon="rain_alert", callback_data=f"sub|{token}"),
+        styled_button("📅 早安简报", ui_icon="day", callback_data=f"dsub|{token}"),
     ]
     keyboard = [row1]
 
@@ -809,15 +829,15 @@ def get_weather_keyboard(
     # 第三排：图表按钮 (可选)
     if show_charts:
         keyboard.append([
-            InlineKeyboardButton("🌡️ 温度图", callback_data=f"chart|{token}|temp"),
-            InlineKeyboardButton("🌧️ 降水图", callback_data=f"chart|{token}|rain"),
-            InlineKeyboardButton("📆 逐日图", callback_data=f"chart|{token}|daily"),
+            styled_button("🌡️ 温度图", ui_icon="hot", callback_data=f"chart|{token}|temp"),
+            styled_button("🌧️ 降水图", ui_icon="rain", callback_data=f"chart|{token}|rain"),
+            styled_button("📆 逐日图", ui_icon="sun", callback_data=f"chart|{token}|daily"),
         ])
 
     # 第四排：天气卡片（仅支持切图场景） + AI 日报 + 分享给别人
     bottom_row: list[InlineKeyboardButton] = []
     if show_charts:
-        bottom_row.append(InlineKeyboardButton("🪪 天气卡片", callback_data=f"chart|{token}|card"))
+        bottom_row.append(styled_button("🪪 天气卡片", ui_icon="detail", callback_data=f"chart|{token}|card"))
     bottom_row.extend([
         styled_button("🤖 AI日报", style="primary", callback_data=f"report|{token}"),
         InlineKeyboardButton("📤 分享", switch_inline_query=location_query),

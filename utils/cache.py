@@ -30,16 +30,45 @@ class CacheManager:
     def __init__(self):
         self.redis: RedisClient | None = None
         self._memory_cache: dict[str, tuple[(float) | None, str]] = {}
+        self._memory_cache_bytes = 0
+        self._memory_cache_max_bytes = 32 * 1024 * 1024
         self._redis_unavailable_until = 0.0
         self._redis_logged_ready = False
         self._last_memory_cleanup = 0.0
         self._memory_cache_max_items = 2048
         self._inflight: dict[str, asyncio.Task[object]] = {}
         self._redis_init_lock = asyncio.Lock()
+        self._hits = 0
+        self._misses = 0
+
+    def stats(self) -> dict[str, object]:
+        return {
+            "backend": "redis" if self.redis is not None else "memory",
+            "hits": self._hits,
+            "misses": self._misses,
+            "memory_items": len(self._memory_cache),
+            "memory_bytes": self._memory_cache_bytes,
+            "inflight": len(self._inflight),
+        }
+
+    def _pop_memory(self, key: str) -> tuple[(float) | None, str] | None:
+        entry = self._memory_cache.pop(key, None)
+        if entry is not None:
+            self._memory_cache_bytes = max(0, self._memory_cache_bytes - len(entry[1].encode("utf-8")))
+        return entry
+
+    def _put_memory(self, key: str, expires_at: (float) | None, json_value: str) -> None:
+        _ = self._pop_memory(key)
+        self._memory_cache[key] = (expires_at, json_value)
+        self._memory_cache_bytes += len(json_value.encode("utf-8"))
 
     def _cleanup_memory_cache(self):
         now = time.monotonic()
-        if now - self._last_memory_cleanup < 60 and len(self._memory_cache) <= self._memory_cache_max_items:
+        over_budget = (
+            len(self._memory_cache) > self._memory_cache_max_items
+            or self._memory_cache_bytes > self._memory_cache_max_bytes
+        )
+        if now - self._last_memory_cleanup < 60 and not over_budget:
             return
 
         self._last_memory_cleanup = now
@@ -49,19 +78,25 @@ class CacheManager:
             if expires_at is not None and expires_at <= now
         ]
         for key in expired_keys:
-            _ = self._memory_cache.pop(key, None)
+            _ = self._pop_memory(key)
 
-        overflow = len(self._memory_cache) - self._memory_cache_max_items
-        if overflow <= 0:
+        if (
+            len(self._memory_cache) <= self._memory_cache_max_items
+            and self._memory_cache_bytes <= self._memory_cache_max_bytes
+        ):
             return
 
         def expiry(key: str) -> float:
             value = self._memory_cache[key][0]
             return value if value is not None else float("inf")
 
-        sorted_keys = sorted(self._memory_cache, key=expiry)
-        for key in sorted_keys[:overflow]:
-            _ = self._memory_cache.pop(key, None)
+        for key in sorted(self._memory_cache, key=expiry):
+            if (
+                len(self._memory_cache) <= self._memory_cache_max_items
+                and self._memory_cache_bytes <= self._memory_cache_max_bytes
+            ):
+                break
+            _ = self._pop_memory(key)
 
     async def _get_redis(self):
         if self.redis is not None:
@@ -82,6 +117,7 @@ class CacheManager:
                 settings.redis_url,
                 decode_responses=True,
                 socket_connect_timeout=5,
+                socket_timeout=5,
             )))
             try:
                 _ = await client.ping()
@@ -102,41 +138,57 @@ class CacheManager:
                 self._redis_logged_ready = True
             return client
 
-    async def _mark_redis_failed(self, error: Exception):
-        logger.error(f"Redis操作失败: {error}，临时切换到内存缓存")
-        if self.redis is not None:
-            try:
-                await self.redis.aclose()
-            except Exception:
-                pass
-        self.redis = None
-        self._redis_unavailable_until = time.monotonic() + 30
+    async def _mark_redis_failed(self, error: Exception, failed_client: RedisClient | None = None):
+        async with self._redis_init_lock:
+            if failed_client is not None and self.redis is not failed_client:
+                return
+            logger.error(f"Redis操作失败: {error}，临时切换到内存缓存")
+            client = self.redis
+            self.redis = None
+            self._redis_unavailable_until = time.monotonic() + 30
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
 
     async def get(self, key: str) -> (object) | None:
         """获取缓存"""
         redis_client = None
+        raw_redis_value: str | None = None
         try:
             redis_client = await self._get_redis()
             if redis_client:
-                value = await redis_client.get(key)
-                if value is not None:
-                    return cast(object, json.loads(value))
-                # Fall through to the memory layer: entries written during a
-                # Redis outage must stay visible after Redis recovers.
+                raw_redis_value = await redis_client.get(key)
         except Exception as e:
             logger.error(f"缓存读取失败: {e}")
-            if self.redis is not None:
-                await self._mark_redis_failed(e)
+            if redis_client is not None:
+                await self._mark_redis_failed(e, redis_client)
             redis_client = None
+
+        if raw_redis_value is not None:
+            try:
+                parsed = cast(object, json.loads(raw_redis_value))
+                self._hits += 1
+                return parsed
+            except json.JSONDecodeError as err:
+                logger.warning(f"缓存条目损坏，跳过并删除 key={key}: {err}")
+                if redis_client is not None:
+                    try:
+                        _ = await redis_client.delete(key)
+                    except Exception:
+                        pass
 
         self._cleanup_memory_cache()
         cached = self._memory_cache.get(key)
         if not cached:
+            self._misses += 1
             return None
 
         expires_at, json_value = cached
         if expires_at is not None and expires_at <= time.monotonic():
-            _ = self._memory_cache.pop(key, None)
+            _ = self._pop_memory(key)
+            self._misses += 1
             return None
 
         if redis_client is not None:
@@ -148,13 +200,15 @@ class CacheManager:
                     remaining = max(1, int(expires_at - time.monotonic()))
                     inserted = await redis_client.set(key, json_value, ex=remaining, nx=True)
                 if self._memory_cache.get(key) == cached:
-                    _ = self._memory_cache.pop(key, None)
+                    _ = self._pop_memory(key)
                 if not inserted:
                     concurrent_value = await redis_client.get(key)
                     if concurrent_value is not None:
+                        self._hits += 1
                         return cast(object, json.loads(concurrent_value))
             except Exception as e:
                 logger.debug(f"缓存回填 Redis 失败: {e}")
+        self._hits += 1
         return cast(object, json.loads(json_value))
 
     async def set(self, key: str, value: object, ttl: (int) | None = None):
@@ -172,6 +226,7 @@ class CacheManager:
             await self.delete(key)
             return
 
+        redis_client: RedisClient | None = None
         try:
             redis_client = await self._get_redis()
             if redis_client:
@@ -179,29 +234,30 @@ class CacheManager:
                     _ = await redis_client.setex(key, ttl, json_value)
                 else:
                     _ = await redis_client.set(key, json_value)
-                _ = self._memory_cache.pop(key, None)
+                _ = self._pop_memory(key)
                 return
         except Exception as e:
             logger.error(f"缓存写入失败: {e}")
-            if self.redis is not None:
-                await self._mark_redis_failed(e)
+            if redis_client is not None:
+                await self._mark_redis_failed(e, redis_client)
 
         expires_at = time.monotonic() + ttl if ttl is not None else None
-        self._memory_cache[key] = (expires_at, json_value)
+        self._put_memory(key, expires_at, json_value)
         self._cleanup_memory_cache()
 
     async def delete(self, key: str):
         """删除缓存"""
+        redis_client: RedisClient | None = None
         try:
             redis_client = await self._get_redis()
             if redis_client:
                 _ = await redis_client.delete(key)
         except Exception as e:
             logger.error(f"缓存删除失败: {e}")
-            if self.redis is not None:
-                await self._mark_redis_failed(e)
+            if redis_client is not None:
+                await self._mark_redis_failed(e, redis_client)
         finally:
-            _ = self._memory_cache.pop(key, None)
+            _ = self._pop_memory(key)
 
     async def get_or_set(
         self,
@@ -222,7 +278,8 @@ class CacheManager:
             if cached is not None:
                 return cached
 
-        existing = self._inflight.get(key)
+        flight_key = f"__refresh__:{key}" if force_refresh else key
+        existing = self._inflight.get(flight_key)
         if existing is not None:
             logger.debug(f"Cache single-flight join: {key}")
             return await asyncio.shield(existing)
@@ -242,11 +299,11 @@ class CacheManager:
             return value
 
         task: asyncio.Task[object] = asyncio.create_task(load_value())
-        self._inflight[key] = task
+        self._inflight[flight_key] = task
 
         def discard_finished(done_task: asyncio.Task[object]) -> None:
-            if self._inflight.get(key) is done_task:
-                _ = self._inflight.pop(key, None)
+            if self._inflight.get(flight_key) is done_task:
+                _ = self._inflight.pop(flight_key, None)
             if not done_task.cancelled():
                 _ = done_task.exception()
 

@@ -193,7 +193,7 @@ class WeatherCardTests(unittest.TestCase):
         _ = _decode_png(rendered)
 
         key_before = chart_cache_key(weather, "card")
-        self.assertTrue(key_before.startswith("chart:v18:"))
+        self.assertTrue(key_before.startswith("chart:v19:"))
         weather.now_temp += 2
         self.assertNotEqual(key_before, chart_cache_key(weather, "card"))
 

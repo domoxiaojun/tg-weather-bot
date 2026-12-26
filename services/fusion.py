@@ -1,5 +1,5 @@
 from typing import final, cast
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pydantic import BaseModel
 from collections.abc import Sequence
 import asyncio
@@ -11,7 +11,7 @@ from adapters.caiyun import CaiyunAdapter
 from adapters.qweather import QWeatherAdapter, WeatherProfile, HourKey
 from core.config import settings
 from domain.models import WeatherData, HourlyForecast, DailyForecast
-from domain.locations import GeoLocation, resolve_effective_location
+from domain.locations import resolve_effective_location
 
 
 def model_field(model: BaseModel, name: str) -> object:
@@ -116,7 +116,14 @@ class WeatherFusionService:
         for caiyun_hour in caiyun_hours:
             if cls._hour_key(caiyun_hour.time) not in qweather_keys:
                 qweather_hours.append(caiyun_hour.model_copy(deep=True))
-        qweather_hours.sort(key=lambda hour: cls._hour_key(hour.time))
+
+        def sort_ts(hour: HourlyForecast) -> float:
+            moment = hour.time
+            if moment.tzinfo is not None and moment.utcoffset() is not None:
+                return moment.timestamp()
+            return moment.replace(tzinfo=timezone.utc).timestamp()
+
+        qweather_hours.sort(key=sort_ts)
         return enriched_feels_like
 
     @staticmethod
@@ -223,12 +230,6 @@ class WeatherFusionService:
                 if field in caiyun_air.pollutant_units:
                     qweather_air.pollutant_units[field] = caiyun_air.pollutant_units[field]
 
-    @staticmethod
-    def _geo_location_name(loc_info: GeoLocation, fallback: str) -> str:
-        name = loc_info.get("name") or fallback
-        adm1 = loc_info.get("adm1")
-        return f"{name}, {adm1}" if adm1 else name
-
     @classmethod
     def _merge_weather(
         cls,
@@ -246,11 +247,17 @@ class WeatherFusionService:
         if profile in {"full", "card", "hourly", "rain", "indices"}:
             cls._merge_air_quality(qweather_data, caiyun_data)
 
+        qweather_data.observed_warning_feeds.update(caiyun_data.observed_warning_feeds)
         if not qweather_data.alerts:
-            qweather_data.observed_warning_feeds.update(caiyun_data.observed_warning_feeds)
             if caiyun_data.alerts:
-                qweather_data.alerts = caiyun_data.alerts
+                qweather_data.alerts = [alert.model_copy(deep=True) for alert in caiyun_data.alerts]
                 qweather_data.field_sources["alerts"] = "caiyun"
+        elif caiyun_data.alerts:
+            existing_titles = {alert.title.strip().casefold() for alert in qweather_data.alerts}
+            for alert in caiyun_data.alerts:
+                if alert.title.strip().casefold() not in existing_titles:
+                    qweather_data.alerts.append(alert.model_copy(deep=True))
+                    existing_titles.add(alert.title.strip().casefold())
 
         if profile in {"full", "hourly", "rain"}:
             if not qweather_data.hourly and caiyun_data.hourly:
@@ -289,6 +296,12 @@ class WeatherFusionService:
         if qweather_data.timezone is None:
             qweather_data.timezone = caiyun_data.timezone
 
+        qweather_data.is_raining = bool(
+            qweather_data.is_raining
+            or (qweather_data.now_precip or 0) > 0
+            or any(item.precip > 0 for item in qweather_data.minutely[:6])
+            or any((hour.precip or 0) > 0 for hour in qweather_data.hourly[:3])
+        )
         qweather_data.source = "fusion"
         return qweather_data
 
@@ -340,30 +353,49 @@ class WeatherFusionService:
                 logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
                 return None
 
-        qweather_result, caiyun_result = await asyncio.gather(
-            qweather_task,
-            caiyun_task,
-            return_exceptions=True,
-        )
-        if isinstance(qweather_result, BaseException):
-            logger.error(f"Fusion: QWeather failed with {type(qweather_result).__name__}")
+        try:
+            qweather_data = await qweather_task
+        except Exception as error:
+            logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
             qweather_data = None
-        else:
-            qweather_data = qweather_result
 
-        if isinstance(caiyun_result, BaseException):
-            logger.error(f"Fusion: Caiyun failed with {type(caiyun_result).__name__}")
-            caiyun_data = None
-        else:
-            caiyun_data = caiyun_result
-
+        caiyun_data: WeatherData | None = None
         if qweather_data is None:
+            try:
+                caiyun_data = await caiyun_task
+            except Exception as error:
+                logger.error(f"Fusion: Caiyun failed with {type(error).__name__}")
+                caiyun_data = None
             if caiyun_data is not None:
                 caiyun_data.location_name = resolved.name
                 caiyun_data.timezone = resolved.timezone
                 caiyun_data.coords = coords
                 logger.warning("Fusion: QWeather weather failed; returning native Caiyun fallback")
             return caiyun_data
+
+        # Give Caiyun a bounded extra wait after QWeather finishes; if it is
+        # slow, return QWeather immediately while letting Caiyun populate its
+        # 1h cache in the background for subsequent requests.
+        try:
+            caiyun_data = await asyncio.wait_for(
+                asyncio.shield(caiyun_task),
+                timeout=settings.caiyun_fusion_wait_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Fusion: Caiyun exceeded {:.1f}s wait budget; returning QWeather while Caiyun finishes caching",
+                settings.caiyun_fusion_wait_seconds,
+            )
+
+            def _swallow(done: asyncio.Task[WeatherData | None]) -> None:
+                if not done.cancelled():
+                    _ = done.exception()
+
+            caiyun_task.add_done_callback(_swallow)
+            return qweather_data
+        except Exception as error:
+            logger.error(f"Fusion: Caiyun failed with {type(error).__name__}")
+            return qweather_data
 
         if caiyun_data is None:
             return qweather_data

@@ -13,7 +13,14 @@ from loguru import logger
 
 from adapters.base import WeatherAdapter
 from core.config import settings
-from domain.locations import GeoLocation, ResolvedLocation, parse_geo_location, parse_coordinates, resolve_effective_location
+from domain.locations import (
+    GeoLocation,
+    ResolvedLocation,
+    haversine_distance_km,
+    parse_coordinates,
+    parse_geo_location,
+    resolve_effective_location,
+)
 from domain.models import (
     AirQuality,
     HistoricalDaySummary,
@@ -86,9 +93,9 @@ class QWeatherAdapter(WeatherAdapter):
             try:
                 return {"Authorization": f"Bearer {self._jwt_signer.token()}"}
             except Exception as error:
-                # Never lose weather data over a signing hiccup if a key exists.
+                # Never silently downgrade when JWT auth is explicitly mandated.
                 logger.error(f"QWeather JWT signing failed: {error}")
-                if not self.api_key:
+                if settings.qweather_auth_mode == "jwt" or not self.api_key:
                     raise
         return {"X-QW-Api-Key": self.api_key or ""}
 
@@ -126,8 +133,24 @@ class QWeatherAdapter(WeatherAdapter):
         headers = self._auth_headers()
         url = f"{self.base_url}{endpoint}"
 
-        try:
-            response = await self.client.get(url, params=request_params, headers=headers)
+        max_attempts = 2
+        for attempt in range(max_attempts):
+            try:
+                response = await self.client.get(url, params=request_params, headers=headers)
+            except httpx.TransportError as error:
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(0.3)
+                    continue
+                logger.error(f"QWeather API Request Failed: {endpoint} - {error}")
+                return None
+            except Exception as e:
+                logger.error(f"QWeather API Request Failed: {endpoint} - {e}")
+                return None
+
+            if response.status_code in {502, 503, 504} and attempt + 1 < max_attempts:
+                await asyncio.sleep(0.3)
+                continue
+
             try:
                 data = as_object(decode_json(response.content))
             except ValueError:
@@ -158,17 +181,19 @@ class QWeatherAdapter(WeatherAdapter):
                 return None
 
             if endpoint.startswith(("/v7/", "/geo/")):
-                if data.get("code") == "200":
+                code = str(data.get("code") or "")
+                if code == "200":
                     logger.debug(f"QWeather API Success: {endpoint}")
                     return data
-                logger.warning(f"QWeather API Error: {endpoint} - {data.get('code')} - {data}")
+                if allow_data_unavailable and code == "204":
+                    logger.debug("QWeather optional v7/geo data unavailable (204): {}", endpoint)
+                    return self._unavailable_marker(endpoint)
+                logger.warning(f"QWeather API Error: {endpoint} - {code} - {data}")
                 return None
 
             logger.debug(f"QWeather API Success: {endpoint}")
             return data
-        except Exception as e:
-            logger.error(f"QWeather API Request Failed: {endpoint} - {e}")
-            return None
+        return None
 
     @staticmethod
     def _to_float(value: object, default: float = 0.0) -> float:
@@ -240,11 +265,15 @@ class QWeatherAdapter(WeatherAdapter):
     @staticmethod
     def _distance_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
         """Great-circle distance, used to detect a far-away geo match."""
-        from math import asin, cos, radians, sin, sqrt
+        return haversine_distance_km(lon1, lat1, lon2, lat2)
 
-        lon1, lat1, lon2, lat2 = map(radians, (lon1, lat1, lon2, lat2))
-        h = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
-        return 2 * 6371.0 * asin(min(1.0, sqrt(h)))
+    @staticmethod
+    def _cache_coord_key(coords: str) -> str:
+        """Bucket coordinate cache keys (~110m) to stop GPS jitter cache misses."""
+        parsed = parse_coordinates(coords)
+        if parsed is None:
+            return coords
+        return f"{parsed[0]:.3f},{parsed[1]:.3f}"
 
     @classmethod
     def _parse_coords(cls, location: str) -> tuple[float, float] | None:
@@ -650,9 +679,12 @@ class QWeatherAdapter(WeatherAdapter):
     def _map_daily_air_quality(
         self,
         air_data: (ObjectMap) | None,
+        *,
+        tz_name: str | None = None,
     ) -> dict[date, AirQuality]:
         if not air_data:
             return {}
+        target_zone = self._zone_or_none(tz_name) or self._zone_or_none(settings.timezone)
         records = air_data.get("days") or air_data.get("daily")
         mapped: dict[date, AirQuality] = {}
         for record in as_objects(records):
@@ -663,7 +695,11 @@ class QWeatherAdapter(WeatherAdapter):
             )
             air_quality = self._map_air_quality(record)
             if forecast_time is not None and air_quality is not None:
-                mapped[forecast_time.date()] = air_quality
+                if forecast_time.tzinfo is not None and target_zone is not None:
+                    local_day = forecast_time.astimezone(target_zone).date()
+                else:
+                    local_day = forecast_time.date()
+                mapped[local_day] = air_quality
         return mapped
 
     def _map_history(self, history_data: (ObjectMap) | None) -> (HistoricalDaySummary) | None:
@@ -770,7 +806,7 @@ class QWeatherAdapter(WeatherAdapter):
 
     async def get_tide(self, station: TideStation, target_date: date | None = None) -> (TideForecast) | None:
         """Tide table for one station and date (up to 10 days ahead)."""
-        target_date = target_date or datetime.now().date()
+        target_date = target_date or datetime.now(self._zone_or_none(settings.timezone)).date()
         stamp = target_date.strftime("%Y%m%d")
         data = await self._cached_request(
             f"qw:tide:{station.id}:{stamp}",
@@ -953,7 +989,18 @@ class QWeatherAdapter(WeatherAdapter):
 
     async def get_active_storms(self, basin: str = "NP") -> list[TropicalStorm]:
         """Every currently active storm in the basin, with tracks resolved."""
-        metas = [meta for meta in await self.get_storm_list(basin) if meta["is_active"]]
+        now_local = datetime.now(self._zone_or_none(settings.timezone))
+        years = [str(now_local.year)]
+        # A late-December storm can remain active into early January under the prior year.
+        if now_local.month == 1 and now_local.day <= 10:
+            years.append(str(now_local.year - 1))
+        seen_ids: set[str] = set()
+        metas: list[StormMeta] = []
+        for year in years:
+            for meta in await self.get_storm_list(basin, year):
+                if meta["is_active"] and meta["id"] not in seen_ids:
+                    seen_ids.add(meta["id"])
+                    metas.append(meta)
         if not metas:
             return []
         details = await asyncio.gather(
@@ -987,7 +1034,7 @@ class QWeatherAdapter(WeatherAdapter):
             # always fetched, while only the visible daily/AQI/warning fields
             # are added. This avoids paying for hourly, indices and history
             # data that the raster card cannot display.
-            "card": {"air", "warning", "daily"},
+            "card": {"air", "warning", "daily", "history"},
             "hourly": {"air", "air_hourly", "warning", "hourly"},
             "daily": {"air_daily", "warning", "daily"},
             "rain": {"minutely", "air", "warning", "hourly"},
@@ -1011,6 +1058,7 @@ class QWeatherAdapter(WeatherAdapter):
         loc_name = resolved.name
         grid_location = coords if resolved.grid else None
         coord_location = coords
+        cache_coord = self._cache_coord_key(coords)
 
         seconds_until_midnight = self._seconds_until_local_midnight(resolved_location.get("tz"))
         components = profile_components[profile]
@@ -1018,7 +1066,7 @@ class QWeatherAdapter(WeatherAdapter):
         requests: dict[str, Coroutine[object, object, ObjectMap | None]] = {}
         if grid_location:
             requests["now"] = self._cached_request(
-                f"qw:grid-now:{grid_location}",
+                f"qw:grid-now:{cache_coord}",
                 "/v7/grid-weather/now",
                 {"location": grid_location},
                 ttl=600,
@@ -1034,7 +1082,7 @@ class QWeatherAdapter(WeatherAdapter):
             )
         if "minutely" in components and settings.qweather_enable_minutely:
             requests["minutely"] = self._cached_request(
-                f"qw:minutely:{coord_location}",
+                f"qw:minutely:{cache_coord}",
                 "/v7/minutely/5m",
                 {"location": coord_location},
                 ttl=300,
@@ -1044,7 +1092,7 @@ class QWeatherAdapter(WeatherAdapter):
             )
         if "air" in components:
             requests["air"] = self._cached_request(
-                f"qw:air:v1:{coord_location}",
+                f"qw:air:v1:{cache_coord}",
                 f"/airquality/v1/current/{lat}/{lon}",
                 None,
                 ttl=3600,
@@ -1054,7 +1102,7 @@ class QWeatherAdapter(WeatherAdapter):
             )
         if "air_hourly" in components:
             requests["air_hourly"] = self._cached_request(
-                f"qw:air-hourly:v1:{coord_location}",
+                f"qw:air-hourly:v1:{cache_coord}",
                 f"/airquality/v1/hourly/{lat}/{lon}",
                 None,
                 ttl=3600,
@@ -1064,7 +1112,7 @@ class QWeatherAdapter(WeatherAdapter):
             )
         if "air_daily" in components:
             requests["air_daily"] = self._cached_request(
-                f"qw:air-daily:v1:{coord_location}",
+                f"qw:air-daily:v1:{cache_coord}",
                 f"/airquality/v1/daily/{lat}/{lon}",
                 None,
                 ttl=43200,
@@ -1074,7 +1122,7 @@ class QWeatherAdapter(WeatherAdapter):
             )
         if "warning" in components:
             requests["warning"] = self._cached_request(
-                f"qw:warning:v1:{coord_location}",
+                f"qw:warning:v1:{cache_coord}",
                 f"/weatheralert/v1/current/{lat}/{lon}",
                 {"localTime": "true"},
                 # Warnings are the only life-safety data here; keep them fresh
@@ -1088,7 +1136,7 @@ class QWeatherAdapter(WeatherAdapter):
             if grid_location:
                 grid_days = GRID_FALLBACK_DAYS.get(settings.qweather_daily_days, "7d")
                 requests["daily"] = self._cached_request(
-                    f"qw:grid-daily:{grid_days}:{grid_location}",
+                    f"qw:grid-daily:{grid_days}:{cache_coord}",
                     f"/v7/grid-weather/{grid_days}",
                     {"location": grid_location},
                     ttl=21600,
@@ -1108,7 +1156,7 @@ class QWeatherAdapter(WeatherAdapter):
                 # 1h TTL: QWeather refreshes hourly forecasts every hour, and a
                 # 6h-stale forecast made rain alerts judge hours already past.
                 requests["hourly"] = self._cached_request(
-                    f"qw:grid-hourly:{grid_hours}:{grid_location}",
+                    f"qw:grid-hourly:{grid_hours}:{cache_coord}",
                     f"/v7/grid-weather/{grid_hours}",
                     {"location": grid_location},
                     ttl=3600,
@@ -1213,7 +1261,7 @@ class QWeatherAdapter(WeatherAdapter):
                 if forecast_air.pm2p5 is not None:
                     hour.field_sources["pm2p5"] = "qweather"
 
-        daily_air = self._map_daily_air_quality(daily_air_data)
+        daily_air = self._map_daily_air_quality(daily_air_data, tz_name=resolved.timezone)
         for day in daily_list:
             forecast_air = daily_air.get(day.date.date())
             if forecast_air is not None:
@@ -1241,7 +1289,7 @@ class QWeatherAdapter(WeatherAdapter):
         update_time = (
             self._parse_datetime(now_data.get("updateTime"))
             or self._parse_datetime(now_weather.get("obsTime"))
-            or datetime.now()
+            or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
         )
 
         attributions: list[str] = []

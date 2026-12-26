@@ -51,3 +51,14 @@
 - Linux 容器实际构建及冒烟需在后续 CI 运行，本次只完成其工作流与发布依赖的本地静态验证。旧历史任务记录原样保留。
 
 后续交付授权：用户在修复验收后追加要求提交并推送本次改动至 `origin/main`；发布和部署仍不在本次范围内。
+
+# Gemini 官方 SDK 与 Interactions API 适配（2026-12-23）
+
+- [x] ✅ 核对官方 SDK 3.12.0 的异步 Interactions API、流式事件和自定义网关配置
+- [x] ✅ 将 google-genai 加入 pyproject.toml，并用 uv 更新 uv.lock 与 requirements.txt
+- [x] ✅ 扩展配置，支持 Gemini 协议模式、SDK API 版本、思考级别和输出 token 上限
+- [x] ✅ 重构 GeminiProvider，默认使用 Interactions API，保留 generateContent 兼容模式
+- [x] ✅ 适配非流式、流式、终态判断、思考内容过滤、错误处理、关闭资源和缓存指纹
+- [x] ✅ 更新 Gemini 协议测试、配置示例、README 和接入文档
+- [x] ✅ 运行最小必要验证，包括 Gemini 测试、全量测试、Ruff、basedpyright、编译和锁文件检查
+- [x] ✅ 根据验证结果修复问题并完成本计划

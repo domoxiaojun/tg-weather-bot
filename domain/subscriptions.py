@@ -2,8 +2,8 @@
 
 from collections.abc import MutableMapping
 from copy import deepcopy
-from datetime import datetime, timezone
-from typing import Literal, TypedDict, cast
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -35,6 +35,7 @@ class Subscription(TypedDict):
     last_rain_alert: datetime | None
     alert_seen: list[str]
     briefs: dict[str, BriefDelivery]
+    created_by: NotRequired[int | None]
 
 
 _LEGACY_KEYS = (
@@ -65,13 +66,37 @@ def _text(value: object, default: str = "") -> str:
 def new_subscription(
     kind: SubscriptionKind, location: str, *, query: str | None = None,
     timezone_name: str | None = None, thread_id: int | None = None,
+    created_by: int | None = None,
 ) -> Subscription:
-    return Subscription(
+    record = Subscription(
         id=uuid4().hex, kind=kind, location=location, query=query or location,
         timezone=timezone_name or settings.timezone, thread_id=thread_id,
         rain_level="normal", daily_time="08:00", rain_episode=False,
         last_rain_alert=None, alert_seen=[], briefs={},
     )
+    if created_by is not None:
+        record["created_by"] = created_by
+    return record
+
+
+def prune_brief_history(record: Subscription, *, keep_days: int = 14, today: date | None = None) -> bool:
+    """Drop old daily brief delivery markers so bot_data.pickle stays bounded."""
+    briefs = record.get("briefs")
+    if not briefs or len(briefs) <= keep_days:
+        return False
+    cutoff = (today or datetime.now(timezone.utc).date()) - timedelta(days=max(1, keep_days))
+    stale: list[str] = []
+    for day_key in briefs:
+        try:
+            parsed = date.fromisoformat(day_key)
+        except ValueError:
+            stale.append(day_key)
+            continue
+        if parsed < cutoff:
+            stale.append(day_key)
+    for key in stale:
+        _ = briefs.pop(key, None)
+    return bool(stale)
 
 
 def subscriptions(chat_data: ChatData) -> dict[str, Subscription]:

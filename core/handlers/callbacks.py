@@ -6,6 +6,7 @@ from domain.subscriptions import SubscriptionKind
 if TYPE_CHECKING:
     from core.handlers.weather import WeatherHandlers
     from core.handlers.report import ReportHandlers
+    from core.handlers.subscriptions import SubscriptionHandlers
 import io
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ from telegram.constants import ParseMode
 
 from core.handlers.common import BotDependencies
 from core.handlers.messages import edit_weather_view, send_text, topic_id
+from domain.subscriptions import get_subscription
 from services.chart_cache import (
     CHART_PROFILES,
     PreparedChart,
@@ -30,10 +32,25 @@ from utils.formatter import format_weather_response, get_weather_keyboard
 
 @final
 class CallbackHandlers:
-    def __init__(self, deps: BotDependencies, weather_handlers: "WeatherHandlers | None" = None, report_handlers: "ReportHandlers | None" = None):
+    def __init__(
+        self,
+        deps: BotDependencies,
+        weather_handlers: "WeatherHandlers | None" = None,
+        report_handlers: "ReportHandlers | None" = None,
+        subscription_handlers: "SubscriptionHandlers | None" = None,
+    ):
         self.deps = deps
         self.weather_handlers = weather_handlers
         self.report_handlers = report_handlers
+        self.subscription_handlers = subscription_handlers
+
+    @staticmethod
+    def _ephemeral_message_id(query: CallbackQuery) -> int | None:
+        message = query.message
+        if message is None:
+            return None
+        raw = message.api_kwargs.get("ephemeral_message_id")
+        return raw if isinstance(raw, int) else None
 
     @staticmethod
     async def _safe_answer(query: CallbackQuery | None, text: str | None = None, show_alert: bool = False) -> bool:
@@ -116,7 +133,6 @@ class CallbackHandlers:
             return
 
         if action == "tq" and location:
-            _ = await self._safe_answer(query, "⏳ 查询中...")
             await self._handle_weather_choice(update, context, data_parts)
             return
 
@@ -153,6 +169,21 @@ class CallbackHandlers:
             text, keyboard = build_guide(data_parts[1])
             message = query.message
             chat = message.chat if message is not None else None
+            ephemeral_id = self._ephemeral_message_id(query)
+            if (
+                ephemeral_id is not None
+                and chat is not None
+                and await rich.edit_ephemeral(
+                    context.bot,
+                    chat_id=chat.id,
+                    receiver_user_id=query.from_user.id,
+                    ephemeral_message_id=ephemeral_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+            ):
+                return
             if (
                 message is not None
                 and chat is not None and chat.type == "private"
@@ -214,9 +245,8 @@ class CallbackHandlers:
 
         if query.inline_message_id:
             # Inline has no chat to send into, so edit the message in place
-            # back to a chart-free weather view. This is the return path from
-            # the 图表 buttons — without it 「📝 文字天气」 dead-ends.
-            _ = await self._safe_answer(query, "⏳ 切换中...")
+            # back to a chart-free weather view. Defer answering on error so
+            # Telegram actually renders the alert instead of rejecting a 2nd answer.
             try:
                 weather_data = await self.deps.weather_service.get_fused_weather(
                     coords, profile=profile_for_view(view_type)
@@ -225,7 +255,7 @@ class CallbackHandlers:
                 logger.error(f"Inline text-weather fetch failed: {e}")
                 weather_data = None
             if not weather_data:
-                _ = await self._safe_answer(query, "未获取到天气数据", show_alert=True)
+                await self._notify(update, context, "未获取到天气数据")
                 return
             if await edit_weather_view(
                 context,
@@ -241,13 +271,15 @@ class CallbackHandlers:
                     view_type=view_type,
                 ),
             ):
+                _ = await self._safe_answer(query)
                 return
-            _ = await self._safe_answer(
-                query,
+            await self._notify(
+                update,
+                context,
                 "⚠️ 这条消息里无法切回文字天气，请在聊天中发送 /tq 城市。",
-                show_alert=True,
             )
             return
+        _ = await self._safe_answer(query, "⏳ 查询中...")
         if self.weather_handlers is None:
             await self._notify(update, context, "❌ 功能暂不可用")
             return
@@ -302,7 +334,7 @@ class CallbackHandlers:
         data_parts: list[str],
     ):
         """Change a rain subscription's sensitivity from /rain_my: lvl|{index}|{level}"""
-        from core.handlers.subscriptions import set_rain_level
+        from core.handlers.subscriptions import can_manage_group_subscription, set_rain_level
         from core.scheduler import rain_level_hint, rain_level_label
 
         query = update.callback_query
@@ -310,6 +342,10 @@ class CallbackHandlers:
             return
         if context.chat_data is None:
             _ = await self._safe_answer(query)
+            return
+        record = get_subscription(context.chat_data, "rain", data_parts[1])
+        if record is not None and not await can_manage_group_subscription(update, context, record):
+            _ = await self._safe_answer(query, "⚠️ 仅群管理员或创建者可修改本群订阅", show_alert=True)
             return
         level = data_parts[2]
 
@@ -329,13 +365,17 @@ class CallbackHandlers:
         data_parts: list[str],
     ):
         """Change a daily brief's push time from /daily_my: dtime|{index}|{HH:MM}"""
-        from core.handlers.subscriptions import set_daily_time
+        from core.handlers.subscriptions import can_manage_group_subscription, set_daily_time
 
         query = update.callback_query
         if query is None:
             return
         if context.chat_data is None:
             _ = await self._safe_answer(query)
+            return
+        record = get_subscription(context.chat_data, "daily", data_parts[1])
+        if record is not None and not await can_manage_group_subscription(update, context, record):
+            _ = await self._safe_answer(query, "⚠️ 仅群管理员或创建者可修改本群订阅", show_alert=True)
             return
 
         location = set_daily_time(context.chat_data, data_parts[1], data_parts[2])
@@ -357,12 +397,26 @@ class CallbackHandlers:
 
         if context.chat_data is None:
             return
+        message = query.message
+        chat = message.chat if message is not None else None
+        ephemeral_id = self._ephemeral_message_id(query)
         text, keyboard = render_subscription_list(context.chat_data, kind)
         if text is None:
             # Empty state still offers a way forward (➕ last city / flip card).
             text, keyboard = render_empty_card(context.chat_data, kind)
-            message = query.message
-            chat = message.chat if message is not None else None
+            if (
+                ephemeral_id is not None
+                and chat is not None
+                and await rich.edit_ephemeral(
+                    context.bot,
+                    chat_id=chat.id,
+                    receiver_user_id=query.from_user.id,
+                    ephemeral_message_id=ephemeral_id,
+                    text=text,
+                    reply_markup=keyboard,
+                )
+            ):
+                return
             if (
                 message is not None
                 and chat is not None and chat.type == "private"
@@ -383,10 +437,23 @@ class CallbackHandlers:
                     logger.debug(f"Subscription list refresh failed: {e}")
             return
 
+        if (
+            ephemeral_id is not None
+            and chat is not None
+            and await rich.edit_ephemeral(
+                context.bot,
+                chat_id=chat.id,
+                receiver_user_id=query.from_user.id,
+                ephemeral_message_id=ephemeral_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        ):
+            return
+
         # Rich edit only in private chats: group cards are ephemeral fallbacks,
         # and a failing edit there must not strike out FEATURE_EDIT globally.
-        message = query.message
-        chat = message.chat if message is not None else None
         if (
             message is not None
             and chat is not None and chat.type == "private"
@@ -414,7 +481,7 @@ class CallbackHandlers:
         data_parts: list[str],
     ):
         """One-tap unsubscribe from the /rain_my and /daily_my lists."""
-        from core.handlers.subscriptions import remove_subscription_entry
+        from core.handlers.subscriptions import can_manage_group_subscription, remove_subscription_entry
 
         query = update.callback_query
         if query is None:
@@ -428,6 +495,10 @@ class CallbackHandlers:
             return
 
         selected_kind: SubscriptionKind = "daily" if kind == "daily" else "rain"
+        record = get_subscription(context.chat_data, selected_kind, data_parts[2])
+        if record is not None and not await can_manage_group_subscription(update, context, record):
+            _ = await self._safe_answer(query, "⚠️ 仅群管理员或创建者可取消本群订阅", show_alert=True)
+            return
         removed = remove_subscription_entry(context.chat_data, selected_kind, data_parts[2])
         if removed is None:
             # List changed since the message was rendered; refresh it below.
@@ -553,13 +624,6 @@ class CallbackHandlers:
             limit = 0
         return view, start_day, limit
 
-    _VIEW_PROFILES = {
-        "hourly": "hourly",
-        "daily": "daily",
-        "rain": "rain",
-        "indices": "indices",
-    }
-
     async def _handle_view_switch(
         self,
         update: Update,
@@ -657,7 +721,7 @@ class CallbackHandlers:
                 refresh_qweather=True,
             )
             if not weather_data:
-                _ = await query.answer("未获取到天气数据", show_alert=True)
+                await self._notify(update, context, "未获取到天气数据")
                 return
 
             is_inline = query.inline_message_id is not None
@@ -687,7 +751,6 @@ class CallbackHandlers:
                 reply_markup=keyboard,
                 chart=chart,
             ):
-                _ = await self._safe_answer(query, "✅ 数据已更新")
                 return
 
             text = format_weather_response(
@@ -706,10 +769,8 @@ class CallbackHandlers:
                         parse_mode=ParseMode.MARKDOWN_V2,
                         reply_markup=keyboard,
                     )
-                _ = await self._safe_answer(query, "✅ 数据已更新")
             except Exception as e:
                 if "Message is not modified" in str(e):
-                    _ = await self._safe_answer(query, "暂无新数据")
                     return
                 if is_inline:
                     try:
@@ -718,7 +779,6 @@ class CallbackHandlers:
                             parse_mode=ParseMode.MARKDOWN_V2,
                             reply_markup=keyboard,
                         )
-                        _ = await self._safe_answer(query, "✅ 数据已更新")
                         return
                     except Exception:
                         pass
@@ -739,7 +799,10 @@ class CallbackHandlers:
             await self._notify(update, context, "请在与 Bot 的私聊或群组中订阅。")
             return
         _ = await self._safe_answer(query, "正在处理订阅…")
-        from core.handlers.subscriptions import SubscriptionHandlers
-        await SubscriptionHandlers(self.deps).subscribe_location(
+        handler = self.subscription_handlers
+        if handler is None:
+            from core.handlers.subscriptions import SubscriptionHandlers
+            handler = SubscriptionHandlers(self.deps)
+        await handler.subscribe_location(
             update, context, location, "daily" if kind == "daily" else "rain",
         )

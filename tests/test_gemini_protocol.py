@@ -7,14 +7,16 @@ _ = os.environ.setdefault("QWEATHER_API_KEY", "test-key")
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from collections.abc import AsyncIterator
-from typing import final, override
+from typing import cast, final, override
 from unittest.mock import patch
 
 import httpx
 
 from domain.payloads import ObjectMap, as_object, decode_json
-from services.llm import GeminiProvider, LLMService, ReportGenerationError
+from core.config import Settings
+from services.llm import GeminiProvider, GeminiSdkAsyncClient, LLMService, ReportGenerationError
 from tests.support import FakeRedis, override_settings, sample_weather
 from utils.cache import CacheManager
 
@@ -52,8 +54,9 @@ class GeminiStream(httpx.AsyncByteStream):
 
 
 async def streaming_provider(stream: GeminiStream, status: int = 200) -> GeminiProvider:
-    provider = GeminiProvider("test-key")
-    await provider.client.aclose()
+    provider = GeminiProvider("test-key", api_mode="generate_content")
+    if provider.client is not None:
+        await provider.client.aclose()
     provider.client = httpx.AsyncClient(transport=httpx.MockTransport(
         lambda _request: httpx.Response(status, headers={"content-type": "text/event-stream"}, stream=stream)
     ))
@@ -61,16 +64,64 @@ async def streaming_provider(stream: GeminiStream, status: int = 200) -> GeminiP
 
 
 class GeminiProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def test_gemini_api_base_rejects_inline_comment(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must not contain spaces"):
+            _ = Settings.model_validate({"gemini_api_base": "https://generativelanguage.googleapis.com (注意不要带说明)"})
+
+    async def test_interactions_sdk_non_streaming_and_streaming(self) -> None:
+        class FakeInteractions:
+            def __init__(self) -> None:
+                self.kwargs: dict[str, object] = {}
+
+            async def create(self, **kwargs: object) -> object:
+                self.kwargs = kwargs
+                if kwargs.get("stream"):
+                    async def events() -> AsyncIterator[object]:
+                        yield SimpleNamespace(event_type="step.delta", delta=SimpleNamespace(type="text", text="今天"))
+                        yield SimpleNamespace(event_type="step.delta", delta=SimpleNamespace(type="thought", text="内部"))
+                        yield SimpleNamespace(event_type="interaction.completed", interaction=SimpleNamespace(status="completed"))
+                    return events()
+                return SimpleNamespace(status="completed", output_text="今天晴朗。")
+
+        provider = GeminiProvider("test-key", api_mode="interactions")
+        self.assertIsNone(provider.client)
+        fake_interactions = FakeInteractions()
+        provider.sdk_client = cast(GeminiSdkAsyncClient, cast(object, SimpleNamespace(interactions=fake_interactions, aclose=lambda: asyncio.sleep(0))))
+        self.assertEqual(await provider.generate_report("系统", "天气"), "今天晴朗。")
+        self.assertEqual(
+            [part async for part in provider.generate_report_stream("系统", "天气")],
+            ["今天"],
+        )
+        self.assertEqual(fake_interactions.kwargs["store"], False)
+        self.assertEqual(fake_interactions.kwargs["automatic_continuation"], False)
+
+    async def test_interactions_sdk_incomplete_stream_is_rejected(self) -> None:
+        class FakeInteractions:
+            async def create(self, **kwargs: object) -> object:
+                _ = kwargs
+                async def events() -> AsyncIterator[object]:
+                    yield SimpleNamespace(event_type="step.delta", delta=SimpleNamespace(type="text", text="部分"))
+                    yield SimpleNamespace(event_type="interaction.completed", interaction=SimpleNamespace(status="incomplete"))
+                return events()
+
+        provider = GeminiProvider("test-key", api_mode="interactions")
+        provider.sdk_client = cast(GeminiSdkAsyncClient, cast(object, SimpleNamespace(interactions=FakeInteractions(), aclose=lambda: asyncio.sleep(0))))
+        with self.assertRaisesRegex(ReportGenerationError, "report_incomplete"):
+            _ = [part async for part in provider.generate_report_stream("系统", "天气")]
+
     async def test_argon_report_uses_native_protocol_in_both_modes(self) -> None:
         for streaming in (False, True):
             with self.subTest(streaming=streaming), override_settings(
                 llm_provider="gemini", gemini_api_key="test-key", gemini_api_base=None,
+                gemini_api_mode="generate_content",
+                gemini_api_version="v1beta",
                 gemini_model="gemini-4-argon", llm_streaming=streaming, llm_report_cache_ttl_seconds=0,
             ):
                 service = LLMService()
                 provider = service.provider
                 assert isinstance(provider, GeminiProvider)
-                await provider.client.aclose()
+                if provider.client is not None:
+                    await provider.client.aclose()
                 requests: list[httpx.Request] = []
 
                 def respond(request: httpx.Request) -> httpx.Response:
@@ -112,8 +163,9 @@ class GeminiProtocolTests(unittest.IsolatedAsyncioTestCase):
         ):
             for streaming in (False, True):
                 with self.subTest(base=base, streaming=streaming):
-                    provider = GeminiProvider("test-key", base_url=base, model="models/test-model")
-                    await provider.client.aclose()
+                    provider = GeminiProvider("test-key", base_url=base, model="models/test-model", api_mode="generate_content")
+                    if provider.client is not None:
+                        await provider.client.aclose()
 
                     def respond(request: httpx.Request) -> httpx.Response:
                         method = "streamGenerateContent" if streaming else "generateContent"

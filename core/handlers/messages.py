@@ -11,7 +11,7 @@ from domain.models import WeatherData
 from telegram.constants import ChatType, ParseMode
 
 from services.chart_cache import PreparedChart, remember_chart_file_id
-from services.telegram_rich import FEATURE_EPHEMERAL, FEATURE_SEND, RichBlock, photo_block, rich
+from services.telegram_rich import FEATURE_EDIT, FEATURE_EPHEMERAL, FEATURE_SEND, RichBlock, photo_block, rich
 from utils.formatter import format_weather_response
 from utils.rich_formatter import build_weather_blocks
 
@@ -102,16 +102,23 @@ async def send_personal_text(
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and user is not None:
         callback_query = update.callback_query
         callback_query_id = callback_query.id if callback_query else None
-        # Bot API 10.3 supports rich ephemeral messages. They keep the
-        # private-in-group semantics while making subscription/help cards
-        # easier to scan on mobile; plain ephemeral remains the fallback.
-        if rich.supports(FEATURE_SEND) and kwargs.get("parse_mode") == ParseMode.HTML:
+        thread = kwargs.get("message_thread_id")
+        if thread is None:
+            thread = topic_id(update)
+        # Bot API 10.3 supports rich ephemeral messages. Respect BOTH feature
+        # switches so disabling ephemeral messages never leaks ephemeral params.
+        if (
+            rich.supports(FEATURE_EPHEMERAL)
+            and rich.supports(FEATURE_SEND)
+            and kwargs.get("parse_mode") == ParseMode.HTML
+        ):
             params: ObjectMap = {"receiver_user_id": user.id}
             if callback_query_id:
                 params["callback_query_id"] = callback_query_id
             sent = await rich.send_rich(
                 context.bot, chat.id, html=text,
                 reply_markup=kwargs.get("reply_markup"),
+                message_thread_id=thread,
                 ephemeral_message_parameters=params,
             )
             if sent is not None:
@@ -121,10 +128,12 @@ async def send_personal_text(
             parse_mode=kwargs.get("parse_mode"),
             reply_markup=kwargs.get("reply_markup"),
             callback_query_id=callback_query_id,
+            message_thread_id=thread,
         )
         if sent is not None:
             return sent
 
+    _ = kwargs.setdefault("message_thread_id", topic_id(update))
     return await context.bot.send_message(chat_id=chat.id, text=text, **kwargs)
 
 
@@ -186,7 +195,7 @@ async def edit_weather_view(
 ) -> bool:
     """Edit a message to a weather view. Returns False if the caller must retry
     with the plain-text path (the rich attempt already fell back internally)."""
-    if rich.supports(FEATURE_SEND):
+    if rich.supports(FEATURE_EDIT):
         try:
             blocks = build_weather_blocks(data, view_type=view_type, days=days, start_day=start_day)
             blocks, attachments = _embed_weather_chart(blocks, chart)

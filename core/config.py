@@ -117,6 +117,12 @@ class Settings(BaseSettings):
     caiyun_failure_cooldown_seconds: int = Field(default=60, description="Caiyun temporary failure cooldown")
     caiyun_hourly_steps: int = Field(default=72, description="Caiyun hourly forecast steps")
     caiyun_daily_steps: int = Field(default=15, description="Caiyun daily forecast steps")
+    caiyun_fusion_wait_seconds: float = Field(
+        default=2.0,
+        ge=0.1,
+        le=10.0,
+        description="Max extra wait for Caiyun once QWeather returns; slow Caiyun still fills its 1h cache in background",
+    )
 
     
     # Infrastructure
@@ -131,6 +137,7 @@ class Settings(BaseSettings):
     weather_api_token: (str) | None = Field(default=None, description="Bearer token for internal weather API callers")
     weather_api_timeout_seconds: float = Field(default=45.0, description="Maximum wall-clock time for one internal weather API request")
     weather_api_max_concurrency: int = Field(default=4, description="Maximum concurrent internal weather API requests")
+    weather_api_max_connections: int = Field(default=32, ge=1, description="Maximum concurrent open TCP connections for the internal weather API")
     
     weather_mcp_enabled: bool = False
     weather_mcp_host: str = "127.0.0.1"
@@ -138,6 +145,8 @@ class Settings(BaseSettings):
     weather_mcp_public_origin: str = ""
     weather_mcp_tokens_file: str = ""
     weather_mcp_max_content_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    weather_mcp_max_connections: int = Field(default=32, ge=1, description="Maximum concurrent HTTP connections for the MCP listener")
+    weather_mcp_allow_refresh: bool = Field(default=False, description="Allow MCP clients to bypass QWeather caches via refresh_qweather=true")
 
     @model_validator(mode="after")
     def validate_public_mcp(self):
@@ -180,6 +189,14 @@ class Settings(BaseSettings):
             + "the bot must also be enabled under BotFather MiniApp > Guest Mode"
         ),
     )
+    auto_sync_bot_settings: bool = Field(
+        default=False,
+        description="Sync Bot API 10.5 settings via setMySettings on startup (inline placeholder/location/feedback, guest mode, topic sidebar)",
+    )
+    enable_private_topic_sidebar: bool = Field(
+        default=False,
+        description="Enable Bot API 10.5 private chat topic sidebar when AUTO_SYNC_BOT_SETTINGS=true",
+    )
     enable_custom_weather_emoji: bool = Field(
         default=True,
         description=(
@@ -189,6 +206,14 @@ class Settings(BaseSettings):
             + "resources/weather_custom_emoji.json (bundled). Bot owner needs "
             + "Premium for private/group/supergroup (Bot API 9.4)."
         ),
+    )
+    enable_button_custom_emoji: bool = Field(
+        default=True,
+        description="Attach Bot API 9.4+ icon_custom_emoji_id to weather keyboard buttons when custom weather emoji are enabled",
+    )
+    group_subscription_policy: Literal["all", "admin_or_creator", "admin_only"] = Field(
+        default="admin_or_creator",
+        description="Who may modify/remove shared group subscriptions: all, admin_or_creator, or admin_only",
     )
     weather_custom_emoji_map_path: str = Field(
         default="data/weather_custom_emoji.json",
@@ -269,6 +294,11 @@ class Settings(BaseSettings):
     )
     enable_rate_limiter: bool = Field(default=True, description="Use PTB's AIORateLimiter to respect Telegram flood limits")
     persistence_backup_count: int = Field(default=3, description="Rotated copies of the persistence file kept at startup; 0 disables")
+    persistence_backup_interval_hours: float = Field(
+        default=6.0,
+        ge=0.0,
+        description="Hours between periodic runtime backups of the persistence file; 0 disables",
+    )
 
     @field_validator("typhoon_watch_distance_km")
     @classmethod
@@ -353,12 +383,31 @@ class Settings(BaseSettings):
     gemini_api_key: (str) | None = Field(default=None, description="Google Gemini API Key")
     gemini_api_base: (str) | None = Field(default=None, description="Google Gemini API Base URL")
     gemini_model: (str) | None = Field(default=None, description="Google Gemini model name")
+    gemini_api_mode: str = Field(default="interactions", description="Gemini API mode: 'interactions' or 'generate_content'")
+    gemini_api_version: str = Field(default="v1beta", description="Gemini Developer API version used by google-genai")
+    gemini_thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] | None = Field(default=None, description="Optional Gemini thinking level")
+    gemini_max_output_tokens: int | None = Field(default=None, description="Optional Gemini maximum output tokens")
     gemini_timeout_seconds: float = Field(default=60.0, description="Gemini HTTP request timeout in seconds")
     llm_report_timeout_seconds: float = Field(default=60.0, description="AI weather report generation timeout in seconds")
     llm_streaming: bool = Field(default=True, description="Stream AI reports and progressively edit the Telegram message")
     llm_report_cache_ttl_seconds: int = Field(
         default=14400,
         description="AI weather report cache TTL in seconds; 0 disables the cache",
+    )
+    llm_max_concurrency: int = Field(
+        default=4,
+        ge=1,
+        description="Global maximum concurrent upstream LLM report generations",
+    )
+    llm_user_cooldown_seconds: float = Field(
+        default=15.0,
+        ge=0.0,
+        description="Minimum seconds between uncached AI report triggers per chat/user; 0 disables",
+    )
+    llm_daily_limit_per_chat: int = Field(
+        default=0,
+        ge=0,
+        description="Daily uncached AI report quota per chat/user; 0 disables",
     )
     llm_weather_report_prompt: (str) | None = Field(default=None, description="Custom system prompt for AI weather reports")
     llm_weather_report_prompt_file: (str) | None = Field(default=None, description="Path to a custom AI weather report prompt file")
@@ -371,6 +420,8 @@ class Settings(BaseSettings):
         "openai_api_base",
         "gemini_api_key",
         "gemini_api_base",
+        "gemini_api_version",
+        "gemini_thinking_level",
         "llm_weather_report_prompt_file",
         "webhook_url",
         "weather_api_token",
@@ -382,6 +433,18 @@ class Settings(BaseSettings):
             value = value.strip()
             return value or None
         return value
+
+    @field_validator("gemini_api_base")
+    @classmethod
+    def validate_gemini_api_base(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("gemini_api_base must be an http(s) URL with a valid hostname")
+        if any(character.isspace() for character in value):
+            raise ValueError("gemini_api_base must not contain spaces or inline comments")
+        return value.rstrip("/")
 
     @field_validator("bot_token", mode="before")
     @classmethod
@@ -540,6 +603,30 @@ class Settings(BaseSettings):
         allowed = {"openai", "gemini"}
         if value not in allowed:
             raise ValueError(f"llm_provider must be one of: {', '.join(sorted(allowed))}")
+        return value
+
+    @field_validator("gemini_api_mode")
+    @classmethod
+    def validate_gemini_api_mode(cls, value: str) -> str:
+        value = value.strip().lower()
+        allowed = {"interactions", "generate_content"}
+        if value not in allowed:
+            raise ValueError(f"gemini_api_mode must be one of: {', '.join(sorted(allowed))}")
+        return value
+
+    @field_validator("gemini_api_version")
+    @classmethod
+    def validate_gemini_api_version(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"v1", "v1beta", "v1alpha"}:
+            raise ValueError("gemini_api_version must be one of: v1, v1beta, v1alpha")
+        return value
+
+    @field_validator("gemini_max_output_tokens")
+    @classmethod
+    def validate_gemini_max_output_tokens(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("gemini_max_output_tokens must be greater than 0")
         return value
 
     @field_validator("openai_reasoning_effort")

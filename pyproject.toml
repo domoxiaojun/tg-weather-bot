@@ -11,19 +11,18 @@ dependencies = [
     "pydantic==2.14.3",
     "pydantic-settings==2.16.2",
     "httpx[http2,brotli]==0.28.1",
-    "matplotlib==3.11.2",
     "pillow==13.0.0",
     "redis==8.1.0",
     "loguru==0.8.0",
     "cryptography==50.0.2",
     "python-dotenv==1.2.4",
     "numpy==2.5.4",
-    "scipy==1.18.1",
     "openai==3.49.0",
     "uvloop==0.23.0 ; sys_platform != 'win32'",
     "mcp==2.3.0",
     "uvicorn==0.55.0",
     "starlette==1.10.0",
+    "google-genai==3.12.0",
 ]
 
 [project.optional-dependencies]

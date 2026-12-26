@@ -1,4 +1,4 @@
-"""Bot API 10.1–10.4 rich + ephemeral message support.
+"""Bot API 10.1–10.5 rich, ephemeral, and programmatic settings support.
 
 python-telegram-bot 22.8 only carries typed support through Bot API 10.0, so
 these newer methods are issued through :meth:`telegram.Bot.do_api_request` —
@@ -11,11 +11,12 @@ return ``None``/``False`` instead of raising. Capabilities the server rejects
 outright are remembered, so an unsupported deployment is probed once rather
 than on every message.
 
-Wire format verified against the Bot API 10.3 specification (2026-08-24):
-``InputRichMessage`` carries ``blocks``/``html``/``markdown`` (not
-``text``/``parse_mode``), table cells require ``align`` and ``valign``, and
-``sendRichMessageDraft`` is a private-chat-only 30-second preview that must be
-followed by ``sendRichMessage`` to persist the result.
+Wire format verified against the Bot API 10.5 specification (2026-11-22):
+``InputRichMessage`` carries ``blocks``/``html``/``markdown`` (never
+``text``/``parse_mode``), table cells require ``align`` and ``valign``,
+``InputRichBlockExpandableBlockQuotation`` carries ``blocks`` (not ``text``),
+and ``sendRichMessageDraft`` is a private-chat-only 30-second preview that must
+be followed by ``sendRichMessage`` to persist the result.
 """
 from typing import final
 
@@ -47,6 +48,8 @@ FEATURE_INLINE = "inline_rich_message"
 FEATURE_GUEST = "guest_rich_message"
 FEATURE_EPHEMERAL = "ephemeral_message"
 FEATURE_CALLBACK_EPHEMERAL = "callback_ephemeral_message"
+FEATURE_EDIT_EPHEMERAL = "edit_ephemeral_message"
+FEATURE_SET_SETTINGS = "set_my_settings"
 
 _draft_ids = itertools.count(1)
 
@@ -159,6 +162,7 @@ _BLOCK_TYPES = {
     "anchor",
     "list",
     "blockquote",
+    "expandable_blockquote",
     "pullquote",
     "collage",
     "slideshow",
@@ -178,9 +182,13 @@ def bullet_list(items: Sequence[RichText]) -> RichBlock:
     return {"type": "list", "items": [{"blocks": _as_blocks(item)} for item in items]}
 
 
-def expandable_blockquote(text: RichText, *, credit: (RichText) | None = None) -> RichBlock:
-    """Build a Bot API 10.3 expandable quotation block."""
-    block: RichBlock = {"type": "expandable_blockquote", "text": text}
+def expandable_blockquote(
+    content: RichText | Sequence[RichBlock],
+    *,
+    credit: (RichText) | None = None,
+) -> RichBlock:
+    """Build a Bot API 10.5 expandable quotation block (``blocks`` field)."""
+    block: RichBlock = {"type": "expandable_blockquote", "blocks": _as_blocks(content)}
     if credit is not None:
         block["credit"] = credit
     return block
@@ -348,10 +356,16 @@ class RichMessenger:
     def rich_enabled(self) -> bool:
         return bool(settings.enable_rich_messages)
 
+    @property
+    def unsupported_features(self) -> frozenset[str]:
+        return frozenset(self._unsupported)
+
     def supports(self, feature: str) -> bool:
-        if feature in {FEATURE_EPHEMERAL, FEATURE_CALLBACK_EPHEMERAL}:
+        if feature in {FEATURE_EPHEMERAL, FEATURE_CALLBACK_EPHEMERAL, FEATURE_EDIT_EPHEMERAL}:
             if not settings.enable_ephemeral_messages:
                 return False
+        elif feature == FEATURE_SET_SETTINGS:
+            pass
         elif feature == FEATURE_GUEST:
             if not settings.enable_guest_mode or not self.rich_enabled:
                 return False
@@ -409,7 +423,7 @@ class RichMessenger:
                 warnings.simplefilter("ignore", PTBUserWarning)
                 return cast(object, await bot.do_api_request(endpoint, api_kwargs=payload, return_type=return_type))
         except Exception as error:  # noqa: BLE001 - classified below, never re-raised
-            if feature == FEATURE_EDIT and isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
+            if feature in {FEATURE_EDIT, FEATURE_EDIT_EPHEMERAL} and isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
                 return True
             self._handle_error(feature, error)
             return None
@@ -489,6 +503,9 @@ class RichMessenger:
         *,
         blocks: Sequence[RichBlock] | None = None,
         html: (str) | None = None,
+        message_thread_id: (int) | None = None,
+        can_stop: bool = False,
+        keep_on_stop: bool = False,
     ) -> bool:
         """Stream a partial rich message (private chats only, 30s preview).
 
@@ -502,7 +519,100 @@ class RichMessenger:
             "draft_id": draft_id,
             "rich_message": rich_message(blocks=blocks, html=html),
         }
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        if can_stop:
+            payload["can_stop"] = True
+        if keep_on_stop:
+            payload["keep_on_stop"] = True
         result = await self._call(bot, "sendRichMessageDraft", payload, FEATURE_DRAFT)
+        return result is not None
+
+    async def get_bot_full_info(self, bot: Bot) -> ObjectMap | None:
+        """Read Bot API 10.5 ``BotFullInfo`` via ``getMe`` (compatible with PTB 22.8)."""
+        try:
+            me = await bot.get_me()
+            info = as_object(me.to_dict())
+            # PTB 22.8 keeps newer BotFullInfo fields in api_kwargs and to_dict().
+            for key, value in as_object(me.api_kwargs).items():
+                _ = info.setdefault(key, value)
+            return info
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"获取 BotFullInfo 失败: {error}")
+            return None
+
+    async def set_my_settings(
+        self,
+        bot: Bot,
+        *,
+        supports_inline_queries: bool | None = None,
+        inline_query_placeholder: str | None = None,
+        needs_inline_query_location: bool | None = None,
+        inline_feedback_share_denominator: int | None = None,
+        can_join_groups: bool | None = None,
+        can_read_all_group_messages: bool | None = None,
+        supports_guest_queries: bool | None = None,
+        has_topics_enabled: bool | None = None,
+        has_topic_sidebar: bool | None = None,
+        allows_users_to_create_topics: bool | None = None,
+        callback_query_mode: str | None = None,
+    ) -> bool:
+        """Bot API 10.5 ``setMySettings``: programmatically update bot configuration."""
+        if not self.supports(FEATURE_SET_SETTINGS):
+            return False
+        raw: dict[str, object] = {
+            "supports_inline_queries": supports_inline_queries,
+            "inline_query_placeholder": inline_query_placeholder,
+            "needs_inline_query_location": needs_inline_query_location,
+            "inline_feedback_share_denominator": inline_feedback_share_denominator,
+            "can_join_groups": can_join_groups,
+            "can_read_all_group_messages": can_read_all_group_messages,
+            "supports_guest_queries": supports_guest_queries,
+            "has_topics_enabled": has_topics_enabled,
+            "has_topic_sidebar": has_topic_sidebar,
+            "allows_users_to_create_topics": allows_users_to_create_topics,
+            "callback_query_mode": callback_query_mode,
+        }
+        payload: ObjectMap = {k: v for k, v in raw.items() if v is not None}
+        if not payload:
+            return True
+        result = await self._call(bot, "setMySettings", payload, FEATURE_SET_SETTINGS)
+        return result is True
+
+    async def edit_ephemeral(
+        self,
+        bot: Bot,
+        *,
+        chat_id: int | str,
+        receiver_user_id: int,
+        ephemeral_message_id: int,
+        text: str | None = None,
+        parse_mode: str | None = None,
+        blocks: Sequence[RichBlock] | None = None,
+        html: str | None = None,
+        reply_markup: ReplyMarkup | None = None,
+    ) -> bool:
+        """Bot API 10.2/10.3 ``editEphemeralMessageText`` for group personal cards."""
+        if not self.supports(FEATURE_EDIT_EPHEMERAL):
+            return False
+        payload: ObjectMap = {
+            "chat_id": chat_id,
+            "receiver_user_id": receiver_user_id,
+            "ephemeral_message_id": ephemeral_message_id,
+        }
+        if blocks is not None or html is not None:
+            if not self.supports(FEATURE_SEND):
+                return False
+            payload["rich_message"] = rich_message(blocks=blocks, html=html)
+        elif text is not None:
+            payload["text"] = text
+            if parse_mode is not None:
+                payload["parse_mode"] = parse_mode
+        else:
+            return False
+        if reply_markup is not None:
+            payload["reply_markup"] = _api_dict(reply_markup)
+        result = await self._call(bot, "editEphemeralMessageText", payload, FEATURE_EDIT_EPHEMERAL)
         return result is not None
 
     async def answer_inline_query(
@@ -579,6 +689,7 @@ class RichMessenger:
         parse_mode: (str) | None = None,
         reply_markup: ReplyMarkup | None = None,
         callback_query_id: (str) | None = None,
+        message_thread_id: (int) | None = None,
     ) -> (Message) | None:
         """Send a group message only one user can see. None → fall back.
 
@@ -601,6 +712,7 @@ class RichMessenger:
                 text=text,
                 parse_mode=parse_mode,
                 reply_markup=reply_markup,
+                message_thread_id=message_thread_id,
                 api_kwargs=extra,
             )
         except Exception as error:  # noqa: BLE001 - classified, never re-raised

@@ -1,6 +1,6 @@
-from typing import override
+from typing import override, Protocol, cast
 from typing import final, Literal
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from bisect import bisect_left, bisect_right
 from contextlib import aclosing
 from openai.types.responses import Response
@@ -21,8 +21,67 @@ from html import escape as html_escape, unescape as html_unescape
 from loguru import logger
 
 import openai
+from google import genai
+from google.genai import types as genai_types
 
 import httpx
+
+from services.weather_warnings import active_weather_warnings
+
+
+class GeminiDelta(Protocol):
+    type: str
+    text: str
+
+
+class GeminiInteractionState(Protocol):
+    status: str
+    output_text: str | None
+
+
+class GeminiInteractionEvent(Protocol):
+    event_type: str
+    delta: GeminiDelta | None
+    interaction: GeminiInteractionState | None
+
+
+class GeminiInteractionResponse(Protocol):
+    status: str
+    output_text: str | None
+
+
+class GeminiInteractionsResource(Protocol):
+    async def create(self, **kwargs: object) -> object: ...
+
+
+class GeminiSdkAsyncClient(Protocol):
+    interactions: GeminiInteractionsResource
+
+    async def aclose(self) -> None: ...
+
+
+class _ClosableStream(Protocol):
+    async def close(self) -> None: ...
+
+
+class _AClosableStream(Protocol):
+    async def aclose(self) -> None: ...
+
+
+def _compact_json_value(value: object) -> object:
+    """Recursively strip None values from dicts to cut LLM input token overhead."""
+    if isinstance(value, dict):
+        out: dict[object, object] = {}
+        for k, v in cast(dict[object, object], value).items():
+            if v is None:
+                continue
+            compacted = _compact_json_value(v)
+            if compacted is not None:
+                out[k] = compacted
+        return out
+    if isinstance(value, list):
+        return [_compact_json_value(item) for item in cast(list[object], value) if item is not None]
+    return value
 
 
 from core.config import DEFAULT_OPENAI_MODEL, settings
@@ -297,23 +356,91 @@ class OpenAIProvider(LLMProvider):
 
 @final
 class GeminiProvider(LLMProvider):
-    def __init__(self, api_key: str, base_url: (str) | None = None, model: str = "gemini-2.5-flash"):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: (str) | None = None,
+        model: str = "gemini-2.5-flash",
+        api_mode: str = "interactions",
+        api_version: str = "v1beta",
+        thinking_level: str | None = None,
+        max_output_tokens: int | None = None,
+    ):
         self.api_key = api_key
-        self.base_url = (base_url or "https://generativelanguage.googleapis.com").strip().rstrip("/")
-        if self.base_url.rsplit("/", 1)[-1] not in {"v1", "v1beta", "v1alpha"}:
-            self.base_url += "/v1beta"
+        self.api_mode = api_mode.strip().lower()
+        self.api_version = api_version.strip().lower()
+        self.thinking_level = thinking_level.strip().lower() if thinking_level else None
+        self.max_output_tokens = max_output_tokens
         self.model = model.removeprefix("models/")
-        self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.gemini_timeout_seconds, connect=min(10.0, settings.gemini_timeout_seconds))
-        )
+        self.base_url = self._normalize_base_url(base_url)
+        timeout = httpx.Timeout(settings.gemini_timeout_seconds, connect=min(10.0, settings.gemini_timeout_seconds))
+        self.sdk_client: GeminiSdkAsyncClient | None = None
+        self.client: httpx.AsyncClient | None = None
+        if self.api_mode == "interactions":
+            http_options = genai_types.HttpOptions(
+                base_url=self.base_url,
+                api_version=self.api_version,
+                timeout=int(settings.gemini_timeout_seconds * 1000),
+                async_client_args={"timeout": timeout},
+            )
+            self.sdk_client = cast(GeminiSdkAsyncClient, cast(object, genai.Client(api_key=api_key, http_options=http_options).aio))
+        else:
+            self.client = httpx.AsyncClient(timeout=timeout)
+
+    def _normalize_base_url(self, base_url: str | None) -> str | None:
+        if not base_url:
+            return None if self.api_mode == "interactions" else f"https://generativelanguage.googleapis.com/{self.api_version}"
+        value = base_url.strip().rstrip("/")
+        for version in ("v1beta", "v1alpha", "v1"):
+            if value.endswith(f"/{version}"):
+                self.api_version = version
+                return value.removesuffix(f"/{version}") if self.api_mode == "interactions" else value
+        if self.api_mode == "generate_content":
+            value += f"/{self.api_version}"
+        return value
 
     @override
     def cache_identity(self) -> ObjectMap:
-        return {**super().cache_identity(), "base_url": self.base_url, "api_mode": "generate_content"}
+        return {
+            **super().cache_identity(), "base_url": self.base_url, "api_mode": self.api_mode,
+            "api_version": self.api_version, "thinking_level": self.thinking_level,
+            "max_output_tokens": self.max_output_tokens,
+        }
+
+    @staticmethod
+    async def _close_interaction_stream(raw_stream: object) -> None:
+        close_fn = getattr(raw_stream, "close", None)
+        if callable(close_fn):
+            await cast(_ClosableStream, raw_stream).close()
+            return
+        aclose_fn = getattr(raw_stream, "aclose", None)
+        if callable(aclose_fn):
+            await cast(_AClosableStream, raw_stream).aclose()
+
+    def _http_client(self) -> httpx.AsyncClient:
+        if self.client is None:
+            timeout = httpx.Timeout(settings.gemini_timeout_seconds, connect=min(10.0, settings.gemini_timeout_seconds))
+            self.client = httpx.AsyncClient(timeout=timeout)
+        return self.client
 
     @override
     async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
-        response = await self.client.post(
+        if self.api_mode == "interactions":
+            response = await self._sdk().interactions.create(
+                model=self.model,
+                system_instruction=system_prompt,
+                input=user_prompt,
+                generation_config=self._generation_config(),
+                store=False,
+                stream=False,
+                automatic_continuation=False,
+                timeout=settings.gemini_timeout_seconds,
+            )
+            interaction = cast(GeminiInteractionResponse, response)
+            if interaction.status != "completed":
+                raise ReportGenerationError("report_incomplete")
+            return self._interaction_text(interaction)
+        response = await self._http_client().post(
             f"{self.base_url}/models/{self.model}:generateContent",
             json=self._build_payload(system_prompt, user_prompt),
             headers={"x-goog-api-key": self.api_key},
@@ -323,8 +450,52 @@ class GeminiProvider(LLMProvider):
 
     @override
     async def generate_report_stream(self, system_prompt: str, user_prompt: str) -> AsyncGenerator[str, None]:
+        if self.api_mode == "interactions":
+            raw_stream = await self._sdk().interactions.create(
+                model=self.model,
+                system_instruction=system_prompt,
+                input=user_prompt,
+                generation_config=self._generation_config(),
+                store=False,
+                stream=True,
+                automatic_continuation=False,
+                timeout=settings.gemini_timeout_seconds,
+            )
+            if not hasattr(raw_stream, "__aiter__"):
+                await self._close_interaction_stream(raw_stream)
+                raise ReportGenerationError("report_incomplete")
+            completed = False
+            yielded = False
+            final_text: str | None = None
+            try:
+                async for raw_event in cast(AsyncGenerator[object, None], raw_stream):
+                    event = cast(GeminiInteractionEvent, raw_event)
+                    event_type = event.event_type
+                    if event_type == "step.delta":
+                        delta = event.delta
+                        if delta is not None and delta.type == "text" and delta.text:
+                            yielded = True
+                            yield delta.text
+                    elif event_type == "error":
+                        raise ReportGenerationError("report_failed")
+                    elif event_type == "interaction.completed":
+                        state = event.interaction
+                        if state is None or state.status != "completed":
+                            raise ReportGenerationError("report_incomplete")
+                        maybe_text = getattr(state, "output_text", None)
+                        if isinstance(maybe_text, str) and maybe_text.strip():
+                            final_text = maybe_text.strip()
+                        completed = True
+                        break
+            finally:
+                await self._close_interaction_stream(raw_stream)
+            if not completed:
+                raise ReportGenerationError("report_incomplete")
+            if not yielded and final_text:
+                yield final_text
+            return
         completed = False
-        async with self.client.stream(
+        async with self._http_client().stream(
             "POST", f"{self.base_url}/models/{self.model}:streamGenerateContent",
             params={"alt": "sse"},
             headers={"x-goog-api-key": self.api_key},
@@ -372,15 +543,46 @@ class GeminiProvider(LLMProvider):
 
     @override
     async def aclose(self) -> None:
-        await self.client.aclose()
+        if self.sdk_client is not None:
+            await self.sdk_client.aclose()
+        if self.client is not None:
+            await self.client.aclose()
+
+    def _sdk(self) -> GeminiSdkAsyncClient:
+        if self.sdk_client is None:
+            raise RuntimeError("Gemini SDK is unavailable in generate_content mode")
+        return self.sdk_client
+
+    def _generation_config(self) -> ObjectMap:
+        config: ObjectMap = {}
+        if self.thinking_level:
+            config["thinking_level"] = self.thinking_level
+        if self.max_output_tokens is not None:
+            config["max_output_tokens"] = self.max_output_tokens
+        return config
+
+    @staticmethod
+    def _interaction_text(response: GeminiInteractionResponse) -> str:
+        text = response.output_text
+        if isinstance(text, str):
+            return text.strip()
+        raise ReportGenerationError("report_incomplete")
 
 
 
     def _build_payload(self, system_prompt: str, user_prompt: str) -> ObjectMap:
-        return {
+        payload: ObjectMap = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         }
+        gen_config: ObjectMap = {}
+        if self.max_output_tokens is not None:
+            gen_config["maxOutputTokens"] = self.max_output_tokens
+        if self.thinking_level:
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level.upper()}
+        if gen_config:
+            payload["generationConfig"] = gen_config
+        return payload
 
     @staticmethod
     def _candidate(data: ObjectMap) -> ObjectMap:
@@ -417,6 +619,7 @@ class ReportFlight:
     task: asyncio.Task[WeatherReportResult] | None = None
     queues: set[asyncio.Queue[str]] = field(default_factory=set)
     latest: str | None = None
+    waiters: int = 0
 
 
 @final
@@ -426,8 +629,49 @@ class LLMService:
         self._flights: dict[str, ReportFlight] = {}
         self._progress_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
+        self._semaphore_limit = max(1, settings.llm_max_concurrency)
+        self._semaphore = asyncio.Semaphore(self._semaphore_limit)
+        self._prompt_file_cache: tuple[str, float, str] | None = None
+        self._user_last_call: dict[str, float] = {}
+        self._daily_counts: dict[tuple[str, str], int] = {}
         if provider is None:
             self._setup_provider()
+
+    def _concurrency_semaphore(self) -> asyncio.Semaphore:
+        limit = max(1, settings.llm_max_concurrency)
+        if limit != self._semaphore_limit:
+            self._semaphore_limit = limit
+            self._semaphore = asyncio.Semaphore(limit)
+        return self._semaphore
+
+    def check_user_quota(self, scope_key: str) -> str | None:
+        """Optional per-chat/user cooldown and daily cap; returns error message or None."""
+        now_mono = time.monotonic()
+        cooldown = settings.llm_user_cooldown_seconds
+        if cooldown > 0:
+            last = self._user_last_call.get(scope_key)
+            if last is not None and (now_mono - last) < cooldown:
+                remaining = max(1, int(cooldown - (now_mono - last)))
+                return f"⏳ 操作过于频繁，请在 {remaining} 秒后再生成 AI 日报。"
+        daily_limit = settings.llm_daily_limit_per_chat
+        if daily_limit > 0:
+            today = datetime.now(timezone.utc).date().isoformat()
+            # Prune previous days lazily.
+            if len(self._daily_counts) > 1024:
+                self._daily_counts = {k: v for k, v in self._daily_counts.items() if k[1] == today}
+            if self._daily_counts.get((scope_key, today), 0) >= daily_limit:
+                return f"⚠️ 今日 AI 日报额度（{daily_limit} 次）已用完，请明天再试。"
+        return None
+
+    def record_user_call(self, scope_key: str) -> None:
+        self._user_last_call[scope_key] = time.monotonic()
+        if len(self._user_last_call) > 2048:
+            oldest = next(iter(self._user_last_call))
+            _ = self._user_last_call.pop(oldest, None)
+        if settings.llm_daily_limit_per_chat > 0:
+            today = datetime.now(timezone.utc).date().isoformat()
+            key = (scope_key, today)
+            self._daily_counts[key] = self._daily_counts.get(key, 0) + 1
 
     def _setup_provider(self) -> None:
         provider_type = settings.llm_provider.lower()
@@ -463,7 +707,11 @@ class LLMService:
             self.provider = GeminiProvider(
                 api_key=settings.gemini_api_key,
                 base_url=settings.gemini_api_base,
-                model=settings.gemini_model or settings.llm_model or "gemini-2.5-flash"
+                model=settings.gemini_model or settings.llm_model or "gemini-2.5-flash",
+                api_mode=settings.gemini_api_mode,
+                api_version=settings.gemini_api_version,
+                thinking_level=settings.gemini_thinking_level,
+                max_output_tokens=settings.gemini_max_output_tokens,
             )
         else:
             logger.error(f"Unsupported LLM provider: {provider_type}")
@@ -588,7 +836,7 @@ class LLMService:
             "selected_daily_forecast_date": (
                 self._date_text(selected_day.date) if selected_day else None
             ),
-            "has_alerts": bool(data.alerts),
+            "has_alerts": bool(active_weather_warnings(data, as_of=datetime.now(timezone.utc))),
         }
 
     def _format_weather_data(self, data: WeatherData) -> str:
@@ -675,7 +923,7 @@ class LLMService:
                     "source": alert.source,
                     "description": alert.text[:300],
                 }
-                for alert in data.alerts
+                for alert in active_weather_warnings(data, as_of=datetime.now(timezone.utc))
             ],
             "minutely_next_60m": [
                 {
@@ -787,15 +1035,16 @@ class LLMService:
             ),
             "air_quality_stations": data.air_stations or None,
         }
-        return json.dumps(payload, ensure_ascii=False, indent=2)
+        return json.dumps(_compact_json_value(payload), ensure_ascii=False, separators=(",", ":"))
 
     def _report_cache_key(self, data: WeatherData, target_date: date | None = None) -> str:
-        """Cache reports per location; alerts and rain-onset changes bust the key."""
+        """Cache reports per location; alerts and material weather shifts bust the key."""
+        active_alerts = active_weather_warnings(data, as_of=datetime.now(timezone.utc))
         alert_fp = ",".join(
             sorted("|".join((str(alert.alert_id or alert.title), alert.title, alert.level,
                              alert.pub_time.isoformat() if alert.pub_time else "",
                              alert.expire_time.isoformat() if alert.expire_time else "",
-                             alert.text)) for alert in data.alerts)
+                             alert.text)) for alert in active_alerts)
         )
         signals = self._build_risk_signals(data)
         # Bands are part of the cache identity, never labels shown to users.
@@ -808,10 +1057,20 @@ class LLMService:
             # tracks material changes when a provider omits that category.
             numeric_band = bisect_left((50, 100, 150, 200, 300), air.aqi) if air.aqi is not None else None
             air_band = (air.aqi_code, air.category or numeric_band)
+        wind_scale_high = False
+        try:
+            wind_scale_high = int(str(data.now_wind_scale).split("-")[-1]) >= settings.wind_alert_scale_threshold
+        except (TypeError, ValueError):
+            wind_scale_high = False
         advice_bands = (
             bisect_right(temperature_cutoffs, data.now_temp),
             bisect_right(temperature_cutoffs, feels_like) if feels_like is not None else None,
-            signals["heat_signal"], air_band,
+            signals["heat_signal"],
+            air_band,
+            data.now_text,
+            wind_scale_high,
+            bool(signals["rain_expected_today_or_tomorrow"]),
+            data.yesterday is not None,
         )
         prompt_fp = hashlib.sha256(self._build_system_prompt().encode("utf-8")).hexdigest()[:8]
         raw = "|".join(
@@ -825,7 +1084,9 @@ class LLMService:
                 str(self.provider.model if self.provider else ""),
                 repr((settings.openai_api_base, settings.gemini_api_base, settings.openai_api_mode,
                       settings.openai_reasoning_effort, settings.openai_verbosity,
-                      settings.openai_temperature, settings.openai_max_output_tokens)),
+                      settings.openai_temperature, settings.openai_max_output_tokens,
+                      settings.gemini_api_mode, settings.gemini_api_version,
+                      settings.gemini_thinking_level, settings.gemini_max_output_tokens)),
                 alert_fp,
                 f"rain={int(bool(signals['rain_now_or_soon']))}",
                 repr(advice_bands),
@@ -833,7 +1094,7 @@ class LLMService:
             )
         )
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-        return f"llmreport:v4:{digest}"
+        return f"llmreport:v5:{digest}"
 
     def preview_stream_text(self, partial: str) -> str:
         """Make an in-flight stream chunk safe to render as Telegram HTML."""
@@ -877,7 +1138,9 @@ class LLMService:
                         _ = listener.get_nowait()
                     listener.put_nowait(text)
 
-            flight.task = asyncio.create_task(self._generate_report_once(data, on_progress=publish, target_date=target_date))
+            flight.task = asyncio.create_task(
+                self._generate_report_once(data, on_progress=publish, target_date=target_date, cache_key=key)
+            )
 
             def retire(done: asyncio.Task[WeatherReportResult]) -> None:
                 if self._flights.get(key) is flight:
@@ -887,6 +1150,7 @@ class LLMService:
 
             flight.task.add_done_callback(retire)
 
+        flight.waiters += 1
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
         if on_progress is not None:
             flight.queues.add(queue)
@@ -905,21 +1169,30 @@ class LLMService:
         progress_task = asyncio.create_task(consume_progress()) if on_progress is not None else None
         if progress_task is not None:
             self._progress_tasks.add(progress_task)
+        cancelled = False
         try:
             assert flight.task is not None
             return await asyncio.shield(flight.task)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
+            flight.waiters = max(0, flight.waiters - 1)
             flight.queues.discard(queue)
             if progress_task is not None:
                 self._progress_tasks.discard(progress_task)
                 _ = progress_task.cancel()
                 _ = await asyncio.gather(progress_task, return_exceptions=True)
+            # Only stop the upstream LLM call when the LAST waiting caller gave up.
+            if cancelled and flight.waiters == 0 and flight.task is not None and not flight.task.done():
+                _ = flight.task.cancel()
 
     async def _generate_report_once(
         self,
         data: WeatherData,
         on_progress: (Callable[[str], Awaitable[None]]) | None = None,
         *, target_date: date | None = None,
+        cache_key: str | None = None,
     ) -> WeatherReportResult:
         """Generate a report while preserving machine-readable failure state.
 
@@ -938,7 +1211,7 @@ class LLMService:
         # "now" — a 12:00 stamp on conclusions drawn from 08:00 data misleads.
         time_line = f"🕐 数据时间：{data.update_time.strftime('%m月%d日 %H:%M')}"
 
-        cache_key = self._report_cache_key(data, target_date)
+        cache_key = cache_key or self._report_cache_key(data, target_date)
         if settings.llm_report_cache_ttl_seconds > 0:
             cached = await cache.get(cache_key)
             if is_object(cached) and isinstance(cached.get("text"), str) and cached.get("text"):
@@ -955,13 +1228,17 @@ class LLMService:
                            + f"当前当地日期：{data.local_today.isoformat()}。若为停机补发，请明确说明，不能把当前实况当作过去日期的实况。\n"
                            + user_prompt)
         started_at = time.perf_counter()
+        first_token_at: float | None = None
 
         async def consume() -> str:
+            nonlocal first_token_at
             if not settings.llm_streaming:
                 return await provider.generate_report(system_prompt, user_prompt)
             parts: list[str] = []
             async with aclosing(provider.generate_report_stream(system_prompt, user_prompt)) as stream:
                 async for delta in stream:
+                    if first_token_at is None and delta:
+                        first_token_at = time.perf_counter()
                     parts.append(delta)
                     if on_progress is not None:
                         await on_progress("".join(parts))
@@ -969,20 +1246,24 @@ class LLMService:
 
         try:
             timeout_seconds = settings.llm_report_timeout_seconds
-            logger.info(
-                "Generating LLM report for {} using {} model={} timeout={}s streaming={}...",
-                data.location_name,
-                settings.llm_provider,
-                provider.model,
-                timeout_seconds,
-                settings.llm_streaming,
-            )
-            text = await asyncio.wait_for(consume(), timeout=timeout_seconds)
+            async with self._concurrency_semaphore():
+                logger.info(
+                    "Generating LLM report for {} using {} model={} timeout={}s streaming={} prompt_bytes={}...",
+                    data.location_name,
+                    settings.llm_provider,
+                    provider.model,
+                    timeout_seconds,
+                    settings.llm_streaming,
+                    len(user_prompt.encode("utf-8")),
+                )
+                text = await asyncio.wait_for(consume(), timeout=timeout_seconds)
             elapsed = time.perf_counter() - started_at
+            ttft = (first_token_at - started_at) if first_token_at is not None else elapsed
             logger.info(
-                "LLM report generated for {} in {:.1f}s ({} chars).",
+                "LLM report generated for {} in {:.1f}s (ttft={:.1f}s, {} chars).",
                 data.location_name,
                 elapsed,
+                ttft,
                 len(text),
             )
 
@@ -1036,8 +1317,13 @@ class LLMService:
         if settings.llm_weather_report_prompt_file:
             prompt_path = Path(settings.llm_weather_report_prompt_file)
             try:
+                mtime = prompt_path.stat().st_mtime
+                cached = self._prompt_file_cache
+                if cached is not None and cached[0] == str(prompt_path) and cached[1] == mtime:
+                    return cached[2]
                 prompt = prompt_path.read_text(encoding="utf-8").strip()
                 if prompt:
+                    self._prompt_file_cache = (str(prompt_path), mtime, prompt)
                     return prompt
             except Exception as e:
                 logger.warning(f"Failed to read LLM_WEATHER_REPORT_PROMPT_FILE={prompt_path}: {e}")
@@ -1131,10 +1417,35 @@ class LLMService:
 
     @staticmethod
     def _strip_unbalanced_tags(text: str) -> str:
-        for tag in ("b", "i"):
-            if text.count(f"<{tag}>") != text.count(f"</{tag}>"):
-                text = text.replace(f"<{tag}>", "").replace(f"</{tag}>", "")
-        return text
+        """Validate strict nesting of <b>/<i> tags; drop malformed tags safely."""
+        tokens = list(re.finditer(r"<(/?)(b|i)>", text))
+        if not tokens:
+            return text
+        stack: list[tuple[str, int, int]] = []
+        drop_spans: set[tuple[int, int]] = set()
+        for match in tokens:
+            closing = bool(match.group(1))
+            tag = match.group(2)
+            span = (match.start(), match.end())
+            if not closing:
+                stack.append((tag, span[0], span[1]))
+            else:
+                if stack and stack[-1][0] == tag:
+                    _ = stack.pop()
+                else:
+                    # Misordered/crossing close tag: strip all tags to stay 100% valid HTML.
+                    return re.sub(r"</?(?:b|i)>", "", text)
+        for _tag, start, end in stack:
+            drop_spans.add((start, end))
+        if not drop_spans:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for start, end in sorted(drop_spans):
+            parts.append(text[cursor:start])
+            cursor = end
+        parts.append(text[cursor:])
+        return "".join(parts)
 
     @classmethod
     def _truncate_report(cls, text: str, limit: int = 3800) -> str:

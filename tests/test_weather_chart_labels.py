@@ -305,7 +305,7 @@ class ChartRenderingTests(unittest.TestCase):
         _ = _decode_png(Visualizer.draw_typhoon_track_chart(make_typhoon_storm()))
 
     def test_cache_namespace_is_bumped_for_new_rendering(self):
-        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v18:"))
+        self.assertTrue(chart_cache_key(make_weather(), "temp").startswith("chart:v19:"))
 
 
 class AutoChartDeliveryTests(unittest.IsolatedAsyncioTestCase):

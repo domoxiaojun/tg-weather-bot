@@ -26,8 +26,24 @@ Location = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
 Limit = Annotated[int, Field(ge=1, le=10)]
 Longitude = Annotated[float, Field(ge=-180, le=180, allow_inf_nan=False)]
 Latitude = Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)]
-Year = Annotated[str, Field(pattern=r"^[0-9]{4}$")]
+Year = Annotated[str, Field(pattern=r"^(19|20)[0-9]{2}$")]
 Basin = Literal["NP"]
+
+
+def _validate_station(station: TideStation) -> TideStation:
+    station_id = station.id.strip()
+    station_name = station.name.strip()
+    if not station_id or len(station_id) > 64 or any(c.isspace() for c in station_id):
+        raise InvalidQuery("invalid_station_id")
+    if not station_name or len(station_name) > 80 or any(ord(c) < 32 for c in station_name):
+        raise InvalidQuery("invalid_station_name")
+    return station
+
+
+def _validate_tide_date(target: CalendarDate | None) -> CalendarDate | None:
+    if target is not None and not (CalendarDate(2000, 1, 1) <= target <= CalendarDate(2100, 12, 31)):
+        raise InvalidQuery("invalid_date")
+    return target
 
 
 def text_result(text: str, status: int = 200) -> CallToolResult:
@@ -68,7 +84,7 @@ def require_feature(enabled: bool) -> None:
 
 def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServer[None]:
     server = MCPServer[None]("DomoWeather", log_level="WARNING", instructions="只读天气查询；坐标文本顺序为经度,纬度。")
-    annotation = ToolAnnotations(read_only_hint=True)
+    annotation = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
 
     def register[**P](fn: Callable[P, Awaitable[CallToolResult]]) -> Callable[P, Awaitable[CallToolResult]]:
         @wraps(fn)
@@ -93,9 +109,10 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         server.add_tool(bounded, annotations=annotation, structured_output=False)
         return fn
 
+    @register
     async def weather_health() -> CallToolResult:
         """查询健康状态、心跳及调度器总体状态。"""
-        status, payload = api.health_payload()
+        status, payload = await asyncio.to_thread(api.health_payload)
         return json_result(payload, status)
 
     @register
@@ -115,12 +132,14 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         """返回指定地点的综合天气卡 PNG。"""
         name, _ = weather_query(city, location)
         status, body, _ = await api.card_image(name)
-        return text_result(body.decode(), status) if status >= 400 else png_result(body)
+        return failure(body.decode("utf-8", errors="replace"), status) if status >= 400 else png_result(body)
 
     @register
     async def weather_data(location: Location, source: Literal["fusion", "qweather", "caiyun"] = "fusion",
                            profile: WeatherProfile = "full", refresh_qweather: bool = False) -> CallToolResult:
         """返回融合或单源 WeatherData。彩云仅支持坐标、full 和原缓存。"""
+        if refresh_qweather and not settings.weather_mcp_allow_refresh:
+            return failure("refresh_not_allowed", 403)
         if source == "caiyun":
             require_feature(weather.caiyun_enabled)
             if profile != "full" or refresh_qweather or parse_coordinates(location) is None:
@@ -173,7 +192,7 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
     async def tide_forecast(station: TideStation, date: CalendarDate | None = None) -> CallToolResult:
         """传入 tide_stations 的站点记录与可选 YYYY-MM-DD 日期，返回潮位预报。"""
         require_feature(settings.enable_tide)
-        return json_result(await weather.qweather.get_tide(station, date))
+        return json_result(await weather.qweather.get_tide(_validate_station(station), _validate_tide_date(date)))
 
     @register
     async def weather_chart_png(location: Location, kind: Literal["temp", "rain", "daily", "minutely"]) -> CallToolResult:
@@ -186,7 +205,7 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
     async def tide_chart_png(station: TideStation, date: CalendarDate | None = None) -> CallToolResult:
         """输出指定潮汐站和日期的潮位曲线图。"""
         require_feature(settings.enable_tide and settings.enable_weather_plots)
-        forecast = await weather.qweather.get_tide(station, date)
+        forecast = await weather.qweather.get_tide(_validate_station(station), _validate_tide_date(date))
         return png_result(await run_chart_render(Visualizer.draw_tide_chart, forecast) if forecast else None)
 
     @register
@@ -199,5 +218,4 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         storm = await find_storm(storm_id, basin, year)
         return png_result(await run_chart_render(Visualizer.draw_typhoon_track_chart, storm, user_lon, user_lat) if storm else None)
 
-    server.add_tool(weather_health, annotations=annotation, structured_output=False)
     return server

@@ -230,7 +230,8 @@ async def _upload(name: str, title: str, map_path: Path, assets: Path) -> int:
         if map_path.is_file():
             try:
                 raw = as_object(decode_json(map_path.read_text(encoding="utf-8")))
-                icons = {str(k): str(v) for k, v in as_object(raw.get("icons") or raw).items() if v}
+                source = raw.get("icons") if "icons" in raw else raw
+                icons = {str(k): str(v) for k, v in as_object(source).items() if v}
             except (OSError, json.JSONDecodeError, TypeError, AttributeError):
                 icons = {}
 

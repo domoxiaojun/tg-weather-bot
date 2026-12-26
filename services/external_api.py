@@ -24,8 +24,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from loguru import logger
 
 from core.config import settings
+from services.chart_cache import chart_cache_key, render_chart_bytes_async
 from services.llm import WeatherReportResult
-from services.weather_card import render_weather_card
 from utils.formatter import format_weather_response
 from utils.rich_formatter import build_weather_blocks
 
@@ -33,6 +33,12 @@ from utils.rich_formatter import build_weather_blocks
 MAX_HEADERS = 16 * 1024
 CONCURRENCY_ACQUIRE_TIMEOUT = 0.05
 GRACEFUL_SHUTDOWN_TIMEOUT = 5.0
+CARD_PNG_CACHE_TTL = 120.0
+CARD_PNG_CACHE_MAX_ITEMS = 64
+
+
+def _sanitize_log(value: str) -> str:
+    return value.replace("\r", " ").replace("\n", " ")[:120]
 
 
 class WeatherLookup(Protocol):
@@ -49,7 +55,7 @@ def parse_weather_query(city: str | None, location: str | None, include: str = "
     name = (city or location or "").strip()
     if not name:
         raise ValueError("missing_city")
-    if len(name) > 100:
+    if len(name) > 100 or any(ord(c) < 32 for c in name):
         raise ValueError("city_too_long")
     parts = {part.strip().lower() for part in include.split(",") if part.strip()}
     if parts - {"report", "image"}:
@@ -73,6 +79,7 @@ class ExternalWeatherApi:
         self._semaphore = asyncio.Semaphore(settings.weather_api_max_concurrency)
         self._active_requests: set[asyncio.Task[object]] = set()
         self._stopping = False
+        self._png_cache: dict[str, tuple[float, bytes]] = {}
 
     async def start(self) -> None:
         if not settings.weather_api_enabled:
@@ -125,7 +132,13 @@ class ExternalWeatherApi:
         return bool(candidate) and hmac.compare_digest(candidate, token)
 
     @staticmethod
-    def _response(status: int, body: bytes, content_type: str = "application/json; charset=utf-8") -> bytes:
+    def _response(
+        status: int,
+        body: bytes,
+        content_type: str = "application/json; charset=utf-8",
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> bytes:
         reason = {
             200: "OK",
             400: "Bad Request",
@@ -137,23 +150,45 @@ class ExternalWeatherApi:
             500: "Internal Server Error",
             503: "Service Unavailable",
         }.get(status, "Error")
-        return (
-            f"HTTP/1.1 {status} {reason}\r\n"
-            + f"Content-Type: {content_type}\r\n"
-            + f"Content-Length: {len(body)}\r\n"
-            + "Cache-Control: no-store\r\n"
-            + "Connection: close\r\n\r\n"
-        ).encode("ascii") + body
+        header_lines = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                header_lines.append(f"{k}: {v}")
+        return ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii") + body
 
     @classmethod
-    def _json_response(cls, status: int, payload: ObjectMap) -> bytes:
+    def _json_response(
+        cls,
+        status: int,
+        payload: ObjectMap,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> bytes:
         return cls._response(
             status,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            extra_headers=extra_headers,
         )
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = cast(asyncio.Task[object] | None, asyncio.current_task())
+        if len(self._active_requests) >= settings.weather_api_max_connections:
+            try:
+                await self._write(writer, self._json_response(503, {"ok": False, "error": "server_busy"}))
+            except Exception:
+                pass
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
         if task is not None:
             self._active_requests.add(task)
         try:
@@ -197,11 +232,15 @@ class ExternalWeatherApi:
             return
         method, target, _version = request_line
         headers: dict[str, str] = {}
+        duplicate_auth = False
         for line in lines[1:]:
             if not line or ":" not in line:
                 continue
             key, value = line.split(":", 1)
-            headers[key.strip().lower()] = value.strip()
+            lowered = key.strip().lower()
+            if lowered in {"authorization", "x-weather-api-key"} and lowered in headers:
+                duplicate_auth = True
+            headers[lowered] = value.strip()
 
         if method.upper() != "GET":
             await self._write(writer, self._json_response(405, {"ok": False, "error": "method_not_allowed"}))
@@ -209,11 +248,19 @@ class ExternalWeatherApi:
 
         parsed = urlsplit(target)
         if parsed.path == "/healthz":
-            status, health = self.health_payload()
+            status, health = await asyncio.to_thread(self.health_payload)
             await self._write(writer, self._json_response(status, health))
             return
-        if not self.authorized(headers):
-            await self._write(writer, self._json_response(401, {"ok": False, "error": "unauthorized"}))
+        if duplicate_auth or not self.authorized(headers):
+            logger.warning("External weather API auth rejected (401) path={}", _sanitize_log(parsed.path))
+            await self._write(
+                writer,
+                self._json_response(
+                    401,
+                    {"ok": False, "error": "unauthorized"},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                ),
+            )
             return
 
         supported_paths = {"/v1/weather", "/v1/weather/report", "/v1/weather/card.png"}
@@ -280,6 +327,30 @@ class ExternalWeatherApi:
             return {"available": True, "text": result.text}
         return {"available": False, "error": result.error or "report_failed", "text": None}
 
+    async def _render_card_cached(self, data: WeatherData, *, timeout: float) -> bytes:
+        from datetime import datetime, timezone
+
+        as_of = datetime.now(timezone.utc)
+        key = chart_cache_key(data, "card", as_of=as_of)
+        now = asyncio.get_running_loop().time()
+        cached = self._png_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        rendered = await asyncio.wait_for(
+            render_chart_bytes_async(data, "card", as_of=as_of),
+            timeout=timeout,
+        )
+        if not rendered:
+            raise RuntimeError("card render returned empty bytes")
+        if len(self._png_cache) >= CARD_PNG_CACHE_MAX_ITEMS:
+            expired = [k for k, (exp, _b) in self._png_cache.items() if exp <= now]
+            for k in expired:
+                _ = self._png_cache.pop(k, None)
+            if len(self._png_cache) >= CARD_PNG_CACHE_MAX_ITEMS:
+                _ = self._png_cache.pop(next(iter(self._png_cache)), None)
+        self._png_cache[key] = (now + CARD_PNG_CACHE_TTL, rendered)
+        return rendered
+
     async def weather_payload(self, location: str, include: set[str]) -> tuple[int, ObjectMap]:
         deadline = asyncio.get_running_loop().time() + settings.weather_api_timeout_seconds
         try:
@@ -288,7 +359,7 @@ class ExternalWeatherApi:
         except asyncio.TimeoutError:
             return 408, {"ok": False, "error": "weather_timeout"}
         except Exception:
-            logger.exception("Weather API provider request failed for {}", location)
+            logger.exception("Weather API provider request failed for {}", _sanitize_log(location))
             return 503, {"ok": False, "error": "weather_provider_unavailable"}
         if data is None:
             return 404, {"ok": False, "error": "city_not_found", "city": location}
@@ -308,10 +379,7 @@ class ExternalWeatherApi:
         }
         if "image" in include:
             try:
-                image = await asyncio.wait_for(
-                    asyncio.to_thread(render_weather_card, data),
-                    timeout=self._remaining(deadline),
-                )
+                image = await self._render_card_cached(data, timeout=self._remaining(deadline))
             except asyncio.TimeoutError:
                 return 408, {"ok": False, "error": "image_timeout"}
             payload["image"] = {
@@ -330,20 +398,25 @@ class ExternalWeatherApi:
                 except asyncio.TimeoutError:
                     payload["report"] = {"available": False, "error": "report_timeout", "text": None}
                 except Exception:
-                    logger.exception("Weather API report generation failed for {}", location)
+                    logger.exception("Weather API report generation failed for {}", _sanitize_log(location))
                     payload["report"] = {"available": False, "error": "report_failed", "text": None}
         return 200, payload
 
     async def card_image(self, location: str) -> tuple[int, bytes, str]:
+        deadline = asyncio.get_running_loop().time() + settings.weather_api_timeout_seconds
         try:
-            data = await self._fetch(location, profile="card")
+            data = await self._fetch(location, profile="card", timeout=self._remaining(deadline))
         except asyncio.TimeoutError:
             return 408, b"weather_timeout", "text/plain; charset=utf-8"
         except Exception:
-            logger.exception("Weather card provider request failed for {}", location)
+            logger.exception("Weather card provider request failed for {}", _sanitize_log(location))
             return 503, b"weather_provider_unavailable", "text/plain; charset=utf-8"
         if data is None:
             return 404, b"city_not_found", "text/plain; charset=utf-8"
-        return 200, await asyncio.to_thread(render_weather_card, data), "image/png"
+        try:
+            png = await self._render_card_cached(data, timeout=self._remaining(deadline))
+        except asyncio.TimeoutError:
+            return 408, b"image_timeout", "text/plain; charset=utf-8"
+        return 200, png, "image/png"
 
 __all__ = ["ExternalWeatherApi"]
