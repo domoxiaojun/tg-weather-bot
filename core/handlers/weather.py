@@ -123,14 +123,23 @@ class WeatherHandlers:
     def resolve_compare_locations(self, token: str) -> tuple[str, ...]:
         return self._compare_tokens.get(token, ())
 
-    async def prepare_auto_chart(self, data: WeatherData, view_type: str) -> PreparedChart | None:
+    async def prepare_auto_chart(
+        self,
+        data: WeatherData,
+        view_type: str,
+        *,
+        start_day: int = 0,
+    ) -> PreparedChart | None:
         """Prepare the chart embedded in the same rich weather message."""
         if not rich.supports(FEATURE_SEND):
             return None
         chart_type = select_auto_chart_type(data, view_type)
         if chart_type is None:
             return None
+        highlight_day = max(0, start_day) if chart_type == "daily" else 0
         try:
+            if highlight_day > 0:
+                return await prepare_chart(data, chart_type, highlight_day=highlight_day)
             return await prepare_chart(data, chart_type)
         except Exception as error:
             logger.warning(f"Auto chart preparation failed, continuing with text weather: {error}")
@@ -1246,10 +1255,16 @@ class WeatherHandlers:
             if local_view == "daily":
                 start_day, limit = local_start, local_limit
 
-        keyboard = get_weather_keyboard(location_query, coords=data.coords, view_type=view_type)
+        keyboard = get_weather_keyboard(
+            location_query,
+            coords=data.coords,
+            view_type=view_type,
+            start_day=start_day,
+            limit=limit,
+        )
 
         try:
-            chart = await self.prepare_auto_chart(data, view_type)
+            chart = await self.prepare_auto_chart(data, view_type, start_day=start_day)
 
             # Rich blocks when the server supports them; MarkdownV2 otherwise.
             _ = await send_weather_view(

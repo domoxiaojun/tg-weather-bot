@@ -143,6 +143,11 @@ class BotApi105AndInteractionTests(unittest.IsolatedAsyncioTestCase):
         payload = btn.to_dict()
         self.assertEqual(payload["style"], "success")
         self.assertEqual(payload["icon_custom_emoji_id"], "5368324170671202286")
+        self.assertEqual(payload["text"], "降雨提醒")
+
+        with override_settings(enable_custom_weather_emoji=False, enable_button_custom_emoji=True):
+            fallback_btn = styled_button("🔔 降雨提醒", style="success", ui_icon="rain_alert", callback_data="sub|bj")
+        self.assertEqual(fallback_btn.text, "🔔 降雨提醒")
 
     async def test_ephemeral_subscription_card_uses_edit_ephemeral_endpoint(self) -> None:
         deps = BotDependencies(FakeWeather(sample_weather()), FakeReports())

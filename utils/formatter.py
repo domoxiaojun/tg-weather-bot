@@ -650,6 +650,76 @@ def format_rain_weather(data: WeatherData) -> str:
 
     return f"📝 {escape_v2(data.summary or '暂无可用降水预报')}"
 
+def single_day_label(data: WeatherData, target: DailyForecast) -> str:
+    """Human-friendly relative label for a single-day forecast (今天/明天/后天/MM-DD)."""
+    offset = (target.date.date() - data.local_update_date).days
+    if offset == 0:
+        return "今天"
+    if offset == 1:
+        return "明天"
+    if offset == 2:
+        return "后天"
+    return f"{target.date.strftime('%m-%d')} {weekday_cn(target.date)}"
+
+
+def format_single_day_summary(data: WeatherData, target: DailyForecast) -> str:
+    """One-line direct answer for single-day queries (warmer/cooler + rain/comfort cue)."""
+    low_int = int(round(target.temp_min))
+    high_int = int(round(target.temp_max))
+    temp_range = f"{low_int}~{high_int}°"
+    label = single_day_label(data, target)
+
+    today = data.get_current_daily_forecast()
+    parts: list[str] = []
+    if today is not None and today.date.date() != target.date.date():
+        d_min = target.temp_min - today.temp_min
+        d_max = target.temp_max - today.temp_max
+        d_avg = (d_min + d_max) / 2.0
+        if d_avg <= -3.0 or d_min <= -3.5 or d_max <= -4.0:
+            trend = "较今天明显降温"
+        elif d_avg >= 3.0 or d_min >= 3.5 or d_max >= 4.0:
+            trend = "较今天明显回暖"
+        elif d_avg <= -1.2 or d_min <= -2.0 or d_max <= -2.5:
+            trend = "较今天略凉"
+        elif d_avg >= 1.2 or d_min >= 2.0 or d_max >= 2.5:
+            trend = "较今天略暖"
+        else:
+            trend = "与今天气温相近"
+
+        def _delta_text(delta: float, prefix: str) -> str:
+            step = int(round(abs(delta)))
+            if step < 1 or abs(delta) < 0.8:
+                return f"{prefix}持平"
+            arrow = "↑" if delta > 0 else "↓"
+            return f"{prefix} {arrow}{step}°"
+
+        deltas = f"{_delta_text(d_min, '最低')} · {_delta_text(d_max, '最高')}"
+        parts.append(f"{label}{trend}：{temp_range}（{deltas}）")
+    else:
+        parts.append(f"{label}气温 {temp_range}")
+
+    rain_likely = (target.precip or 0) > 0 or (target.precip_probability or 0) >= 40
+    if rain_likely:
+        if target.precip_probability is not None and target.precip_probability >= 40:
+            parts.append(f"降水概率 {int(round(target.precip_probability))}%，出门备伞")
+        else:
+            parts.append("有降水，出门备伞")
+
+    spread = high_int - low_int
+    if low_int <= 5:
+        parts.append("早晚偏冷注意保暖")
+    elif high_int >= 33:
+        parts.append("白天炎热注意防暑")
+    elif spread >= 10:
+        parts.append(f"昼夜温差 {spread}°，早晚添衣")
+    elif not rain_likely and low_int >= 12 and high_int <= 28:
+        parts.append("体感舒适，无明显降水")
+    elif not rain_likely:
+        parts.append("无明显降水")
+
+    return " · ".join(parts)
+
+
 def format_weather_response(data: WeatherData, view_type: str="default", days: (int) | None=None, start_day: int=0) -> str:
     default_view = view_type not in {"daily", "hourly", "indices", "rain"}
     header = format_realtime_weather(
@@ -665,9 +735,16 @@ def format_weather_response(data: WeatherData, view_type: str="default", days: (
         limit = days if days is not None else 15
         daily_data = data.get_daily_range(start_day=s_idx, limit=limit)
         if daily_data:
-            if limit == 1:
-                header = format_forecast_header(data, f"{daily_data[0].date.strftime('%m-%d')} 预报")
-            body = format_daily_weather(daily_data)
+            if limit == 1 or len(daily_data) == 1:
+                target = daily_data[0]
+                rel = single_day_label(data, target)
+                date_tag = f"{target.date.strftime('%m-%d')} {weekday_cn(target.date)}"
+                title_suffix = f"{rel}（{date_tag}）预报" if rel in {"今天", "明天", "后天"} else f"{date_tag} 预报"
+                header = format_forecast_header(data, title_suffix)
+                summary_line = format_single_day_summary(data, target)
+                body = f"🌡️ *{escape_v2(summary_line)}*\n\n{format_daily_weather(daily_data)}"
+            else:
+                body = format_daily_weather(daily_data)
         else:
             header = format_forecast_header(data)
             body = format_unavailable_daily_weather(data, s_idx, limit)
@@ -742,6 +819,14 @@ class ButtonOptions(TypedDict, total=False):
     switch_inline_query_current_chat: str
 
 
+def _strip_leading_emoji(text: str) -> str:
+    """Drop a leading decorative Unicode emoji when Telegram renders icon_custom_emoji_id."""
+    parts = text.strip().split(None, 1)
+    if len(parts) == 2 and len(parts[0]) <= 8 and not any(ch.isalnum() for ch in parts[0]):
+        return parts[1]
+    return text
+
+
 def styled_button(
     text: str,
     style: str | None = None,
@@ -759,6 +844,7 @@ def styled_button(
     extra: dict[str, object] = {}
     if style:
         extra["style"] = style
+    button_text = text
     resolved_code = icon_code or (ui_icon_code(ui_icon) if ui_icon else None)
     if resolved_code:
         from core.config import settings
@@ -767,7 +853,8 @@ def styled_button(
             emoji_id = custom_emoji_id_for(resolved_code)
             if emoji_id:
                 extra["icon_custom_emoji_id"] = emoji_id
-    return InlineKeyboardButton(text, api_kwargs=extra or None, **kwargs)
+                button_text = _strip_leading_emoji(text)
+    return InlineKeyboardButton(button_text, api_kwargs=extra or None, **kwargs)
 
 
 def callback_location_token(location_query: str, coords: (str) | None = None) -> str:
@@ -786,6 +873,8 @@ def get_weather_keyboard(
     show_charts: bool = True,
     coords: (str) | None = None,
     view_type: str = "default",
+    start_day: int = 0,
+    limit: int | None = None,
 ) -> InlineKeyboardMarkup:
     """
     生成天气消息的按钮键盘
@@ -793,6 +882,8 @@ def get_weather_keyboard(
     :param show_charts: 是否显示图表切换按钮 (Inline模式下因无法切图，建议关闭)
     :param coords: 坐标字符串，地名过长超出 callback_data 限制时作为回退
     :param view_type: 当前视图；刷新保持该视图，切换按钮隐藏当前项
+    :param start_day: daily 视图起始天偏移（刷新保留当前查询日）
+    :param limit: daily/hourly 视图条目数上限（刷新保留当前范围）
     """
     token = callback_location_token(location_query, coords)
     if mode == "chart":
@@ -813,14 +904,16 @@ def get_weather_keyboard(
     known_views = {view for view, _, _, _ in _VIEW_SWITCHES}
     current_view = view_type if view_type in known_views else "default"
     current_args = next(
-        (view, start, limit) for view, _, start, limit in _VIEW_SWITCHES if view == current_view
+        (view, start, lim) for view, _, start, lim in _VIEW_SWITCHES if view == current_view
     )
+    refresh_start = start_day if (current_view == "daily" and (start_day > 0 or limit is not None)) else current_args[1]
+    refresh_limit = limit if (current_view in {"daily", "hourly"} and limit is not None and limit > 0) else current_args[2]
 
-    # 第一排：基础功能（刷新携带当前视图，刷新后不丢失展示形态）
+    # 第一排：基础功能（刷新携带当前视图与日期范围，刷新后不丢失展示形态）
     row1 = [
         InlineKeyboardButton(
             "🔄 刷新",
-            callback_data=f"refresh|{token}|{current_args[0]}|{current_args[1]}|{current_args[2]}",
+            callback_data=f"refresh|{token}|{current_args[0]}|{refresh_start}|{refresh_limit}",
         ),
         styled_button("🔔 降雨提醒", style="success", ui_icon="rain_alert", callback_data=f"sub|{token}"),
         styled_button("📅 早安简报", ui_icon="day", callback_data=f"dsub|{token}"),

@@ -747,7 +747,12 @@ class CallbackHandlers:
                 return
 
             keyboard = get_weather_keyboard(
-                location, show_charts=True, coords=weather_data.coords, view_type=view
+                location,
+                show_charts=True,
+                coords=weather_data.coords,
+                view_type=view,
+                start_day=start_day,
+                limit=limit or None,
             )
             chat_id = query.message.chat.id if query.message is not None else None
             chart = None
@@ -756,7 +761,13 @@ class CallbackHandlers:
                 and chat_id is not None
                 and self.weather_handlers is not None
             ):
-                chart = await self.weather_handlers.prepare_auto_chart(weather_data, view)
+                chart = (
+                    await self.weather_handlers.prepare_auto_chart(
+                        weather_data, view, start_day=start_day
+                    )
+                    if view == "daily" and start_day > 0
+                    else await self.weather_handlers.prepare_auto_chart(weather_data, view)
+                )
             if photo_message and query.message is not None:
                 from core.handlers.messages import send_weather_view
 
@@ -822,7 +833,12 @@ class CallbackHandlers:
 
             is_inline = query.inline_message_id is not None
             keyboard = get_weather_keyboard(
-                location, show_charts=True, coords=weather_data.coords, view_type=view
+                location,
+                show_charts=True,
+                coords=weather_data.coords,
+                view_type=view,
+                start_day=start_day,
+                limit=limit or None,
             )
 
             chart = None
@@ -832,7 +848,13 @@ class CallbackHandlers:
                 and chart_chat_id is not None
                 and self.weather_handlers is not None
             ):
-                chart = await self.weather_handlers.prepare_auto_chart(weather_data, view)
+                chart = (
+                    await self.weather_handlers.prepare_auto_chart(
+                        weather_data, view, start_day=start_day
+                    )
+                    if view == "daily" and start_day > 0
+                    else await self.weather_handlers.prepare_auto_chart(weather_data, view)
+                )
 
             is_caption = isinstance(query.message, Message) and bool(query.message.caption)
             if not is_caption and await edit_weather_view(

@@ -8,7 +8,7 @@ tables give the column alignment that the text views can only approximate.
 import re
 from html import unescape
 from collections.abc import Callable, Sequence
-from datetime import date
+from datetime import date, datetime
 from services.typhoon import StormThreat
 
 from domain.models import WeatherData, WarningAlert, LifeIndex, HourlyForecast, TideForecast, TropicalStorm
@@ -34,10 +34,12 @@ from utils.formatter import (
     format_attribution,
     format_life_index_entry,
     format_precip_value,
+    format_single_day_summary,
     format_yesterday_comparison,
     format_weather_number,
     normalize_warning_level,
     ordered_indices_for_day,
+    single_day_label,
 )
 from utils.weather_icons import (
     moon_phase_code,
@@ -92,11 +94,17 @@ def build_footer(data: WeatherData) -> RichBlock:
     return footer(f"{text}\n{attribution}")
 
 
-def build_header(data: WeatherData, subtitle: (str) | None = None) -> list[RichBlock]:
-    stamp = data.update_time
+def build_header(
+    data: WeatherData,
+    subtitle: (str) | None = None,
+    *,
+    header_date: datetime | None = None,
+    header_icon: str | None = None,
+) -> list[RichBlock]:
+    stamp = header_date or data.update_time
     suffix = f" {data.location_name}"
     suffix += f" · {stamp.strftime('%m-%d')} {weekday_cn(stamp)}"
-    title = rich_icon_text(data.now_icon, suffix.lstrip(), sep=" ")
+    title = rich_icon_text(header_icon or data.now_icon, suffix.lstrip(), sep=" ")
     blocks = [heading(title, size=2)]
     if subtitle:
         blocks.append(paragraph(italic(subtitle)))
@@ -132,12 +140,17 @@ PERIOD_LABELS = ("凌晨", "上午", "下午", "夜间")
 PERIOD_MATRIX_MAX_DAYS = 4
 
 
-def build_period_matrix(data: WeatherData) -> list[RichBlock]:
+def build_period_matrix(
+    data: WeatherData,
+    *,
+    target_dates: set[date] | None = None,
+) -> list[RichBlock]:
     """Rows = date, columns = 凌晨/上午/下午/夜间 — "when exactly will it rain".
 
     Only covers the days the hourly forecast reaches (72h by default): daily
     forecasts carry day/night granularity only, so anything further out cannot
-    be split into periods honestly.
+    be split into periods honestly. When ``target_dates`` is supplied (e.g. a
+    single-day query for tomorrow), restricts the matrix to those dates only.
     """
     if not data.hourly:
         return []
@@ -145,10 +158,13 @@ def build_period_matrix(data: WeatherData) -> list[RichBlock]:
     grouped: dict[date, dict[int, list[HourlyForecast]]] = {}
     for hour in data.hourly:
         day = hour.time.date()
+        if target_dates is not None and day not in target_dates:
+            continue
         grouped.setdefault(day, {}).setdefault(hour.time.hour // 6, []).append(hour)
 
     days = sorted(grouped)[:PERIOD_MATRIX_MAX_DAYS]
-    if len(days) < 2:
+    min_days = 1 if target_dates is not None else 2
+    if len(days) < min_days:
         return []
 
     rows: list[Sequence[RichText]] = []
@@ -186,7 +202,12 @@ def build_period_matrix(data: WeatherData) -> list[RichBlock]:
                 row.append(cell(text, align="center"))
         rows.append(row)
 
-    caption = "时段概览 · 高亮表示该时段可能降水" if any_rain else "时段概览"
+    base_caption = (
+        f"{days[0].strftime('%m-%d')} {weekday_cn(days[0])} 时段概览"
+        if target_dates is not None and len(days) == 1
+        else "时段概览"
+    )
+    caption = f"{base_caption} · 高亮表示该时段可能降水" if any_rain else base_caption
     return [
         table(
             rows,
@@ -945,15 +966,51 @@ def build_daily_blocks(
         rows.append([
             f"{day.date.strftime('%m-%d')} {weekday_cn(day.date)}",
             rich_icon_pair(day.icon_day, day.icon_night),
-            f"{format_weather_number(day.temp_min)}~{format_weather_number(day.temp_max)}°",
+            f"{format_weather_number(day.temp_min, decimals=0)}~{format_weather_number(day.temp_max, decimals=0)}°",
             format_precip_value(day.precip, day.precip_kind) if day.precip is not None else "—",
             str(day.uv_index) if day.uv_index not in (None, "") else "—",
         ])
 
+    single_day = len(forecasts) == 1
+    if single_day:
+        target = forecasts[0]
+        rel = single_day_label(data, target)
+        subtitle = f"{rel}预报" if rel in {"今天", "明天", "后天"} else f"{rel} 预报"
+        header_blocks = build_header(
+            data,
+            subtitle,
+            header_date=target.date,
+            header_icon=target.icon_day or data.now_icon,
+        )
+        summary_text = format_single_day_summary(data, target)
+        summary_icon = (
+            ui_icon_rich("cold")
+            if ("降温" in summary_text or "略凉" in summary_text or "偏冷" in summary_text)
+            else ui_icon_rich("hot")
+            if ("回暖" in summary_text or "略暖" in summary_text or "炎热" in summary_text)
+            else weather_icon_rich(target.icon_day or data.now_icon)
+        )
+        summary_blocks: list[RichBlock] = [
+            paragraph([summary_icon, " ", bold(summary_text)])
+        ]
+        period_blocks = build_period_matrix(data, target_dates={target.date.date()})
+    else:
+        if start_day > 0:
+            subtitle = (
+                f"{forecasts[0].date.strftime('%m-%d')} 至 "
+                + f"{forecasts[-1].date.strftime('%m-%d')}（{len(forecasts)} 天）"
+            )
+        else:
+            subtitle = f"未来 {len(forecasts)} 天"
+        header_blocks = build_header(data, subtitle)
+        summary_blocks = []
+        period_blocks = build_period_matrix(data)
+
     blocks = [
-        *build_header(data, f"未来 {len(forecasts)} 天"),
+        *header_blocks,
+        *summary_blocks,
         # Period matrix first: it answers "which part of which day" at a glance.
-        *build_period_matrix(data),
+        *period_blocks,
         table(rows, headers=headers, aligns=["left", "center", "right", "right", "right"], bordered=True, compact=True),
     ]
 

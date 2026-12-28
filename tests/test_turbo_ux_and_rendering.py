@@ -1225,6 +1225,80 @@ class QWeatherV1AndMentionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             _ = Settings.validate_caiyun_mode("invalid")
 
+    async def test_v1_night_icons_single_day_direct_answer_refresh_range_and_daily_chart_highlight(self) -> None:
+        from adapters.qweather import QWeatherAdapter
+        from services.chart_cache import chart_cache_key
+        from services.visualizer import Visualizer
+        from utils.formatter import format_single_day_summary, get_weather_keyboard
+        from utils.rich_formatter import build_daily_blocks
+
+        # 1) QWeather v1 daytime codes map to official night codes for night periods & daily night.
+        self.assertEqual(QWeatherAdapter.normalize_v1_icon_code("100", is_night=True), "150")
+        self.assertEqual(QWeatherAdapter.normalize_v1_icon_code("101", is_night=True), "151")
+        self.assertEqual(QWeatherAdapter.normalize_v1_icon_code("103", is_night=True), "153")
+        self.assertEqual(QWeatherAdapter.normalize_v1_icon_code("300", is_night=True), "350")
+        self.assertEqual(QWeatherAdapter.normalize_v1_icon_code("103", is_night=False), "103")
+        astro = {datetime(2026, 12, 28).date(): (7 * 60 + 30, 18 * 60 + 15)}
+        self.assertTrue(QWeatherAdapter.is_night_moment(datetime(2026, 12, 28, 3, 0), astro))
+        self.assertFalse(QWeatherAdapter.is_night_moment(datetime(2026, 12, 28, 14, 0), astro))
+        self.assertTrue(QWeatherAdapter.is_night_moment(datetime(2026, 12, 28, 21, 0), astro))
+
+        # 2) Single-day view ("明天冷吗") aligns header date, subtitle, direct answer, period matrix, and refresh range.
+        data = _make_city_weather("瑞丽, 云南省", "97.86,24.01", 20.0, 12.1, 22.9)
+        data.update_time = datetime(2026, 12, 28, 14, 30, tzinfo=timezone(timedelta(hours=8)))
+        data.daily = [
+            DailyForecast(
+                date=datetime(2026, 12, 28) + timedelta(days=i),
+                temp_min=12.1 if i == 0 else (16.1 if i == 1 else max(2.0, 14.0 - i)),
+                temp_max=22.9 if i == 0 else (22.8 if i == 1 else 20.0 + (i % 6)),
+                text_day="多云",
+                icon_day="101",
+                text_night="晴间多云",
+                icon_night="153",
+                precip=0.0,
+                uv_index="5",
+            )
+            for i in range(15)
+        ]
+        data.hourly = [
+            HourlyForecast(
+                time=datetime(2026, 12, 28, 12, 0, tzinfo=timezone(timedelta(hours=8))) + timedelta(hours=h),
+                temp=16.0 + (h % 6),
+                text="晴间多云",
+                icon="153" if ((12 + h) % 24 < 7 or (12 + h) % 24 >= 18) else "103",
+            )
+            for h in range(72)
+        ]
+
+        summary = format_single_day_summary(data, data.daily[1])
+        self.assertIn("明天较今天明显回暖", summary)
+        self.assertIn("最低 ↑4°", summary)
+
+        blocks = build_daily_blocks(data, days=1, start_day=1)
+        blocks_str = str(blocks)
+        self.assertIn("12-29 周二", blocks_str)
+        self.assertIn("明天预报", blocks_str)
+        self.assertNotIn("未来 1 天", blocks_str)
+        self.assertIn("12-29 周二 时段概览", blocks_str)
+        self.assertNotIn("12-30 周三", blocks_str)
+
+        kb = get_weather_keyboard("瑞丽", coords="97.86,24.01", view_type="daily", start_day=1, limit=1)
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "refresh|瑞丽|daily|1|1")
+
+        # 3) Daily chart renders cleanly for highlight_day=0 & 1 and separates their cache keys.
+        png0 = Visualizer.draw_daily_temp_chart(data, highlight_day=0)
+        png1 = Visualizer.draw_daily_temp_chart(data, highlight_day=1)
+        self.assertIsNotNone(png0)
+        self.assertIsNotNone(png1)
+        assert png0 is not None and png1 is not None
+        self.assertTrue(png0.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png1.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertNotEqual(png0, png1)
+        self.assertNotEqual(
+            chart_cache_key(data, "daily", highlight_day=0),
+            chart_cache_key(data, "daily", highlight_day=1),
+        )
+
 
 if __name__ == "__main__":
     _ = unittest.main()

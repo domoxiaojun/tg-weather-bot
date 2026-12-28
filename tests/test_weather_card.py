@@ -240,22 +240,23 @@ class WeatherCardTests(unittest.TestCase):
         self.assertEqual(parse_chart_request(["潮安", "卡片"]), ("潮安", "卡片"))
 
         default_kb = get_weather_keyboard("潮安", coords="116.68,23.46", show_charts=True)
-        bottom_callbacks = [(btn.text, btn.callback_data) for btn in default_kb.inline_keyboard[-1]]
-        self.assertIn(("🪪 天气卡片", "chart|潮安|card"), bottom_callbacks)
+        bottom_row = default_kb.inline_keyboard[-1]
+        card_btn = next((btn for btn in bottom_row if btn.callback_data == "chart|潮安|card"), None)
+        self.assertIsNotNone(card_btn)
+        assert card_btn is not None
+        self.assertIn("天气卡片", card_btn.text)
+        # When Telegram custom emoji is attached, leading Unicode emoji is stripped to avoid double icons.
+        if card_btn.to_dict().get("icon_custom_emoji_id"):
+            self.assertEqual(card_btn.text, "天气卡片")
 
         inline_kb = get_weather_keyboard("潮安", coords="116.68,23.46", show_charts=False)
         all_callbacks = [btn.callback_data for row in inline_kb.inline_keyboard for btn in row]
         self.assertNotIn("chart|潮安|card", all_callbacks)
 
         chart_kb = get_weather_keyboard("潮安", mode="chart", coords="116.68,23.46")
-        chart_bottom = [(btn.text, btn.callback_data) for btn in chart_kb.inline_keyboard[1]]
-        self.assertEqual(
-            chart_bottom,
-            [
-                ("🪪 天气卡片", "chart|潮安|card"),
-                ("📝 文字天气", "tq|潮安|default|0|0"),
-            ],
-        )
+        chart_bottom_cbs = [btn.callback_data for btn in chart_kb.inline_keyboard[1]]
+        self.assertEqual(chart_bottom_cbs, ["chart|潮安|card", "tq|潮安|default|0|0"])
+        self.assertEqual(chart_kb.inline_keyboard[1][1].text, "📝 文字天气")
         self.assertIn("card", [cmd.command for cmd in weather_commands()])
 
 

@@ -246,6 +246,11 @@ class Visualizer:
         return f"{cls._format_number(value)}°"
 
     @staticmethod
+    def _format_daily_temperature(value: float) -> str:
+        """Whole-degree rounding for multi-day forecasts (consistent across v1 floats and v7 ints)."""
+        return f"{int(round(float(value)))}°"
+
+    @staticmethod
     def rain_label_mask(probability: FloatArray, precipitation: FloatArray) -> BoolArray:
         """Hours whose exact rain values are meaningful enough to highlight."""
         probability_signal = np.isfinite(probability) & (probability >= 40)
@@ -379,13 +384,18 @@ class Visualizer:
         return planned
 
     @staticmethod
-    def plan_daily_temp_emphasis(highs: FloatArray, lows: FloatArray) -> tuple[set[int], set[int]]:
+    def plan_daily_temp_emphasis(
+        highs: FloatArray,
+        lows: FloatArray,
+        focus_idx: int = 0,
+    ) -> tuple[set[int], set[int]]:
         """Return (high_indices, low_indices) emphasized on daily temperature bars."""
         if not len(highs) or not len(lows):
             return (set(), set())
+        anchor = focus_idx if 0 <= focus_idx < len(highs) else 0
         hottest = int(np.argmax(highs))
         coolest = int(np.argmin(lows))
-        return ({0, hottest}, {0, coolest})
+        return ({anchor, hottest}, {anchor, coolest})
 
     # --- Shared Canvas Helpers ---
 
@@ -591,8 +601,17 @@ class Visualizer:
         return cls._draw_safely(cls._render_hourly_rain_chart, data)
 
     @classmethod
-    def draw_daily_temp_chart(cls, data: WeatherData) -> bytes | None:
-        return cls._draw_safely(cls._render_daily_temp_chart, data)
+    def draw_daily_temp_chart(
+        cls,
+        data: WeatherData,
+        *,
+        highlight_day: int = 0,
+    ) -> bytes | None:
+        try:
+            return cls._render_daily_temp_chart(data, highlight_day=highlight_day)
+        except Exception:
+            logger.exception("Chart rendering failed")
+            return None
 
     @classmethod
     def draw_minutely_rain_chart(cls, data: WeatherData) -> bytes | None:
@@ -1168,7 +1187,12 @@ class Visualizer:
     # --- Chart 3: Daily Temperature ---
 
     @classmethod
-    def _render_daily_temp_chart(cls, data: WeatherData) -> bytes | None:
+    def _render_daily_temp_chart(
+        cls,
+        data: WeatherData,
+        *,
+        highlight_day: int = 0,
+    ) -> bytes | None:
         dates, temps_max, temps_min = data.get_daily_temp_plot_data()
         rows: list[tuple[datetime, float, float]] = []
         for day, high, low in zip(dates, temps_max, temps_min):
@@ -1182,21 +1206,38 @@ class Visualizer:
         days = cls._strip_tz([row[0] for row in rows])
         highs = cast(FloatArray, np.array([row[1] for row in rows], dtype=float))
         lows = cast(FloatArray, np.array([row[2] for row in rows], dtype=float))
+        count = len(days)
+        focus_idx = highlight_day if 0 <= highlight_day < count else 0
 
         data_min = float(np.min(lows))
         data_max = float(np.max(highs))
         span = max(1.0, data_max - data_min)
-        y_lo = float(floor(data_min - max(1.8, span * 0.16)))
-        y_hi = float(ceil(data_max + max(1.8, span * 0.18)))
+        y_lo = float(floor(data_min - max(2.4, span * 0.20)))
+        y_hi = float(ceil(data_max + max(2.4, span * 0.22)))
 
-        metrics: list[tuple[str, str, RGBColor | None]] = [
-            ("最高", cls._format_temperature(data_max), (251, 146, 60)),
-            ("最低", cls._format_temperature(data_min), (56, 189, 248)),
-        ]
+        metrics: list[tuple[str, str, RGBColor | None]] = []
+        if focus_idx > 0:
+            focus_day = days[focus_idx]
+            focus_name = "明天" if focus_idx == 1 else "后天" if focus_idx == 2 else f"{focus_day.month}/{focus_day.day}"
+            focus_hi = cls._format_daily_temperature(number_at(highs, focus_idx))
+            focus_lo = cls._format_daily_temperature(number_at(lows, focus_idx))
+            all_hi = cls._format_daily_temperature(data_max)
+            all_lo = cls._format_daily_temperature(data_min)
+            metrics.extend([
+                (focus_name, f"{focus_lo[:-1]}~{focus_hi}", (253, 224, 71)),
+                ("全期", f"{all_lo[:-1]}~{all_hi}", (125, 211, 252)),
+            ])
+            kicker = f"未来 {count} 天 · 焦点 {focus_name} ({focus_day.month}/{focus_day.day})"
+        else:
+            kicker = f"未来 {count} 天"
+            metrics.extend([
+                ("最高", cls._format_daily_temperature(data_max), (251, 146, 60)),
+                ("最低", cls._format_daily_temperature(data_min), (56, 189, 248)),
+            ])
         subtitle = f"{cls._display_location(data.location_name, 22)}  ·  {data.update_time.strftime('%m/%d %H:%M')}"
         canvas, _ = cls._create_scene(
             "daily",
-            kicker=f"未来 {len(days)} 天",
+            kicker=kicker,
             title="逐日温度",
             subtitle=subtitle,
             metrics=metrics,
@@ -1221,7 +1262,6 @@ class Visualizer:
             right=_PLOT_RIGHT,
         )
 
-        count = len(days)
         span_left = sf(_PLOT_LEFT)
         span_right = sf(_PLOT_RIGHT)
         slot_w = (span_right - span_left) / max(1, count)
@@ -1237,19 +1277,21 @@ class Visualizer:
             (249, 115, 22),   # #F97316 coral orange
         )
 
-        # Background glass tracks + subtle "today" column highlight (true alpha blend)
+        # Background glass tracks + subtle focus-day column highlight (true alpha blend)
         track_y0 = top_px + s(12)
         track_y1 = bot_px - s(12)
         with cc.alpha_overlay(canvas, (span_left - s(12), top_px - s(10), span_right + s(12), sf(plot_bottom + 128.0))) as (td, ox, oy):
             if count > 0:
-                today_cx = span_left + 0.5 * slot_w - ox
-                today_pad = min(slot_w * 0.44, s(56))
+                focus_cx = span_left + (focus_idx + 0.5) * slot_w - ox
+                focus_pad = min(slot_w * 0.46, s(56))
+                focus_fill = (251, 191, 36, 18) if focus_idx > 0 else (255, 255, 255, 13)
+                focus_outline = (251, 191, 36, 78) if focus_idx > 0 else (255, 255, 255, 32)
                 td.rounded_rectangle(
-                    (today_cx - today_pad, top_px - s(6) - oy, today_cx + today_pad, sf(plot_bottom + 124.0) - oy),
+                    (focus_cx - focus_pad, top_px - s(6) - oy, focus_cx + focus_pad, sf(plot_bottom + 124.0) - oy),
                     radius=s(20),
-                    fill=(255, 255, 255, 13),
-                    outline=(255, 255, 255, 28),
-                    width=max(1, s(0.9)),
+                    fill=focus_fill,
+                    outline=focus_outline,
+                    width=max(1, s(1.1 if focus_idx > 0 else 0.9)),
                 )
             for idx in range(count):
                 cx = span_left + (idx + 0.5) * slot_w - ox
@@ -1263,6 +1305,7 @@ class Visualizer:
 
         # Continuous gradient range bars (batched bloom pass + crisp bars)
         hottest_idx = int(np.argmax(highs))
+        coolest_idx = int(np.argmin(lows))
         daily_glows: list[tuple[tuple[float, float, float, float], float, RGBColor, int]] = []
         daily_bars: list[tuple[int, float, float, float, list[RGBColor] | None]] = []
         for idx in range(count):
@@ -1286,8 +1329,8 @@ class Visualizer:
                 cc.sample_gradient(palette_stops, t_high - (t_high - t_low) * frac)
                 for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
             ]
-            if idx in {0, hottest_idx}:
-                daily_glows.append(((cx - bar_w / 2.0, py_top, cx + bar_w / 2.0, py_bot), bar_rad, bar_stops[0], 38))
+            if idx in {focus_idx, hottest_idx}:
+                daily_glows.append(((cx - bar_w / 2.0, py_top, cx + bar_w / 2.0, py_bot), bar_rad, bar_stops[0], 42 if idx == focus_idx else 34))
             daily_bars.append((idx, cx, py_top, py_bot, bar_stops))
 
         cc.draw_batched_bar_glows(canvas, daily_glows)
@@ -1301,86 +1344,103 @@ class Visualizer:
                     (cx - bar_w / 2.0, a_val, cx + bar_w / 2.0, b_val),
                     bar_stops,
                     radius=bar_rad,
-                    alpha_top=245,
-                    alpha_bottom=235,
+                    alpha_top=248,
+                    alpha_bottom=238,
                     round_bottom=True,
                     top_highlight=(255, 255, 255, 95),
                     glow_color=None,
                     glow_alpha=0,
                 )
 
-        # Temperature labels: emphasize today + hottest/coolest; show subtle values for <=8 days
-        high_emph, low_emph = cls.plan_daily_temp_emphasis(highs, lows)
-        show_all_subtle = count <= 8
+        # Label EVERY day's high & low cleanly; emphasize focus day + hottest/coolest.
+        high_emph, low_emph = cls.plan_daily_temp_emphasis(highs, lows, focus_idx=focus_idx)
+        base_size = 17 if count <= 10 else 16 if count <= 16 else 13
+        emph_size = 19 if count <= 10 else 18 if count <= 16 else 15
         for idx in range(count):
             cx = span_left + (idx + 0.5) * slot_w
             high_v = number_at(highs, idx)
             low_v = number_at(lows, idx)
             py_top = y_to_px(high_v)
             py_bot = y_to_px(low_v)
+            if py_bot - py_top < bar_w:
+                mid_py = (py_top + py_bot) / 2.0
+                py_top = mid_py - bar_w / 2.0
+                py_bot = mid_py + bar_w / 2.0
+
+            hi_label = cls._format_daily_temperature(high_v)
+            lo_label = cls._format_daily_temperature(low_v)
 
             if idx in high_emph:
+                hi_color = (253, 186, 116) if idx == hottest_idx and idx != focus_idx else (253, 224, 71) if idx == focus_idx and focus_idx > 0 else cc.INK_PRIMARY
                 _ = cc.draw_text(
                     canvas,
                     cx,
                     py_top - s(10),
-                    cls._format_temperature(high_v),
-                    19 if idx == int(np.argmax(highs)) else 17,
-                    cc.INK_PRIMARY,
+                    hi_label,
+                    emph_size,
+                    hi_color,
                     bold=True,
                     anchor="mb",
                 )
-            elif show_all_subtle:
+            else:
                 _ = cc.draw_text(
                     canvas,
                     cx,
                     py_top - s(9),
-                    cls._format_temperature(high_v),
-                    15,
-                    cc.INK_SECONDARY,
+                    hi_label,
+                    base_size,
+                    (226, 232, 240),
                     bold=False,
                     anchor="mb",
                 )
 
             if idx in low_emph:
+                lo_color = (125, 211, 252) if idx == coolest_idx else (253, 224, 71) if idx == focus_idx and focus_idx > 0 else cc.INK_PRIMARY
                 _ = cc.draw_text(
                     canvas,
                     cx,
                     py_bot + s(10),
-                    cls._format_temperature(low_v),
-                    19 if idx == int(np.argmin(lows)) else 17,
-                    (125, 211, 252) if idx == int(np.argmin(lows)) else cc.INK_PRIMARY,
+                    lo_label,
+                    emph_size,
+                    lo_color,
                     bold=True,
                     anchor="mt",
                 )
-            elif show_all_subtle:
+            else:
                 _ = cc.draw_text(
                     canvas,
                     cx,
                     py_bot + s(9),
-                    cls._format_temperature(low_v),
-                    15,
-                    cc.INK_MUTED,
+                    lo_label,
+                    base_size,
+                    (155, 206, 244),
                     bold=False,
                     anchor="mt",
                 )
 
-        # Weather micro-icons + dates below the plot zone
+        # Weather micro-icons + dates below the plot zone (show every day up to 16 days)
         info_by_date = {forecast.date.date(): forecast for forecast in data.daily}
         icon_y = sf(plot_bottom + 36.0)
         date_y = sf(plot_bottom + 72.0)
         weekday_y = sf(plot_bottom + 98.0)
 
-        tick_step = 1 if count <= 8 else max(1, (count + 5) // 7)
-        tick_indices = list(range(0, count, tick_step))
-        if tick_indices[-1] != count - 1:
-            tick_indices.append(count - 1)
-        tick_set = set(tick_indices)
+        if count <= 16:
+            tick_set = set(range(count))
+        else:
+            tick_step = max(1, (count + 5) // 7)
+            tick_indices = list(range(0, count, tick_step))
+            if tick_indices[-1] != count - 1:
+                tick_indices.append(count - 1)
+            tick_set = set(tick_indices) | {0, focus_idx}
+
+        icon_size = 38 if count <= 8 else 26 if count <= 16 else 22
+        date_font = 16 if count <= 10 else 14
+        week_font = 14 if count <= 10 else 13
 
         for idx, day in enumerate(days):
             cx = span_left + (idx + 0.5) * slot_w
             forecast = info_by_date.get(day.date())
-            if forecast is not None and (count <= 10 or idx in tick_set):
+            if forecast is not None and idx in tick_set:
                 icon_code = forecast.icon_day or ""
                 text = f"{forecast.text_day or ''} {forecast.text_night or ''}"
                 if (forecast.precip or 0) > 0 and "雨" not in text and "雪" not in text:
@@ -1389,21 +1449,28 @@ class Visualizer:
                     canvas,
                     cx,
                     icon_y,
-                    38 if count <= 8 else 26,
+                    icon_size,
                     icon_code=icon_code,
                     text=text,
                 )
             if idx in tick_set:
-                date_label = "今天" if idx == 0 else f"{day.month}/{day.day}"
+                date_label = "今天" if idx == 0 else "明天" if idx == 1 else f"{day.month}/{day.day}"
                 week_label = cls._WEEKDAYS[day.weekday()]
+                is_focus = idx == focus_idx
+                date_color = (
+                    (253, 224, 71)
+                    if is_focus and focus_idx > 0
+                    else cc.INK_PRIMARY if is_focus or idx == 0
+                    else cc.INK_SECONDARY
+                )
                 _ = cc.draw_text(
                     canvas,
                     cx,
                     date_y,
                     date_label,
-                    16,
-                    cc.INK_PRIMARY if idx == 0 else cc.INK_SECONDARY,
-                    bold=(idx == 0),
+                    date_font,
+                    date_color,
+                    bold=(is_focus or idx == 0),
                     anchor="mt",
                 )
                 _ = cc.draw_text(
@@ -1411,8 +1478,8 @@ class Visualizer:
                     cx,
                     weekday_y,
                     week_label,
-                    14,
-                    cc.INK_MUTED,
+                    week_font,
+                    date_color if is_focus and focus_idx > 0 else cc.INK_MUTED,
                     bold=False,
                     anchor="mt",
                 )

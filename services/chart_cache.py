@@ -33,6 +33,7 @@ class PreparedChart:
     file_id: (str) | None = None
     png_bytes: (bytes) | None = None
     as_of: datetime | None = None
+    highlight_day: int = 0
 
 # Which QWeather request profile each chart needs.
 CHART_PROFILES: dict[str, WeatherProfile] = {
@@ -188,13 +189,17 @@ def get_chart_caption(weather_data: WeatherData, chart_type: str) -> str:
 
 
 def render_chart_bytes(
-    weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
 ) -> (bytes) | None:
     normalized = normalize_chart_type(chart_type)
     if normalized == "rain":
         return Visualizer.draw_hourly_rain_chart(weather_data)
     if normalized == "daily":
-        return Visualizer.draw_daily_temp_chart(weather_data)
+        return Visualizer.draw_daily_temp_chart(weather_data, highlight_day=highlight_day)
     if normalized == "minutely":
         return Visualizer.draw_minutely_rain_chart(weather_data)
     if normalized == "card":
@@ -237,15 +242,36 @@ async def _render_png_with_cache(key: str, producer: Callable[[], bytes | None])
 
 
 async def render_chart_bytes_async(
-    weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
 ) -> (bytes) | None:
     normalized = normalize_chart_type(chart_type)
     effective_as_of = as_of or (datetime.now(timezone.utc) if normalized == "card" else None)
-    key = chart_cache_key(weather_data, normalized, as_of=effective_as_of)
-    return await _render_png_with_cache(
-        key,
-        lambda: render_chart_bytes(weather_data, normalized, as_of=effective_as_of),
+    eff_highlight = max(0, highlight_day) if normalized == "daily" else 0
+    key = chart_cache_key(
+        weather_data,
+        normalized,
+        as_of=effective_as_of,
+        highlight_day=eff_highlight,
     )
+    def _render() -> bytes | None:
+        if eff_highlight > 0:
+            return render_chart_bytes(
+                weather_data,
+                normalized,
+                as_of=effective_as_of,
+                highlight_day=eff_highlight,
+            )
+        return render_chart_bytes(
+            weather_data,
+            normalized,
+            as_of=effective_as_of,
+        )
+
+    return await _render_png_with_cache(key, _render)
 
 
 def compare_card_cache_key(weathers: Sequence[WeatherData]) -> str:
@@ -382,22 +408,39 @@ async def warm_chart_bytes(weather_data: WeatherData, chart_type: str = "card") 
         pass
 
 
-async def prepare_chart(weather_data: WeatherData, chart_type: str) -> (PreparedChart) | None:
+async def prepare_chart(
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    highlight_day: int = 0,
+) -> (PreparedChart) | None:
     """Resolve cached Telegram media or render bytes for a rich-message upload."""
     normalized = normalize_chart_type(chart_type)
+    eff_highlight = max(0, highlight_day) if normalized == "daily" else 0
     # Keep the cache lookup, render, and eventual file ID write aligned if a
     # warning expires while the request is uploading to Telegram.
     as_of = datetime.now(timezone.utc) if normalized == "card" else None
-    file_id = await get_cached_chart_file_id(weather_data, normalized, as_of=as_of)
+    file_id = await get_cached_chart_file_id(
+        weather_data,
+        normalized,
+        as_of=as_of,
+        highlight_day=eff_highlight,
+    )
     if file_id:
         return PreparedChart(
             chart_type=normalized,
             caption=get_chart_caption(weather_data, normalized),
             file_id=file_id,
             as_of=as_of,
+            highlight_day=eff_highlight,
         )
 
-    png_bytes = await render_chart_bytes_async(weather_data, normalized, as_of=as_of)
+    png_bytes = await render_chart_bytes_async(
+        weather_data,
+        normalized,
+        as_of=as_of,
+        highlight_day=eff_highlight,
+    )
     if not png_bytes:
         return None
     return PreparedChart(
@@ -405,10 +448,17 @@ async def prepare_chart(weather_data: WeatherData, chart_type: str) -> (Prepared
         caption=get_chart_caption(weather_data, normalized),
         png_bytes=png_bytes,
         as_of=as_of,
+        highlight_day=eff_highlight,
     )
 
 
-def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None) -> str:
+def chart_cache_key(
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
+) -> str:
     normalized = normalize_chart_type(chart_type)
     if normalized == "rain":
         values = [
@@ -420,6 +470,8 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
         ]
     elif normalized == "daily":
         values = [
+            "daily_v2_all_labels",
+            max(0, highlight_day),
             weather_data.update_time.strftime("%m-%d %H:%M"),
             [
                 (
@@ -511,28 +563,50 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
 
 
 async def remember_chart_file_id(
-    weather_data: WeatherData, chart_type: str, message: Message, *, as_of: datetime | None = None
+    weather_data: WeatherData,
+    chart_type: str,
+    message: Message,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
 ) -> None:
     """Store the file_id of an already-sent chart photo for instant reuse.
 
     Telegram returns the uploaded photo's file_id on every send; caching it
     means the next request for the same data skips both render and upload.
     """
-    await remember_media_file_id(chart_cache_key(weather_data, chart_type, as_of=as_of), message)
+    await remember_media_file_id(
+        chart_cache_key(weather_data, chart_type, as_of=as_of, highlight_day=highlight_day),
+        message,
+    )
 
 
 async def get_cached_chart_file_id(
-    weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
 ) -> (str) | None:
-    return await get_cached_media_file_id(chart_cache_key(weather_data, chart_type, as_of=as_of))
+    return await get_cached_media_file_id(
+        chart_cache_key(weather_data, chart_type, as_of=as_of, highlight_day=highlight_day)
+    )
 
 
 async def get_or_create_chart_file_id(
-    bot: Bot, weather_data: WeatherData, chart_type: str, *, as_of: datetime | None = None
+    bot: Bot,
+    weather_data: WeatherData,
+    chart_type: str,
+    *,
+    as_of: datetime | None = None,
+    highlight_day: int = 0,
 ) -> (str) | None:
     if as_of is None and normalize_chart_type(chart_type) == "card":
         as_of = datetime.now(timezone.utc)
-    cached = await get_cached_chart_file_id(weather_data, chart_type, as_of=as_of)
+    eff_highlight = max(0, highlight_day) if normalize_chart_type(chart_type) == "daily" else 0
+    cached = await get_cached_chart_file_id(
+        weather_data, chart_type, as_of=as_of, highlight_day=eff_highlight
+    )
     if cached:
         return cached
 
@@ -540,12 +614,16 @@ async def get_or_create_chart_file_id(
         logger.warning("SUPER_ADMIN_ID is not configured; inline chart file_id cache cannot be created.")
         return None
 
-    key = chart_cache_key(weather_data, chart_type, as_of=as_of)
+    key = chart_cache_key(
+        weather_data, chart_type, as_of=as_of, highlight_day=eff_highlight
+    )
 
     async def upload_chart() -> (str) | None:
         # Failures are cached briefly so a persistently failing chart does not
         # re-render (CPU) and re-upload on every request.
-        img_bytes = await render_chart_bytes_async(weather_data, chart_type, as_of=as_of)
+        img_bytes = await render_chart_bytes_async(
+            weather_data, chart_type, as_of=as_of, highlight_day=eff_highlight
+        )
         if not img_bytes:
             return _CHART_FAILURE_SENTINEL
         try:

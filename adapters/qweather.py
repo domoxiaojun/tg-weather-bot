@@ -538,6 +538,59 @@ class QWeatherAdapter(WeatherAdapter):
             return None
         return _MOON_PHASE_TO_CN.get(raw.lower(), raw)
 
+    # Weather API v1 unifies day/night condition codes to daytime codes (100-103, 300-301, 406-407).
+    # Map them back to QWeather's official night codes so night periods and daily night icons show moons.
+    _V1_DAY_TO_NIGHT_ICON: dict[str, str] = {
+        "100": "150",
+        "101": "151",
+        "102": "152",
+        "103": "153",
+        "300": "350",
+        "301": "351",
+        "406": "456",
+        "407": "457",
+    }
+
+    @classmethod
+    def normalize_v1_icon_code(cls, code: str, *, is_night: bool) -> str:
+        clean = code.strip()
+        if not is_night or not clean:
+            return clean
+        return cls._V1_DAY_TO_NIGHT_ICON.get(clean, clean)
+
+    @staticmethod
+    def _hhmm_to_minutes(hhmm: str | None) -> int | None:
+        if not hhmm or ":" not in hhmm:
+            return None
+        parts = hhmm.strip().split(":", 1)
+        try:
+            hour, minute = int(parts[0]), int(parts[1])
+        except ValueError:
+            return None
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour * 60 + minute
+        return None
+
+    @classmethod
+    def _build_astro_windows(cls, daily_list: list[DailyForecast]) -> dict[date, tuple[int, int]]:
+        windows: dict[date, tuple[int, int]] = {}
+        for day in daily_list:
+            rise = cls._hhmm_to_minutes(day.sunrise)
+            set_ = cls._hhmm_to_minutes(day.sunset)
+            if rise is not None and set_ is not None and rise < set_:
+                windows[day.date.date()] = (rise, set_)
+        return windows
+
+    @staticmethod
+    def is_night_moment(
+        moment: datetime,
+        astro_windows: dict[date, tuple[int, int]] | None = None,
+    ) -> bool:
+        cur_min = moment.hour * 60 + moment.minute
+        window = astro_windows.get(moment.date()) if astro_windows else None
+        sunrise_min, sunset_min = window if window is not None else (6 * 60, 18 * 60)
+        return cur_min < sunrise_min or cur_min >= sunset_min
+
     def _map_daily_v1(self, daily_data: ObjectMap) -> list[DailyForecast]:
         daily_list: list[DailyForecast] = []
         for d in as_objects(daily_data.get("days")):
@@ -606,9 +659,12 @@ class QWeatherAdapter(WeatherAdapter):
                     temp_avg=temp_avg,
                     temp_avg_scope="full_day" if temp_avg is not None else None,
                     text_day=text_value(day_cond.get("text")),
-                    icon_day=text_value(day_cond.get("code")),
+                    icon_day=self.normalize_v1_icon_code(text_value(day_cond.get("code")), is_night=False),
                     text_night=text_value(night_cond.get("text")) or text_value(day_cond.get("text")),
-                    icon_night=text_value(night_cond.get("code")) or text_value(day_cond.get("code")),
+                    icon_night=self.normalize_v1_icon_code(
+                        text_value(night_cond.get("code")) or text_value(day_cond.get("code")),
+                        is_night=True,
+                    ),
                     precip=total_precip,
                     precip_kind="amount" if total_precip is not None else None,
                     precip_source="qweather" if total_precip is not None else None,
@@ -702,6 +758,7 @@ class QWeatherAdapter(WeatherAdapter):
         self,
         hourly_data: ObjectMap,
         now_data: ObjectMap | None,
+        astro_windows: dict[date, tuple[int, int]] | None = None,
     ) -> list[HourlyForecast]:
         hourly_list: list[HourlyForecast] = []
         for h in as_objects(hourly_data.get("hours")):
@@ -711,6 +768,10 @@ class QWeatherAdapter(WeatherAdapter):
                 logger.warning(f"Skipping QWeather v1 hourly record with missing time/temp: {h.get('forecastTime')}")
                 continue
             cond = as_object(h.get("condition"))
+            icon_code = self.normalize_v1_icon_code(
+                text_value(cond.get("code")),
+                is_night=self.is_night_moment(fx_time, astro_windows),
+            )
             feels_like = self._v1_temp(h.get("feelsLike"))
             wind_dir, wind_scale, wind_speed, wind_deg = self._v1_wind(h.get("wind"))
             wind_gust = self._v1_speed_kmh(h.get("windGust"))
@@ -742,7 +803,7 @@ class QWeatherAdapter(WeatherAdapter):
                     feels_like_estimated=False,
                     feels_like_source="qweather" if feels_like is not None else None,
                     text=text_value(cond.get("text")),
-                    icon=text_value(cond.get("code")),
+                    icon=icon_code,
                     pop=precip_prob,
                     precip=round(precip_amt, 2) if precip_amt is not None else None,
                     precip_kind="amount" if precip_amt is not None else None,
@@ -784,7 +845,10 @@ class QWeatherAdapter(WeatherAdapter):
                                 feels_like_estimated=False,
                                 feels_like_source="qweather" if feels is not None else None,
                                 text=text_value(cond.get("text")),
-                                icon=text_value(cond.get("code")),
+                                icon=self.normalize_v1_icon_code(
+                                    text_value(cond.get("code")),
+                                    is_night=self.is_night_moment(current_obs_time, astro_windows),
+                                ),
                                 pop=None,
                                 precip=round(p_amt, 2) if p_amt is not None else None,
                                 precip_kind="amount" if p_amt is not None else None,
@@ -816,9 +880,10 @@ class QWeatherAdapter(WeatherAdapter):
         self,
         hourly_data: (ObjectMap) | None,
         now_data: ObjectMap,
+        astro_windows: dict[date, tuple[int, int]] | None = None,
     ) -> list[HourlyForecast]:
         if hourly_data and isinstance(hourly_data.get("hours"), list):
-            return self._map_hourly_v1(hourly_data, now_data)
+            return self._map_hourly_v1(hourly_data, now_data, astro_windows)
         hourly_list: list[HourlyForecast] = []
         if hourly_data:
             for h in as_objects(hourly_data.get("hourly")):
@@ -1650,7 +1715,8 @@ class QWeatherAdapter(WeatherAdapter):
         history_data = payloads.get("history")
 
         daily_list = self._map_daily(daily_data)
-        hourly_list = self._map_hourly(hourly_data, now_data)
+        astro_windows = self._build_astro_windows(daily_list)
+        hourly_list = self._map_hourly(hourly_data, now_data, astro_windows)
         minutely_list = self._map_minutely(minutely_data)
         alerts_list = self._map_alerts(warning_data)
         aqi_obj = self._map_air_quality(air_data)
@@ -1700,7 +1766,14 @@ class QWeatherAdapter(WeatherAdapter):
                 return None
             cond = as_object(now_data.get("condition"))
             now_text = text_value(cond.get("text"))
-            now_icon = text_value(cond.get("code"))
+            update_time = (
+                self._parse_datetime(now_data.get("validTime"))
+                or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
+            )
+            now_icon = self.normalize_v1_icon_code(
+                text_value(cond.get("code")),
+                is_night=self.is_night_moment(update_time, astro_windows),
+            )
             now_feels_like = self._v1_temp(now_data.get("feelsLike"))
             now_wind_dir, now_wind_scale, now_wind_speed, now_wind_deg = self._v1_wind(now_data.get("wind"))
             now_wind_gust = self._v1_speed_kmh(now_data.get("windGust"))
@@ -1714,10 +1787,6 @@ class QWeatherAdapter(WeatherAdapter):
             now_cloud = self._v1_ratio_int_pct(now_data.get("cloudCover"))
             now_dew = self._v1_temp(now_data.get("dewPoint"))
             now_uv_index = self._optional_float(now_data.get("uvIndex"))
-            update_time = (
-                self._parse_datetime(now_data.get("validTime"))
-                or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
-            )
         else:
             now_weather = as_object(now_data["now"])
             now_temp = self._optional_float(now_weather.get("temp"))
