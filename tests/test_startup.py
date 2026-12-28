@@ -1,13 +1,18 @@
 """Initialize the real PTB application and persistence with a local HTTP transport."""
+import os
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import httpx
+from loguru import logger
 from telegram.ext import ApplicationBuilder, ExtBot, JobQueue, PicklePersistence
 from telegram.request import HTTPXRequest
 
 from core.contexts import BotContext, Data, context_types
+from services.health import HealthMonitor, check_health
 
 
 def telegram_response(request: httpx.Request) -> httpx.Response:
@@ -65,3 +70,31 @@ class StartupPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_restores_existing_dictionaries_and_subscriptions(self) -> None:
         await self.check_startup(existing=True)
+
+    def test_file_logging_degrades_gracefully_on_permission_error(self) -> None:
+        _ = os.environ.setdefault("BOT_TOKEN", "123:test-token")
+        _ = os.environ.setdefault("QWEATHER_API_KEY", "test-key")
+        import main as bot_main
+
+        with TemporaryDirectory() as directory:
+            ok_log = Path(directory) / "sub" / "bot.log"
+            sink_id = bot_main.configure_file_logging(ok_log)
+            self.assertIsNotNone(sink_id)
+            if sink_id is not None:
+                logger.remove(sink_id)
+
+            with patch.object(logger, "add", side_effect=PermissionError("read-only logs")):
+                failed = bot_main.configure_file_logging(Path(directory) / "denied.log")
+            self.assertIsNone(failed)
+
+    def test_health_snapshot_is_world_readable_for_custom_uids(self) -> None:
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "health.json"
+            monitor = HealthMonitor(target)
+            monitor.write()
+            healthy, status = check_health(target)
+            self.assertTrue(healthy)
+            self.assertEqual(status, "ok")
+            if os.name == "posix":
+                mode = stat.S_IMODE(target.stat().st_mode)
+                self.assertEqual(mode & 0o444, 0o444)

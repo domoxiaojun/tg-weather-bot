@@ -4,13 +4,13 @@
 
 ## 0. 使用 GHCR 发布镜像（可选）
 
-`Publish Docker image` workflow 只接受 `v*` Git tag 或手动 `workflow_dispatch`，发布到：
+`Publish Docker image` workflow 在推送到 `main`、`v*` Git tag 或手动 `workflow_dispatch` 时触发，发布到：
 
 ```text
 ghcr.io/domoxiaojun/tg-weather-bot:<tag>
 ```
 
-它先调用可复用 CI，等待同一提交的单元测试、Ruff、全仓 basedpyright（0 errors、0 warnings）及 Linux 容器冒烟全部通过，再构建并发布 `linux/amd64` 和 `linux/arm64` manifest。发布 workflow 成功后，服务器可跳过源码构建，使用下面的 Compose override：
+它先调用可复用 CI，等待同一提交的单元测试、Ruff、全仓 basedpyright（0 errors、0 warnings）及 Linux 容器双模式冒烟全部通过，再构建并发布 `linux/amd64` 和 `linux/arm64` manifest（`main` 推送自动更新 `latest` 与 `sha-*` 标签；`v*` tag 同时发布对应版本与 `latest`）。发布 workflow 成功后，服务器可跳过源码构建，使用下面的 Compose override：
 
 ```yaml
 services:
@@ -100,6 +100,7 @@ chmod 600 secrets/qweather_ed25519_private.pem
 
 | 项目 | 默认行为 |
 | --- | --- |
+| 运行用户 (`CONTAINER_USER`) | 默认 `0:0`（root，配合 `cap_drop: ALL` + `no-new-privileges:true` 降权），直接兼容宿主机挂载目录；在 `.env` 设置 `CONTAINER_USER=1000:1000` 或 `docker run --user UID:GID` 即可切换为任意自定义用户（需确保宿主机 `./data`、`./logs` 对该 UID 可写、`./secrets` 可读） |
 | 8443 | Compose 默认发布 `${WEBHOOK_PORT:-8443}` 到宿主机所有网卡。polling 无需此端口，可删除 bot 下整个 `ports:` 段 |
 | Webhook | 仅 `BOT_MODE=webhook` 启动 HTTP listener，端口映射本身不会切换模式 |
 | 天气 API 8080 | 默认功能关闭；启用后容器内监听 0.0.0.0，但 Compose 不发布此端口 |

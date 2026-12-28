@@ -1,4 +1,6 @@
-# Multi-stage build: resolve Python dependencies with uv, ship a minimal non-root runtime.
+# Multi-stage build: resolve Python dependencies with uv, ship a minimal runtime.
+# Runs as root by default (paired with cap_drop: ALL in compose) and supports
+# arbitrary custom UID:GID via `docker run --user` or `CONTAINER_USER` in compose.
 FROM python:3.12-slim-trixie AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /usr/local/bin/uv
@@ -17,6 +19,9 @@ FROM python:3.12-slim-trixie AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_CONFIG_HOME=/tmp/.config \
     PATH="/app/.venv/bin:$PATH"
 
 # System fallback CJK fonts for rare glyphs beyond the bundled GB2312 rounded font.
@@ -26,17 +31,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --gid 10001 appuser && \
-    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
-
 WORKDIR /app
 
-COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
-COPY --chown=appuser:appuser . .
+COPY --from=builder /app/.venv /app/.venv
+COPY . .
 
-RUN mkdir -p /app/data /app/logs && chown -R appuser:appuser /app/data /app/logs
-
-USER appuser
+# Allow any custom runtime UID:GID (--user / K8s runAsUser / CONTAINER_USER) to
+# read app code, venv, and fonts, and write /app/data & /app/logs when unmounted.
+RUN chmod -R a+rX /app \
+    && mkdir -p /app/data /app/logs \
+    && chmod 1777 /app/data /app/logs
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD ["/app/.venv/bin/python", "scripts/healthcheck.py"]

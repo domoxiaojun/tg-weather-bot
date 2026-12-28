@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from pydantic import BaseModel
 from collections.abc import Sequence
 import asyncio
+import time
 
 
 from loguru import logger
@@ -23,11 +24,87 @@ def model_field(model: BaseModel, name: str) -> object:
 class WeatherFusionService:
     """QWeather-first router with globally cached Caiyun enrichment."""
 
+    _FUSED_CACHE_TTL = 60.0
+    _FUSED_CACHE_MAX_ITEMS = 128
+
     def __init__(self) -> None:
         self.qweather = QWeatherAdapter()
         self.caiyun = CaiyunAdapter()
+        # Short-lived in-process hot cache of fused WeatherData objects so
+        # rapid view switches (default -> hourly -> daily -> card -> chart)
+        # avoid repeated JSON decoding, Pydantic validation, and Caiyun merging.
+        self._fused_cache: dict[tuple[str, str, bool, float], tuple[float, WeatherData]] = {}
+        self._fused_hits = 0
+        self._fused_superset_hits = 0
+        self._fused_misses = 0
+
+    def clear_fused_cache(self) -> None:
+        self._fused_cache.clear()
+
+    def metrics(self) -> dict[str, object]:
+        total = self._fused_hits + self._fused_misses
+        hit_rate = round((self._fused_hits / total) * 100.0, 1) if total > 0 else 0.0
+        return {
+            "items": len(self._fused_cache),
+            "hits": self._fused_hits,
+            "superset_hits": self._fused_superset_hits,
+            "misses": self._fused_misses,
+            "hit_rate_pct": hit_rate,
+        }
+
+    def _fused_cache_get(self, coords: str, profile: WeatherProfile) -> WeatherData | None:
+        now = time.monotonic()
+        caiyun_on = bool(self.caiyun_enabled and settings.caiyun_api_token)
+        grid_km = float(settings.grid_weather_distance_km)
+
+        exact_key = (coords, profile, caiyun_on, grid_km)
+        entry = self._fused_cache.get(exact_key)
+        if entry is not None:
+            if entry[0] > now:
+                _ = self._fused_cache.pop(exact_key, None)
+                self._fused_cache[exact_key] = entry
+                self._fused_hits += 1
+                return entry[1].model_copy(deep=True)
+            _ = self._fused_cache.pop(exact_key, None)
+
+        # Superset reuse: a fresh 'full' snapshot strictly covers every
+        # narrower view profile (hourly/daily/rain/indices/card/alert).
+        if profile != "full":
+            full_key = (coords, "full", caiyun_on, grid_km)
+            full_entry = self._fused_cache.get(full_key)
+            if full_entry is not None:
+                if full_entry[0] > now:
+                    _ = self._fused_cache.pop(full_key, None)
+                    self._fused_cache[full_key] = full_entry
+                    self._fused_hits += 1
+                    self._fused_superset_hits += 1
+                    return full_entry[1].model_copy(deep=True)
+                _ = self._fused_cache.pop(full_key, None)
+
+        self._fused_misses += 1
+        return None
+
+    def _fused_cache_put(self, coords: str, profile: WeatherProfile, data: WeatherData) -> None:
+        now = time.monotonic()
+        caiyun_on = bool(self.caiyun_enabled and settings.caiyun_api_token)
+        grid_km = float(settings.grid_weather_distance_km)
+        key = (coords, profile, caiyun_on, grid_km)
+        _ = self._fused_cache.pop(key, None)
+        self._fused_cache[key] = (now + self._FUSED_CACHE_TTL, data.model_copy(deep=True))
+        if len(self._fused_cache) > self._FUSED_CACHE_MAX_ITEMS:
+            expired = [k for k, (exp, _) in self._fused_cache.items() if exp <= now]
+            for k in expired:
+                _ = self._fused_cache.pop(k, None)
+            while len(self._fused_cache) > self._FUSED_CACHE_MAX_ITEMS:
+                _ = self._fused_cache.pop(next(iter(self._fused_cache)), None)
+
+    def _fused_cache_invalidate(self, coords: str) -> None:
+        stale = [k for k in self._fused_cache if k[0] == coords]
+        for k in stale:
+            _ = self._fused_cache.pop(k, None)
 
     async def aclose(self) -> None:
+        self._fused_cache.clear()
         _ = await asyncio.gather(
             self.qweather.aclose(),
             self.caiyun.aclose(),
@@ -244,7 +321,7 @@ class WeatherFusionService:
 
         cls._merge_realtime(qweather_data, caiyun_data)
 
-        if profile in {"full", "card", "hourly", "rain", "indices"}:
+        if profile in {"full", "card", "hourly", "rain", "indices", "alert"}:
             cls._merge_air_quality(qweather_data, caiyun_data)
 
         qweather_data.observed_warning_feeds.update(caiyun_data.observed_warning_feeds)
@@ -259,7 +336,7 @@ class WeatherFusionService:
                     qweather_data.alerts.append(alert.model_copy(deep=True))
                     existing_titles.add(alert.title.strip().casefold())
 
-        if profile in {"full", "hourly", "rain"}:
+        if profile in {"full", "hourly", "rain", "alert"}:
             if not qweather_data.hourly and caiyun_data.hourly:
                 qweather_data.hourly = [hour.model_copy(deep=True) for hour in caiyun_data.hourly]
             elif qweather_data.hourly and caiyun_data.hourly:
@@ -270,7 +347,7 @@ class WeatherFusionService:
                 if enriched:
                     logger.info(f"Fusion: added native Caiyun feels-like to {enriched} hours")
 
-        if profile in {"full", "card", "daily"}:
+        if profile in {"full", "card", "daily", "alert"}:
             if not qweather_data.daily and caiyun_data.daily:
                 qweather_data.daily = [day.model_copy(deep=True) for day in caiyun_data.daily]
             elif qweather_data.daily and caiyun_data.daily:
@@ -332,6 +409,13 @@ class WeatherFusionService:
             default_timezone=settings.timezone,
         )
         coords = resolved.coords
+        if refresh_qweather:
+            self._fused_cache_invalidate(coords)
+        else:
+            cached_fused = self._fused_cache_get(coords, profile)
+            if cached_fused is not None:
+                return cached_fused
+
         qweather_task = asyncio.create_task(
             self.qweather.get_weather(
                 location,
@@ -348,10 +432,13 @@ class WeatherFusionService:
 
         if caiyun_task is None:
             try:
-                return await qweather_task
+                result = await qweather_task
             except Exception as error:
                 logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
                 return None
+            if result is not None:
+                self._fused_cache_put(coords, profile, result)
+            return result
 
         try:
             qweather_data = await qweather_task
@@ -398,6 +485,9 @@ class WeatherFusionService:
             return qweather_data
 
         if caiyun_data is None:
+            self._fused_cache_put(coords, profile, qweather_data)
             return qweather_data
 
-        return self._merge_weather(qweather_data, caiyun_data, profile)
+        merged = self._merge_weather(qweather_data, caiyun_data, profile)
+        self._fused_cache_put(coords, profile, merged)
+        return merged

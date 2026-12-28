@@ -46,14 +46,29 @@ class CaiyunAdapter(WeatherAdapter):
     Adapter for Caiyun Weather (Minute-level Expert & Comprehensive Data)
     API Docs: https://docs.caiyunapp.com/weather-api/v2.6/structure/realtime.html
     """
-    
+
     def __init__(self) -> None:
         self.token = settings.caiyun_api_token
-        self.client = httpx.AsyncClient(timeout=10.0, http2=True)
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=4.0, read=8.0, pool=4.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
+            http2=True,
+        )
+        self._request_count = 0
+        self._success_count = 0
+        self._total_latency_ms = 0.0
+
+    def metrics(self) -> dict[str, object]:
+        avg_ms = round(self._total_latency_ms / self._request_count, 1) if self._request_count else 0.0
+        return {
+            "requests": self._request_count,
+            "success": self._success_count,
+            "avg_ms": avg_ms,
+        }
 
     async def aclose(self) -> None:
         await self.client.aclose()
-    
+
     def _get_skycon_info(self, skycon: (str) | None) -> tuple[str, str]:
         if not skycon:
             return "", ""
@@ -210,11 +225,13 @@ class CaiyunAdapter(WeatherAdapter):
                 "unit": "metric:v2",
             }
             started_at = time.perf_counter()
+            self._request_count += 1
             try:
                 response = await self.client.get(url, params=params)
                 _ = response.raise_for_status()
                 data = as_object(decode_json(response.content))
             except httpx.HTTPStatusError as error:
+                self._total_latency_ms += (time.perf_counter() - started_at) * 1000.0
                 status_code = error.response.status_code
                 try:
                     error_text = error.response.text[:500]
@@ -255,6 +272,8 @@ class CaiyunAdapter(WeatherAdapter):
                 return None
 
             elapsed = time.perf_counter() - started_at
+            self._total_latency_ms += elapsed * 1000.0
+            self._success_count += 1
             hourly_count = len(as_list(as_object(result.get("hourly")).get("temperature")))
             daily_count = len(as_list(as_object(result.get("daily")).get("temperature")))
             logger.info(

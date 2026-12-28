@@ -144,6 +144,14 @@ curl --fail-with-body \
     "fallback_text": "MarkdownV2 格式的天气正文",
     "image_path": "/v1/weather/card.png?city=%E6%BD%AE%E5%AE%89"
   },
+  "insights": {
+    "quick_tips": ["今日体感偏热，注意补水防晒"],
+    "outing_window": {
+      "kind": "dry",
+      "headline": "14:00–19:00 连续 5 小时无雨",
+      "detail": "期间降水概率偏低，适合安排户外出行"
+    }
+  },
   "report": {
     "available": true,
     "text": "🕐 数据时间：...\n\n🌤️ <b>现在</b>..."
@@ -156,7 +164,7 @@ curl --fail-with-body \
 }
 ```
 
-`weather` 是完整结构化数据；如果你的需求只是图片和 AI 总结，可以不读取它。
+`weather` 是完整结构化数据，`insights` 包含纯算法派生的黄金出行窗口 `outing_window`（无有效窗口时为 `null`）与快捷行动建议 `quick_tips`；如果你的需求只是图片和 AI 总结，可以不读取 `weather`。
 
 ### 3. 只取 PNG 图片
 
@@ -168,7 +176,7 @@ curl --fail-with-body \
   -o weather.png
 ```
 
-这个响应的 `Content-Type` 是 `image/png`，可直接交给 Telegram 的 `send_photo`。
+这个响应的 `Content-Type` 是 `image/png`，可直接交给 Telegram 的 `send_photo`。卡片包含微可视化仪表条（湿度/UV/日出日落光程/AQI）与未来 12 小时温度微缩折线图，并共享服务端进程内 PNG LRU 缓存与单飞去重。
 
 ### 4. 只取 AI 总结
 
@@ -196,6 +204,29 @@ curl --fail-with-body \
 | `report_incomplete` | 输出截断、异常结束或流 EOF 前未收到完成事件 |
 
 以上失败结果不写入成功缓存，Telegram 和此 API 使用相同判定。外部聊天 Agent 可继续发送已获得的天气图片，并自行决定是否告知 AI 不可用。Bot 的定时简报遵循独立投递约定：失败时向原订阅聊天/话题汇报，送达后当天结束，不自动补普通天气或重新生成。
+
+### 5. 多城天气对比（JSON 与对比长图）
+
+并行拉取 2–4 个城市（逗号分隔，自动按坐标去重），返回最暖/最凉摘要、温差、Telegram Rich Blocks 与降级 MarkdownV2：
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer $WEATHER_API_TOKEN" \
+  --get "http://127.0.0.1:8080/v1/weather/compare" \
+  --data-urlencode "cities=北京,上海,深圳"
+```
+
+直接获取同温标暗色毛玻璃多城对比长图 PNG（`Content-Type: image/png`）：
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer $WEATHER_API_TOKEN" \
+  --get "http://127.0.0.1:8080/v1/weather/compare.png" \
+  --data-urlencode "cities=北京,上海,深圳" \
+  -o compare.png
+```
+
+多城对比校验失败时返回 400（`missing_cities` / `need_at_least_two_cities` / `too_many_cities` / `city_too_long`），成功解析不足 2 个不同城市时返回 404（`insufficient_cities`）。
 
 ## 四、聊天 Agent 的调用函数
 

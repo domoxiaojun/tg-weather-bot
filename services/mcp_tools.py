@@ -17,10 +17,14 @@ from adapters.qweather import WeatherProfile
 from core.config import settings
 from domain.locations import parse_coordinates
 from domain.models import TideStation, TropicalStorm
-from services.chart_cache import CHART_PROFILES, render_chart_bytes_async, run_chart_render
-from services.external_api import ExternalWeatherApi, QueryCapacityError, parse_weather_query
+from services.chart_cache import (
+    CHART_PROFILES,
+    render_chart_bytes_async,
+    render_tide_chart_async,
+    render_typhoon_chart_async,
+)
+from services.external_api import ExternalWeatherApi, QueryCapacityError, parse_compare_cities, parse_weather_query
 from services.fusion import WeatherFusionService
-from services.visualizer import Visualizer
 
 Location = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Limit = Annotated[int, Field(ge=1, le=10)]
@@ -135,6 +139,27 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         return failure(body.decode("utf-8", errors="replace"), status) if status >= 400 else png_result(body)
 
     @register
+    async def weather_compare(cities: Location) -> CallToolResult:
+        """并行对比 2–4 个城市的实时天气，cities 用逗号分隔（如 '北京,上海,深圳'）。"""
+        try:
+            parsed_cities = parse_compare_cities(cities)
+        except ValueError as error:
+            raise InvalidQuery(str(error)) from error
+        status, payload = await api.compare_payload(parsed_cities)
+        return json_result(payload, status)
+
+    @register
+    async def weather_compare_png(cities: Location) -> CallToolResult:
+        """输出 2–4 个城市的同温标暗色毛玻璃天气对比长图 PNG，cities 用逗号分隔。"""
+        require_feature(settings.enable_weather_plots)
+        try:
+            parsed_cities = parse_compare_cities(cities)
+        except ValueError as error:
+            raise InvalidQuery(str(error)) from error
+        status, body, _ = await api.compare_image(parsed_cities)
+        return failure(body.decode("utf-8", errors="replace"), status) if status >= 400 else png_result(body)
+
+    @register
     async def weather_data(location: Location, source: Literal["fusion", "qweather", "caiyun"] = "fusion",
                            profile: WeatherProfile = "full", refresh_qweather: bool = False) -> CallToolResult:
         """返回融合或单源 WeatherData。彩云仅支持坐标、full 和原缓存。"""
@@ -206,7 +231,7 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         """输出指定潮汐站和日期的潮位曲线图。"""
         require_feature(settings.enable_tide and settings.enable_weather_plots)
         forecast = await weather.qweather.get_tide(_validate_station(station), _validate_tide_date(date))
-        return png_result(await run_chart_render(Visualizer.draw_tide_chart, forecast) if forecast else None)
+        return png_result(await render_tide_chart_async(forecast) if forecast else None)
 
     @register
     async def storm_track_png(storm_id: Location, basin: Basin = "NP", year: Year | None = None,
@@ -216,6 +241,6 @@ def build_mcp(api: ExternalWeatherApi, weather: WeatherFusionService) -> MCPServ
         if (user_lon is None) != (user_lat is None):
             return failure("incomplete_coordinates")
         storm = await find_storm(storm_id, basin, year)
-        return png_result(await run_chart_render(Visualizer.draw_typhoon_track_chart, storm, user_lon, user_lat) if storm else None)
+        return png_result(await render_typhoon_chart_async(storm, user_lon, user_lat) if storm else None)
 
     return server

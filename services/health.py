@@ -108,16 +108,34 @@ class HealthMonitor:
         }
 
     def write(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, prefix=".health-", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 _ = handle.write(json.dumps(self.snapshot(), ensure_ascii=False))
                 handle.flush()
                 os.fsync(handle.fileno())
+            try:
+                # NamedTemporaryFile defaults to 0600; health.json holds only
+                # sanitized status (no secrets), so make it readable across UIDs.
+                os.chmod(temporary, 0o644)
+            except OSError:
+                pass
             _ = temporary.replace(self.path)
             temporary = None
+        except PermissionError:
+            uid = os.getuid() if hasattr(os, "getuid") else -1
+            gid = os.getgid() if hasattr(os, "getgid") else -1
+            logger.error(
+                "无权写入健康快照 {} (当前 uid:gid={}:{})；如使用自定义用户运行容器，请确认宿主机数据目录权限（如 chown -R {}:{} data）。",
+                self.path,
+                uid,
+                gid,
+                uid,
+                gid,
+            )
+            raise
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

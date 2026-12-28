@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from core.handlers.weather import WeatherHandlers
     from core.handlers.report import ReportHandlers
     from core.handlers.subscriptions import SubscriptionHandlers
+import asyncio
 import io
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from telegram.constants import ParseMode
 
 from core.handlers.common import BotDependencies
 from core.handlers.messages import edit_weather_view, send_text, topic_id
+from domain.models import WeatherData
 from domain.subscriptions import get_subscription
 from services.chart_cache import (
     CHART_PROFILES,
@@ -27,7 +29,9 @@ from services.chart_cache import (
     remember_chart_file_id,
     render_chart_bytes_async,
 )
-from utils.formatter import format_weather_response, get_weather_keyboard
+from services.telegram_rich import FEATURE_EDIT, rich
+from utils.formatter import format_compare_response, format_weather_response, get_compare_keyboard, get_weather_keyboard
+from utils.rich_formatter import build_compare_blocks
 
 
 @final
@@ -68,8 +72,6 @@ class CallbackHandlers:
         if query is None:
             return
         if query.inline_message_id:
-            from services.telegram_rich import rich
-
             if await rich.send_callback_ephemeral(context.bot, query.id, text):
                 _ = await self._safe_answer(query)
                 return
@@ -220,7 +222,101 @@ class CallbackHandlers:
             _ = await send_subscription_card(update, context, "daily" if data_parts[1] == "daily" else "rain")
             return
 
+        if action == "clearcities":
+            from core.handlers.common import clear_recent_locations
+
+            clear_recent_locations(context.chat_data, context.user_data)
+            _ = await self._safe_answer(query, "✅ 已清空最近查询城市记录")
+            return
+
+        if action == "cmpref_new" and location:
+            _ = await self._safe_answer(query, "⚔️ 正在对比城市...")
+            if self.weather_handlers is not None:
+                locs = list(self.weather_handlers.resolve_compare_locations(location))
+                if locs:
+                    _ = await self.weather_handlers.send_compare(update, context, locs)
+                    return
+            await self._notify(update, context, "⚠️ 该对比会话已过期，请使用 /compare 城市1 城市2")
+            return
+
+        if action == "cmpauto":
+            _ = await self._safe_answer(query, "⚔️ 正在对比常用城市...")
+            if self.weather_handlers is not None:
+                from core.handlers.common import recent_locations
+
+                recents = recent_locations(context.chat_data, context.user_data, limit=4)
+                locs = [item["coords"] or item["name"] for item in recents if item.get("coords") or item.get("name")]
+                if len(locs) >= 2:
+                    _ = await self.weather_handlers.send_compare(update, context, locs)
+                    return
+            await self._notify(update, context, "⚠️ 请先查询至少 2 个城市，或使用 /compare 北京 上海")
+            return
+
+        if action == "cmpcard" and location:
+            _ = await self._safe_answer(query, "🪪 正在生成对比长图...")
+            if self.weather_handlers is not None:
+                locs = list(self.weather_handlers.resolve_compare_locations(location))
+                if locs and await self.weather_handlers.send_compare_card_image(update, context, locs):
+                    return
+            await self._notify(update, context, "⚠️ 该对比会话已过期，请重新发送 /compare 城市1 城市2")
+            return
+
+        if action == "cmpref" and location:
+            _ = await self._safe_answer(query, "🔄 正在刷新对比...")
+            if self.weather_handlers is not None:
+                locs = list(self.weather_handlers.resolve_compare_locations(location))
+                if locs:
+                    await self._handle_compare_refresh(update, context, locs, location)
+                    return
+            await self._notify(update, context, "⚠️ 该对比会话已过期，请重新发送 /compare 城市1 城市2")
+            return
+
         _ = await query.answer()
+
+    async def _handle_compare_refresh(
+        self,
+        update: Update,
+        context: BotContext,
+        locations: list[str],
+        token: str,
+    ) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        results = await asyncio.gather(
+            *(
+                self.deps.weather_service.get_fused_weather(loc, profile="card", refresh_qweather=True)
+                for loc in locations[:4]
+            ),
+            return_exceptions=True,
+        )
+        weathers = [item for item in results if isinstance(item, WeatherData)]
+        if len(weathers) < 2:
+            await self._notify(update, context, "⚠️ 刷新失败，请稍后重试")
+            return
+        keyboard = get_compare_keyboard(weathers, token)
+        message = query.message
+        if (
+            message is not None
+            and rich.supports(FEATURE_EDIT)
+            and await rich.edit_rich(
+                context.bot,
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                blocks=build_compare_blocks(weathers),
+                reply_markup=keyboard,
+            )
+        ):
+            return
+        try:
+            _ = await query.edit_message_text(
+                format_compare_response(weathers),
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=keyboard,
+            )
+        except Exception as e:
+            if "Message is not modified" not in str(e):
+                logger.debug(f"Compare refresh failed: {e}")
 
     async def _handle_weather_choice(
         self,

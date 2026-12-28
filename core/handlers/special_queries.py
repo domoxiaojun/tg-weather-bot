@@ -5,6 +5,7 @@ Keeps fetch + rich/plain rendering in one place so every surface stays aligned.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING
@@ -80,9 +81,25 @@ async def resolve_typhoon(
             fallback_text="⚠️ 台风功能已关闭（ENABLE_TYPHOON_ALERTS=false）。",
         )
 
+    async def _fetch_loc() -> object:
+        if not location:
+            return None
+        try:
+            return await deps.weather_service.get_fused_weather(location, profile="rain")
+        except Exception as error:
+            logger.debug(f"Typhoon location lookup failed: {error}")
+            return None
+
+    storms_task = asyncio.create_task(
+        deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
+    )
+    loc_task = asyncio.create_task(_fetch_loc())
     try:
-        storms = await deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
+        storms = await storms_task
     except Exception as error:
+        if not loc_task.done():
+            _ = loc_task.cancel()
+            _ = await asyncio.gather(loc_task, return_exceptions=True)
         logger.error(f"Typhoon lookup failed: {error}")
         return SpecialQueryResult(
             title="❌ 台风数据获取失败",
@@ -92,6 +109,9 @@ async def resolve_typhoon(
         )
 
     if not storms:
+        if not loc_task.done():
+            _ = loc_task.cancel()
+            _ = await asyncio.gather(loc_task, return_exceptions=True)
         text = (
             f"🌀 当前 {settings.typhoon_basin} 洋盆没有活跃台风。\n"
             + "（和风天气目前仅提供西北太平洋 NP 洋盆数据）"
@@ -103,19 +123,17 @@ async def resolve_typhoon(
             fallback_text=text,
         )
 
+    from domain.models import WeatherData
+
+    raw_data = await loc_task
+    data = raw_data if isinstance(raw_data, WeatherData) else None
     location_name = ""
     threats = []
-    if location:
-        try:
-            data = await deps.weather_service.get_fused_weather(location, profile="rain")
-        except Exception as error:
-            logger.debug(f"Typhoon location lookup failed: {error}")
-            data = None
-        if data is not None:
-            location_name = data.location_name
-            coords = parse_coordinates(data.coords)
-            if coords is not None:
-                threats = assess_storms(storms, coords[0], coords[1])
+    if data is not None:
+        location_name = data.location_name
+        coords = parse_coordinates(data.coords)
+        if coords is not None:
+            threats = assess_storms(storms, coords[0], coords[1])
 
     if threats:
         threat = threats[0]

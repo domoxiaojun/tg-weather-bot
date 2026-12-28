@@ -307,11 +307,11 @@ class WeatherData(BaseModel):
     """
     source: WeatherSource = "qweather"
     update_time: datetime = Field(default_factory=datetime.now)
-    
+
     # Location
     location_name: str
     coords: str # "lon,lat"
-    
+
     # Realtime
     now_temp: float
     now_feels_like: (float) | None = None
@@ -329,23 +329,23 @@ class WeatherData(BaseModel):
     now_vis: (float) | None = None # km (New)
     now_cloud: (int) | None = None
     now_radiation: (float) | None = None
-    
+
     # Key Summary (The "Headline")
-    summary: str = "" 
-    
+    summary: str = ""
+
     # Air Quality
     air_quality: (AirQuality) | None = None
-    
+
     # Forecasts
     minutely: list[MinutelyPrecipitation] = Field(default_factory=list)
     hourly: list[HourlyForecast] = Field(default_factory=list)
     daily: list[DailyForecast] = Field(default_factory=list)
-    
+
     # Alerts
     alerts: list[WarningAlert] = Field(default_factory=list)
     # Only authoritative snapshots may retire previously delivered warnings.
     observed_warning_feeds: set[WeatherProvider] = Field(default_factory=set, exclude=True)
-    
+
     # Indices
     indices: list[LifeIndex] = Field(default_factory=list)
 
@@ -359,7 +359,7 @@ class WeatherData(BaseModel):
     timezone: (str) | None = None
     attributions: list[str] = Field(default_factory=list)
 
-    
+
     # Context
     is_raining: bool = False
 
@@ -426,7 +426,7 @@ class WeatherData(BaseModel):
              and self.update_time <= h.time < end),
             key=lambda h: h.time,
         )
-    
+
     def get_rain_plot_data(self):
         """Helper to get x, y lists for plotting"""
         if not self.minutely:

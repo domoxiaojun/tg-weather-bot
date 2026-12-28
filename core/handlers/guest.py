@@ -11,7 +11,8 @@ from loguru import logger
 from telegram import InlineKeyboardMarkup, InlineQueryResultArticle, InputTextMessageContent, InputMessageContent, Message, Update
 from telegram.constants import ParseMode
 
-from core.handlers.common import BotDependencies, parse_location_and_view
+from core.handlers.common import BotDependencies, parse_location_and_view, parse_natural_query
+from domain.models import WeatherData
 from domain.payloads import as_object, as_list
 from core.handlers.special_queries import (
     extract_special_query,
@@ -19,8 +20,8 @@ from core.handlers.special_queries import (
     resolve_typhoon,
 )
 from services.telegram_rich import RichBlock, input_rich_message_content, rich
-from utils.formatter import format_weather_response, get_weather_keyboard
-from utils.rich_formatter import build_weather_blocks
+from utils.formatter import format_compare_response, format_weather_response, get_weather_keyboard
+from utils.rich_formatter import build_compare_blocks, build_weather_blocks
 
 
 def _quoted_rich_text(value: object, depth: int = 0) -> str:
@@ -163,6 +164,43 @@ class GuestHandlers:
         try:
             parts = request.split()
             special_mode, special_location = extract_special_query(parts)
+            natural = parse_natural_query(request) if special_mode is None else None
+            if natural is not None and natural.kind == "compare":
+                fetched = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            self.deps.weather_service.get_fused_weather(loc, profile="card")
+                            for loc in natural.locations[:4]
+                        ),
+                        return_exceptions=True,
+                    ),
+                    timeout=8.0,
+                )
+                weathers: list[WeatherData] = []
+                seen_coords: set[str] = set()
+                for item in fetched:
+                    if isinstance(item, WeatherData) and item.coords not in seen_coords:
+                        seen_coords.add(item.coords)
+                        weathers.append(item)
+                if len(weathers) >= 2:
+                    rich_res, plain_res = self._result(
+                        title="⚔️ 多城天气对比",
+                        blocks=build_compare_blocks(weathers),
+                        fallback_text=format_compare_response(weathers),
+                        parse_mode=ParseMode.MARKDOWN_V2,
+                    )
+                    await self._answer(context, message, rich_res, plain_res)
+                    return
+                await self._answer_notice(
+                    context,
+                    message,
+                    title="⚠️ 多城对比失败",
+                    detail="至少需要成功识别 2 个不同城市，例如：@机器人名 北京 vs 上海",
+                )
+                return
+            if natural is not None and natural.kind in {"typhoon", "tide"}:
+                special_mode = natural.kind
+                special_location = natural.location or None
 
             if special_mode in {"typhoon", "tide"}:
                 if special_mode == "tide" and not special_location:
@@ -205,7 +243,13 @@ class GuestHandlers:
                 await self._answer(context, message, rich_result, plain_result)
                 return
 
-            location, view_type, start_day, days = parse_location_and_view(parts)
+            if natural is not None and natural.kind == "weather" and natural.location:
+                location = natural.location
+                view_type = natural.view_type
+                start_day = natural.start_day
+                days = natural.limit
+            else:
+                location, view_type, start_day, days = parse_location_and_view(parts)
             if not location:
                 await self._answer_notice(
                     context,
@@ -232,7 +276,16 @@ class GuestHandlers:
                 )
                 return
 
-            _, view_type, start_day, days = parse_weather_request(parts, data)
+            if natural is not None and natural.kind == "weather" and natural.location:
+                local_natural = parse_natural_query(request, data.local_today)
+                if local_natural is not None and local_natural.kind == "weather":
+                    view_type = local_natural.view_type
+                    start_day = local_natural.start_day + (
+                        (data.local_today - data.local_update_date).days if view_type == "daily" else 0
+                    )
+                    days = local_natural.limit
+            else:
+                _, view_type, start_day, days = parse_weather_request(parts, data)
             keyboard = get_weather_keyboard(
                 data.location_name,
                 show_charts=True,

@@ -1,10 +1,12 @@
 # Webhook 部署指南
 
+> 完整生产部署（含 Docker Compose、GHCR 镜像、JWT、健康检查与内网 API）请优先查阅 [Docker Compose 部署指南](docs/docker-compose.md)。
+
 ## 概述
 
-Bot 现在支持两种运行模式：
+Bot 支持两种运行模式：
 
-- **Polling 模式** (默认): 适合开发和测试
+- **Polling 模式** (默认): 适合开发和测试，无需公网域名
 - **Webhook 模式**: 适合生产环境，更高效、更稳定
 
 ---
@@ -13,23 +15,26 @@ Bot 现在支持两种运行模式：
 
 ### 1. 修改 `.env` 文件
 
-```.env
+```dotenv
 # 将模式改为 webhook
 BOT_MODE=webhook
 
-# 配置 Webhook URL (必需)
+# 配置 Webhook URL (必需，必须为 HTTPS)
 WEBHOOK_URL=https://yourdomain.com
+
+# Webhook 校验密钥 (必需，1–256 位字母/数字/_/-，缺失或非法将拒绝启动)
+# 可通过以下方式生成：uv run --frozen python -c "import secrets; print(secrets.token_urlsafe(32))"
+WEBHOOK_SECRET=replace_with_random_urlsafe_secret
 
 # 可选配置
 WEBHOOK_PORT=8443
 WEBHOOK_PATH=/webhook
-WEBHOOK_SECRET=
 ```
 
 ### 2. 重启 Bot
 
 ```bash
-python main.py
+uv run --frozen python main.py
 ```
 
 Bot 会自动检测到 webhook 模式并监听指定端口。
@@ -74,9 +79,10 @@ server {
 
 当前 `docker-compose.yml` 已经内置端口映射，默认会把宿主机 `8443` 映射到容器内 `8443`。只需要在 `.env` 中配置：
 
-```.env
+```dotenv
 BOT_MODE=webhook
 WEBHOOK_URL=https://yourdomain.com
+WEBHOOK_SECRET=replace_with_random_urlsafe_secret
 WEBHOOK_PORT=8443
 WEBHOOK_PATH=/webhook
 ```

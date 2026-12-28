@@ -26,6 +26,7 @@ from google.genai import types as genai_types
 
 import httpx
 
+from services.weather_insights import build_quick_tips, find_best_outing_window
 from services.weather_warnings import active_weather_warnings
 
 
@@ -675,14 +676,14 @@ class LLMService:
 
     def _setup_provider(self) -> None:
         provider_type = settings.llm_provider.lower()
-        
+
         if provider_type == "openai":
             if not settings.openai_api_key:
                 logger.warning("OpenAI API Key is missing. LLM features will be disabled.")
                 return
             model = settings.openai_model or settings.llm_model or DEFAULT_OPENAI_MODEL
             self.provider = OpenAIProvider(
-                api_key=settings.openai_api_key, 
+                api_key=settings.openai_api_key,
                 base_url=settings.openai_api_base,
                 model=model,
                 api_mode=settings.openai_api_mode,
@@ -821,6 +822,7 @@ class LLMService:
             or (max_hourly_feels_like is not None and max_hourly_feels_like >= 33)
         )
 
+        outing_window = find_best_outing_window(data)
         return {
             "rain_now_or_soon": rain_soon,
             "rain_expected_today_or_tomorrow": rain_soon or next_two_days_have_rain,
@@ -837,6 +839,8 @@ class LLMService:
                 self._date_text(selected_day.date) if selected_day else None
             ),
             "has_alerts": bool(active_weather_warnings(data, as_of=datetime.now(timezone.utc))),
+            "outing_window": outing_window.to_dict() if outing_window is not None else None,
+            "quick_tips": build_quick_tips(data) or None,
         }
 
     def _format_weather_data(self, data: WeatherData) -> str:
@@ -1099,6 +1103,29 @@ class LLMService:
     def preview_stream_text(self, partial: str) -> str:
         """Make an in-flight stream chunk safe to render as Telegram HTML."""
         return self._truncate_report(self._fix_telegram_html(partial))
+
+    async def peek_cached_report(
+        self,
+        data: WeatherData,
+        *,
+        target_date: date | None = None,
+    ) -> str | None:
+        """Return a cached AI report without triggering upstream generation."""
+        if self.provider is None or self._closed or settings.llm_report_cache_ttl_seconds <= 0:
+            return None
+        from utils.cache import cache
+
+        cache_key = self._report_cache_key(data, target_date)
+        cached = await cache.get(cache_key)
+        if is_object(cached) and isinstance(cached.get("text"), str) and cached.get("text"):
+            data_time = cached.get("data_time")
+            time_line = (
+                f"🕐 数据时间：{data_time}"
+                if data_time
+                else f"🕐 数据时间：{data.update_time.strftime('%m月%d日 %H:%M')}"
+            )
+            return f"{time_line}\n\n{cached['text']}"
+        return None
 
     async def generate_weather_report(
         self,
@@ -1376,7 +1403,7 @@ class LLMService:
             stripped_count += 1
 
         return "\n".join(lines).strip()
-    
+
     def _fix_telegram_html(self, text: str) -> str:
         """
         清理和修复HTML标签以确保Telegram兼容性。

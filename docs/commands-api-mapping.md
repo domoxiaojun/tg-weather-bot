@@ -1,6 +1,6 @@
 # 项目命令、API 调用与成本路由
 
-更新日期：2026-07-25
+更新日期：2026-12-27
 
 ## 1. 当前统一调用链
 
@@ -12,23 +12,26 @@ WeatherFusionService.get_fused_weather(location, profile=..., refresh_qweather=.
 
 执行顺序：
 
-1. 和风 GeoAPI 解析城市；成功结果永久缓存，并对首次并发查询去重。
-2. 坐标确定后，和风 profile 请求和彩云综合缓存查询并行执行。
-3. 和风作为主源；彩云只填充和风返回值为 `None` 的原生字段。
-4. 和风分钟降水永不被彩云覆盖；当前彩云套餐没有分钟权限。
-5. 彩云失败时返回和风；和风天气失败但 Geo 成功时允许彩云兜底。
+1. 和风 GeoAPI 解析城市；成功结果永久缓存，并对首次并发查询去重。调用 `get_geo_candidates` 时同步回填单点 Geo 缓存，消除同名确认后重复 RTT。
+2. 进程内 60 秒融合热缓存（LRU 128 项，按 `(coords, profile, caiyun_enabled, grid_distance_km)` 隔离，返回深拷贝）：当 `full` 超集在 60 秒内命中时，切子视图（`card`/`hourly`/`daily`/`rain`/`indices`/`alert`）直接零反序列化复用；`refresh_qweather=True` 自动失效该坐标全部档位。
+3. 坐标确定后，和风 profile 请求和彩云综合缓存查询并行执行（均启用 HTTP/2 长连接池）。
+4. 和风作为主源；彩云只填充和风返回值为 `None` 的原生字段。
+5. 和风分钟降水永不被彩云覆盖；当前彩云套餐没有分钟权限。
+6. 彩云失败时返回和风；和风天气失败但 Geo 成功时允许彩云兜底。
 
 ## 2. 和风 profile
 
-所有 endpoint 独立缓存并进行 single-flight；不再缓存 10 分钟的组合 `WeatherData`，避免遮住分钟接口的 5 分钟更新周期。
+所有 endpoint 独立缓存并进行 single-flight；进程内 60 秒短热缓存仅加速同一分钟内的连点切视图与并发查询，不会遮住分钟接口的 5 分钟更新周期。
 
 | Profile | 使用场景 | 和风 API |
 | --- | --- | --- |
 | `full` | 默认天气、Inline、AI 日报、早安简报 | now、minutely、current/hourly/daily air、warning、hourly、daily、indices |
+| `card` | 天气卡片 PNG、`/compare` 多城对比、HTTP `include=image` | now、minutely、current air、warning、hourly、daily（含昨日最高温对比） |
 | `hourly` | 小时查询、温度图 | now、current/hourly air、warning、hourly |
 | `daily` | 日预报、日温度图 | now、daily air、warning、daily |
 | `rain` | 降水查询、降水图、降雨任务 | now、minutely、current air、warning、hourly fallback |
 | `indices` | 生活指数 | now、current air、warning、indices |
+| `alert` | 定时预警/高温/低温/大风/AQI 巡检任务 | now、current air、warning、hourly、daily（跳过 minutely 与 indices） |
 
 和风现有缓存周期：Geo 长期、分钟 5 分钟、实况 10 分钟、预警 30 分钟、当前/小时空气质量 1 小时、小时天气 6 小时、逐日/日空气质量 12 小时、指数到当天结束。
 
@@ -72,14 +75,20 @@ GET /v2.6/{token}/{lon},{lat}/weather
 | `/tq 城市 daily N`、日期、范围 | `daily` | 同一综合缓存 | 无 |
 | `/tq 城市 rain` | `rain` | 同一综合缓存；不使用彩云分钟块 | 无 |
 | `/tq 城市 indices` | `indices` | 同一综合缓存 | 无 |
-| `/chart 城市`、`hourly` | `hourly` | 同一综合缓存 | 本地 Matplotlib、Telegram file_id 缓存 |
-| `/chart 城市 daily` | `daily` | 同一综合缓存 | 本地 Matplotlib |
-| `/chart 城市 rain` | `rain` | 同一综合缓存 | 本地 Matplotlib |
-| `/report 城市` | `full` | 同一综合缓存 | OpenAI 或 Gemini |
-| Inline 查询 | `full` | 同一综合缓存 | Telegram Inline API |
+| `/chart 城市`、`hourly` | `hourly` | 同一综合缓存 | 本地 Pillow/NumPy、PNG LRU 缓存、Telegram file_id 缓存 |
+| `/chart 城市 daily` | `daily` | 同一综合缓存 | 本地 Pillow/NumPy、PNG LRU 缓存 |
+| `/chart 城市 rain` | `rain` | 同一综合缓存 | 本地 Pillow/NumPy、PNG LRU 缓存 |
+| `/chart 城市 card` | `card` | 同一综合缓存 | 本地 Pillow/NumPy（含 12h Sparkline）、PNG LRU 缓存 |
+| `/compare 城市1 城市2 …` | `card`（并行） | 每城共享综合缓存 | 后台预热对比长图、PNG LRU + Telegram file_id 缓存 |
+| `/cities` | 无 | 不调用 | 读取本地 MRU + 订阅城市快捷面板 |
+| `/report 城市` | `full` | 同一综合缓存 | OpenAI 或 Gemini（命中缓存零闪烁直出） |
+| `/typhoon [城市]` | `rain`（并行） | 同一综合缓存 | 和风台风接口 + 路径雷达图 PNG LRU/file_id 缓存 |
+| `/tide [城市]` | 无 | 不调用 | 和风潮汐接口 + 潮位曲线图 PNG LRU/file_id 缓存 |
+| Inline / Guest 查询 | `full`（多城对比为 `card`） | 同一综合缓存 | Telegram Inline / Guest API |
 | Inline AI 日报选择 | `full` | 复用同一坐标缓存 | OpenAI 或 Gemini |
-| 刷新按钮 | `full` | 继续使用 1 小时缓存 | 强制刷新和风天气 endpoint，Geo 不刷新 |
-| 5 分钟降雨任务 | `rain` | 每唯一地点每小时最多一次 | 同地点订阅者共享结果 |
+| 刷新按钮 | `full` | 继续使用 1 小时缓存 | 强制刷新和风天气 endpoint（失效融合热缓存），Geo 不刷新 |
+| 5 分钟降雨任务 | `rain` | 每唯一地点每小时最多一次 | 同地点订阅者共享结果与 `file_id` |
+| 气象预警巡检任务 | `alert` | 每唯一地点每小时最多一次 | 仅拉取预警/实况/空气/小时/逐日，跳过分钟与指数 |
 | 每日早安简报 | `full` | 每唯一地点共享结果 | 同地点只生成一次 LLM 日报 |
 
 订阅管理命令 `/daily_sub`、`/daily_unsub`、`/daily_my`、`/rain_sub`、`/rain_unsub`、`/rain_my` 只修改 Telegram 持久化状态，不立即调用天气 API。

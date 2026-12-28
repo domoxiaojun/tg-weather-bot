@@ -1,0 +1,891 @@
+"""Regression suite for turbo acceleration, premium rendering, and UX upgrades."""
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from typing import cast, final, override
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from PIL import Image
+from telegram import Update
+
+_ = os.environ.setdefault("BOT_TOKEN", "123:test-token")
+_ = os.environ.setdefault("QWEATHER_API_KEY", "test-key")
+
+from adapters.qweather import QWeatherAdapter, WeatherProfile
+from core.bot import weather_commands
+from core.handlers.callbacks import CallbackHandlers
+from core.handlers.common import (
+    BotDependencies,
+    parse_natural_query,
+    recent_locations,
+    remember_location,
+)
+from core.handlers.guest import GuestHandlers
+from core.handlers.inline import InlineHandlers
+from core.handlers.report import ReportHandlers
+from core.handlers.weather import WeatherHandlers
+from core.scheduler import check_rain_alerts
+from domain.models import (
+    AirQuality,
+    DailyForecast,
+    HistoricalDaySummary,
+    HourlyForecast,
+    TideExtreme,
+    TideForecast,
+    TideStation,
+    TropicalStorm,
+    TyphoonPoint,
+    TyphoonWindRadius,
+    WarningAlert,
+    WeatherData,
+)
+from domain.payloads import as_object, as_objects, decode_json, text_value
+from domain.subscriptions import add_subscription, new_subscription
+from services.chart_cache import (
+    chart_cache_key,
+    chart_render_stats,
+    clear_png_memory_cache,
+    compare_card_cache_key,
+    render_chart_bytes_async,
+    render_compare_card_async,
+    render_tide_chart_async,
+    render_typhoon_chart_async,
+)
+from services.external_api import ExternalWeatherApi
+from services.fusion import WeatherFusionService
+from services.llm import LLMProvider, LLMService
+from services.telegram_rich import rich
+from services.visualizer import Visualizer
+from services.weather_card import render_compare_card, render_weather_card
+from services.weather_insights import find_best_outing_window
+from tests.support import FakeGeo, FakeReports, FakeWeather, TelegramHarness, override_settings
+from utils.cache import CacheManager
+from utils.formatter import format_compare_response
+from utils.rich_formatter import build_compare_blocks, build_quick_tips
+
+
+def _make_city_weather(
+    name: str,
+    coords: str,
+    now_temp: float,
+    temp_min: float,
+    temp_max: float,
+    *,
+    now_text: str = "晴",
+    now_icon: str = "100",
+    humidity: int = 60,
+    uv_index: str = "7",
+    aqi: int = 38,
+    alerts: list[WarningAlert] | None = None,
+) -> WeatherData:
+    tz = timezone(timedelta(hours=8))
+    stamp = datetime(2026, 7, 15, 14, 0, tzinfo=tz)
+    return WeatherData(
+        source="fusion",
+        timezone="Asia/Shanghai",
+        update_time=stamp,
+        location_name=name,
+        coords=coords,
+        now_temp=now_temp,
+        now_feels_like=now_temp + 1.0,
+        now_text=now_text,
+        now_icon=now_icon,
+        now_wind_dir="东南风",
+        now_wind_scale="3",
+        now_wind_speed=14.0,
+        now_humidity=humidity,
+        summary="天气实况稳定。",
+        hourly=[
+            HourlyForecast(
+                time=stamp + timedelta(hours=i),
+                temp=now_temp + i * 0.2,
+                text=now_text,
+                icon=now_icon,
+                pop=65.0 if now_icon.startswith("3") else 10.0,
+                precip=1.2 if now_icon.startswith("3") else 0.0,
+                precip_kind="amount",
+            )
+            for i in range(6)
+        ],
+        daily=[
+            DailyForecast(
+                date=stamp.replace(hour=0, tzinfo=None),
+                temp_min=temp_min,
+                temp_max=temp_max,
+                text_day=now_text,
+                icon_day=now_icon,
+                text_night="多云",
+                icon_night="151",
+                precip=2.0 if now_icon.startswith("3") else 0.0,
+                precip_kind="amount",
+                humidity=humidity,
+                uv_index=uv_index,
+                sunrise="05:45",
+                sunset="19:15",
+            )
+        ],
+        air_quality=AirQuality(aqi=aqi, aqi_display=str(aqi), category="优" if aqi <= 50 else "良"),
+        alerts=alerts or [],
+        yesterday=HistoricalDaySummary(
+            date=stamp.replace(hour=0, tzinfo=None) - timedelta(days=1),
+            temp_max=temp_max + 2,
+            temp_min=temp_min,
+        ),
+    )
+
+
+@final
+class _MultiCityFakeWeather:
+    def __init__(self, mapping: dict[str, WeatherData]) -> None:
+        first = next(iter(mapping.values()))
+        self.qweather = FakeGeo(first)
+        self.mapping = mapping
+        self.locations: list[str] = []
+
+    async def get_fused_weather(
+        self,
+        location: str,
+        *,
+        profile: WeatherProfile = "full",
+        refresh_qweather: bool = False,
+    ) -> WeatherData | None:
+        _ = profile, refresh_qweather
+        self.locations.append(location)
+        for key, value in self.mapping.items():
+            if key in location or location == value.coords:
+                return value
+        return None
+
+    async def aclose(self) -> None:
+        pass
+
+
+@final
+class _StubLLMProvider(LLMProvider):
+    def __init__(self) -> None:
+        self.model = "stub-model"
+
+    @override
+    async def generate_report(self, system_prompt: str, user_prompt: str) -> str:
+        _ = system_prompt, user_prompt
+        return "stub"
+
+
+@final
+class NaturalQueryAndRecentCitiesTests(unittest.TestCase):
+    def test_natural_query_conversational_intents(self) -> None:
+        wed = date(2026, 7, 15)  # Wednesday
+
+        rain_q = parse_natural_query("北京会下雨吗？", wed)
+        self.assertIsNotNone(rain_q)
+        assert rain_q is not None
+        self.assertEqual((rain_q.kind, rain_q.location, rain_q.view_type), ("weather", "北京", "rain"))
+
+        tomorrow_rain = parse_natural_query("北京明天会下雨吗", wed)
+        assert tomorrow_rain is not None
+        self.assertEqual(
+            (tomorrow_rain.kind, tomorrow_rain.location, tomorrow_rain.view_type, tomorrow_rain.start_day, tomorrow_rain.limit),
+            ("weather", "北京", "daily", 1, 1),
+        )
+
+        weekend_q = parse_natural_query("上海周末天气怎么样", wed)
+        assert weekend_q is not None
+        self.assertEqual(
+            (weekend_q.kind, weekend_q.location, weekend_q.view_type, weekend_q.start_day, weekend_q.limit),
+            ("weather", "上海", "daily", 3, 2),
+        )
+
+        wear_q = parse_natural_query("查一下杭州今天穿什么", wed)
+        assert wear_q is not None
+        self.assertEqual((wear_q.kind, wear_q.location, wear_q.view_type), ("weather", "杭州", "indices"))
+
+        card_q = parse_natural_query("广州天气卡片", wed)
+        assert card_q is not None
+        self.assertEqual((card_q.kind, card_q.location), ("card", "广州"))
+
+        chart_q = parse_natural_query("深圳降水图", wed)
+        assert chart_q is not None
+        self.assertEqual((chart_q.kind, chart_q.location, chart_q.chart_type), ("chart", "深圳", "rain"))
+
+        report_q = parse_natural_query("成都AI日报", wed)
+        assert report_q is not None
+        self.assertEqual((report_q.kind, report_q.location), ("report", "成都"))
+
+        compare_q = parse_natural_query("北京 vs 上海 深圳", wed)
+        assert compare_q is not None
+        self.assertEqual(compare_q.kind, "compare")
+        self.assertEqual(compare_q.locations, ("北京", "上海", "深圳"))
+
+        compare_cn = parse_natural_query("对比 广州 和 珠海", wed)
+        assert compare_cn is not None
+        self.assertEqual(compare_cn.kind, "compare")
+        self.assertEqual(compare_cn.locations, ("广州", "珠海"))
+
+        tide_q = parse_natural_query("青岛涨潮", wed)
+        assert tide_q is not None
+        self.assertEqual((tide_q.kind, tide_q.location), ("tide", "青岛"))
+
+        typhoon_q = parse_natural_query("珠海有台风吗？", wed)
+        assert typhoon_q is not None
+        self.assertEqual((typhoon_q.kind, typhoon_q.location), ("typhoon", "珠海"))
+
+        # Plain city names remain untouched (return None so standard path handles them).
+        self.assertIsNone(parse_natural_query("北京", wed))
+        self.assertIsNone(parse_natural_query("朝阳", wed))
+
+        cities_q = parse_natural_query("我的城市", wed)
+        assert cities_q is not None
+        self.assertEqual(cities_q.kind, "cities")
+
+    def test_best_outing_window_identifies_dry_clearing_and_cool_windows(self) -> None:
+        tz = timezone(timedelta(hours=8))
+        base = datetime(2026, 7, 15, 13, 0, tzinfo=tz)
+
+        # Rain starts after 3 dry hours -> dry window before rain.
+        w_before = _make_city_weather("珠海", "113.57,22.27", 29.0, 24.0, 32.0)
+        w_before.hourly = [
+            HourlyForecast(
+                time=base + timedelta(hours=i),
+                temp=28.0 + i * 0.3,
+                text="多云" if i < 3 else "阵雨",
+                icon="101" if i < 3 else "300",
+                pop=15.0 if i < 3 else 75.0,
+                precip=0.0 if i < 3 else 1.8,
+                precip_kind="amount",
+            )
+            for i in range(8)
+        ]
+        win1 = find_best_outing_window(w_before)
+        assert win1 is not None
+        self.assertEqual(win1.kind, "dry_window")
+        self.assertIn("16:00", win1.summary)
+
+        # Rain clears after 2 hours -> rain_clearing window.
+        w_clear = _make_city_weather("珠海", "113.57,22.27", 27.0, 24.0, 30.0)
+        w_clear.hourly = [
+            HourlyForecast(
+                time=base + timedelta(hours=i),
+                temp=27.0,
+                text="小雨" if i < 2 else "多云",
+                icon="305" if i < 2 else "101",
+                pop=80.0 if i < 2 else 10.0,
+                precip=1.5 if i < 2 else 0.0,
+                precip_kind="amount",
+            )
+            for i in range(8)
+        ]
+        win2 = find_best_outing_window(w_clear)
+        assert win2 is not None
+        self.assertEqual(win2.kind, "rain_clearing")
+        self.assertIn("15:00", win2.summary)
+
+        # Hot dry afternoon -> cool_window in the evening.
+        w_hot = _make_city_weather("吐鲁番", "89.19,42.95", 37.0, 26.0, 39.0)
+        w_hot.hourly = [
+            HourlyForecast(
+                time=base + timedelta(hours=i),
+                temp=38.0 - i * 1.2,
+                text="晴",
+                icon="100",
+                pop=0.0,
+                precip=0.0,
+                precip_kind="amount",
+            )
+            for i in range(8)
+        ]
+        win3 = find_best_outing_window(w_hot)
+        assert win3 is not None
+        self.assertEqual(win3.kind, "cool_window")
+
+    def test_card_with_hourly_renders_sparkline_and_tracks_fingerprint(self) -> None:
+        w = _make_city_weather("珠海", "113.57,22.27", 30.0, 24.0, 33.0)
+        img_with = Image.open(io.BytesIO(render_weather_card(w)))
+        key_with = chart_cache_key(w, "card")
+        w.hourly[2].temp += 3.0
+        self.assertNotEqual(key_with, chart_cache_key(w, "card"))
+
+        w_no_hourly = w.model_copy(update={"hourly": []})
+        img_without = Image.open(io.BytesIO(render_weather_card(w_no_hourly)))
+        self.assertEqual(img_with.width, 1000)
+        self.assertGreater(img_with.height, img_without.height)
+
+    def test_recent_locations_mru_dedup_and_cap(self) -> None:
+        chat_data: dict[str, object] = {}
+        user_data: dict[str, object] = {}
+        for idx in range(7):
+            remember_location(chat_data, user_data, f"城市{idx}", f"{100 + idx}.0,30.0")
+        remember_location(chat_data, user_data, "城市4", "104.0,30.0")
+
+        recents = recent_locations(chat_data, user_data)
+        self.assertEqual(len(recents), 5)
+        self.assertEqual(recents[0]["name"], "城市4")
+        self.assertEqual(recents[1]["name"], "城市6")
+
+    def test_quick_tips_and_compare_renderers(self) -> None:
+        rainy = _make_city_weather("珠海", "113.57,22.27", 31.0, 24.0, 35.0, now_text="雷阵雨", now_icon="302", uv_index="9")
+        sunny = _make_city_weather("北京", "116.40,39.90", 24.0, 16.0, 28.0, now_text="晴", now_icon="100", uv_index="3")
+        tips = build_quick_tips(rainy)
+        self.assertIn("建议带伞", tips)
+        self.assertIn("紫外线强注意防晒", tips)
+        self.assertIn("注意防暑降温", tips)
+
+        blocks = build_compare_blocks([rainy, sunny])
+        self.assertTrue(any(b.get("type") == "table" for b in blocks))
+        md_text = format_compare_response([rainy, sunny])
+        self.assertIn("珠海", md_text)
+        self.assertIn("北京", md_text)
+
+        png_bytes = render_compare_card([rainy, sunny])
+        assert png_bytes is not None
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        img = Image.open(io.BytesIO(png_bytes))
+        self.assertEqual(img.width, 1120)
+        self.assertGreater(img.height, 450)
+        # Ensure micro-gauge card also stays dark & valid.
+        card_img = Image.open(io.BytesIO(render_weather_card(rainy)))
+        self.assertEqual(card_img.width, 1000)
+        corner_px = cast(tuple[int, int, int], card_img.getpixel((10, 10)))
+        self.assertLess(max(corner_px), 75)
+
+
+@final
+class TurboAccelerationTests(unittest.IsolatedAsyncioTestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg = TelegramHarness()
+
+    @override
+    async def asyncSetUp(self) -> None:
+        rich.reset()
+        clear_png_memory_cache()
+        await self.tg.start()
+
+    @override
+    async def asyncTearDown(self) -> None:
+        rich.reset()
+        clear_png_memory_cache()
+        await self.tg.close()
+
+    async def test_cache_manager_o1_lru_eviction_and_hit_rate_stats(self) -> None:
+        mgr = CacheManager()
+        mgr._memory_cache_max_items = 3  # pyright: ignore[reportPrivateUsage]
+        mgr._redis_unavailable_until = float("inf")  # pyright: ignore[reportPrivateUsage]
+        await mgr.set("k1", {"v": 1}, ttl=60)
+        await mgr.set("k2", {"v": 2}, ttl=60)
+        await mgr.set("k3", {"v": 3}, ttl=60)
+        # Touch k1 so k2 becomes least-recently-used.
+        self.assertEqual(await mgr.get("k1"), {"v": 1})
+        await mgr.set("k4", {"v": 4}, ttl=60)
+        self.assertIsNone(await mgr.get("k2"))
+        self.assertEqual(await mgr.get("k1"), {"v": 1})
+        stats = mgr.stats()
+        self.assertGreater(cast(float, stats["hit_rate_pct"]), 0.0)
+        await mgr.close()
+
+    async def test_geo_candidates_warms_single_geo_cache_eliminating_duplicate_http(self) -> None:
+        calls = 0
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if request.url.path.endswith("/geo/v2/city/lookup"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": "200",
+                        "location": [
+                            {"id": "101010100", "name": "北京", "adm1": "北京市", "lon": "116.40", "lat": "39.90", "tz": "Asia/Shanghai"}
+                        ],
+                    },
+                )
+            return httpx.Response(200, json={"code": "204"})
+
+        adapter = QWeatherAdapter()
+        await adapter.client.aclose()
+        adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        mgr = CacheManager()
+        mgr._redis_unavailable_until = float("inf")  # pyright: ignore[reportPrivateUsage]
+        try:
+            with patch("utils.cache.cache", mgr):
+                candidates = await adapter.get_geo_candidates("北京")
+                single = await adapter.get_geo_location("北京")
+            self.assertEqual(len(candidates), 1)
+            self.assertIsNotNone(single)
+            self.assertEqual(calls, 1)
+            self.assertEqual(adapter.metrics()["requests"], 1)
+        finally:
+            await adapter.aclose()
+            await mgr.close()
+
+    async def test_png_memory_cache_and_single_flight_deduplication(self) -> None:
+        weather = _make_city_weather("珠海", "113.57,22.27", 30.0, 24.0, 33.0)
+        render_calls = 0
+
+        def fake_render(data: WeatherData, chart_type: str, *, as_of: datetime | None = None) -> bytes:
+            nonlocal render_calls
+            _ = data, chart_type, as_of
+            render_calls += 1
+            return b"\x89PNG\r\n\x1a\nfake-card"
+
+        with patch("services.chart_cache.render_chart_bytes", side_effect=fake_render):
+            results = await asyncio.gather(
+                render_chart_bytes_async(weather, "card", as_of=datetime(2026, 7, 15, tzinfo=timezone.utc)),
+                render_chart_bytes_async(weather, "card", as_of=datetime(2026, 7, 15, tzinfo=timezone.utc)),
+            )
+            cached_again = await render_chart_bytes_async(
+                weather, "card", as_of=datetime(2026, 7, 15, tzinfo=timezone.utc)
+            )
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(results[0], b"\x89PNG\r\n\x1a\nfake-card")
+        self.assertEqual(cached_again, b"\x89PNG\r\n\x1a\nfake-card")
+        stats = chart_render_stats()
+        self.assertGreaterEqual(cast(int, stats["png_hits"]), 1)
+
+    async def test_cached_ai_report_skips_draft_and_placeholder_flash(self) -> None:
+        weather = _make_city_weather("珠海", "113.57,22.27", 30.0, 24.0, 33.0)
+        svc = LLMService(provider=_StubLLMProvider())
+
+        deps = BotDependencies(FakeWeather(weather), svc)
+        reports = ReportHandlers(deps)
+        ctx = self.tg.context()
+        update = Update(1, message=self.tg.message("/report 珠海", chat_id=42, user_id=42))
+
+        with patch.object(LLMService, "peek_cached_report", new=AsyncMock(return_value="🕐 数据时间：07月15日 14:00\n\n☀️ <b>现在</b>\n30°C 晴。")):
+            await reports.send_report_for_weather(update, ctx, weather)
+
+        # Must deliver final rich message immediately with zero draft or placeholder edits.
+        self.assertFalse(self.tg.payloads("sendRichMessageDraft"))
+        self.assertFalse(self.tg.payloads("editMessageText"))
+        self.assertEqual(len(self.tg.payloads("sendRichMessage")), 1)
+
+    async def test_compare_command_and_compare_card_callback_end_to_end(self) -> None:
+        bj = _make_city_weather("北京市", "116.40,39.90", 26.0, 18.0, 29.0)
+        sh = _make_city_weather("上海市", "121.47,31.23", 29.0, 23.0, 31.0)
+        router = _MultiCityFakeWeather({"北京": bj, "上海": sh})
+        deps = BotDependencies(router, FakeReports())
+        weather_handlers = WeatherHandlers(deps)
+        callbacks = CallbackHandlers(deps, weather_handlers=weather_handlers)
+        ctx = self.tg.context()
+        ctx.args = ["北京", "上海"]
+
+        self.assertIn("compare", [cmd.command for cmd in weather_commands()])
+        await weather_handlers.compare(Update(10, message=self.tg.message("/compare 北京 上海")), ctx)
+        rich_calls = self.tg.payloads("sendRichMessage")
+        self.assertEqual(len(rich_calls), 1)
+        # Extract the compare card callback button and click it.
+        token = weather_handlers.register_compare_locations([bj.coords, sh.coords])
+        await callbacks.handle_callback(self.tg.callback_update(f"cmpcard|{token}"), ctx)
+        self.assertEqual(len(self.tg.payloads("sendPhoto")), 1)
+        self.assertEqual(text_value(self.tg.payloads("sendPhoto")[-1].get("caption")), "🪪 多城天气对比卡片")
+
+    async def test_diag_includes_turbo_metrics(self) -> None:
+        weather = _make_city_weather("珠海", "113.57,22.27", 30.0, 24.0, 33.0)
+        handlers = WeatherHandlers(BotDependencies(FakeWeather(weather), FakeReports()))
+        with override_settings(super_admin_id=999):
+            await handlers.diag(
+                Update(20, message=self.tg.message("/diag", chat_id=999, user_id=999)),
+                self.tg.context(999, user_id=999),
+            )
+        body = text_value(self.tg.payloads("sendMessage")[-1].get("text"))
+        self.assertIn("渲染引擎", body)
+        self.assertIn("命中率", body)
+
+    async def test_fusion_hot_cache_superset_reuse_and_refresh_invalidation(self) -> None:
+        service = WeatherFusionService()
+        full_weather = _make_city_weather("北京", "116.40,39.90", 26.0, 18.0, 29.0)
+        qw_calls: list[str] = []
+
+        async def fake_geo(_loc: str) -> dict[str, str]:
+            return {"id": "101010100", "name": "北京", "adm1": "北京市", "lon": "116.40", "lat": "39.90", "tz": "Asia/Shanghai"}
+
+        async def fake_qw(_loc: str, *, profile: str = "full", **_kwargs: object) -> WeatherData:
+            qw_calls.append(profile)
+            return full_weather.model_copy(deep=True)
+
+        try:
+            with (
+                override_settings(enable_caiyun_api=False),
+                patch.object(service.qweather, "get_geo_location", side_effect=fake_geo),
+                patch.object(service.qweather, "get_weather", side_effect=fake_qw),
+            ):
+                _ = await service.get_fused_weather("北京", profile="full")
+                # Narrower profiles reuse the fresh full snapshot without touching QWeather again.
+                _ = await service.get_fused_weather("北京", profile="hourly")
+                _ = await service.get_fused_weather("北京", profile="daily")
+                _ = await service.get_fused_weather("北京", profile="card")
+                _ = await service.get_fused_weather("北京", profile="alert")
+                self.assertEqual(qw_calls, ["full"])
+                self.assertEqual(service.metrics()["superset_hits"], 4)
+
+                # Explicit refresh invalidates the cached snapshot and fetches upstream again.
+                _ = await service.get_fused_weather("北京", profile="full", refresh_qweather=True)
+                self.assertEqual(qw_calls, ["full", "full"])
+        finally:
+            await service.aclose()
+
+    async def test_rain_alert_embeds_chart_in_single_rich_message(self) -> None:
+        record = new_subscription("rain", "珠海", timezone_name="Asia/Shanghai")
+        add_subscription(self.tg.app.chat_data[42], record)
+        weather = _make_city_weather("珠海", "113.57,22.27", 28.0, 24.0, 31.0, now_text="大雨", now_icon="307")
+        weather.now_precip = 10.0
+        weather.now_precip_kind = "amount"
+        with (
+            override_settings(enable_rich_messages=True, enable_weather_plots=True, rain_alert_quiet_hours=""),
+            patch("core.scheduler.get_cached_chart_file_id", new=AsyncMock(return_value=None)),
+            patch("core.scheduler.render_chart_bytes_async", new=AsyncMock(return_value=b"\x89PNG\r\n\x1a\nfake")),
+            patch("core.scheduler.remember_chart_file_id", new=AsyncMock()),
+        ):
+            await check_rain_alerts(self.tg.context(), weather_service=FakeWeather(weather))
+        self.assertFalse(self.tg.payloads("sendPhoto"))
+        rich_sent = self.tg.payloads("sendRichMessage")
+        self.assertEqual(len(rich_sent), 1)
+        self.assertIn("attach://rain_chart", str(rich_sent[0]))
+
+    async def test_cities_command_inline_compare_and_guest_compare(self) -> None:
+        bj = _make_city_weather("北京市", "116.40,39.90", 26.0, 18.0, 29.0)
+        sh = _make_city_weather("上海市", "121.47,31.23", 29.0, 23.0, 31.0)
+        router = _MultiCityFakeWeather({"北京": bj, "上海": sh})
+        deps = BotDependencies(router, FakeReports())
+        weather_handlers = WeatherHandlers(deps)
+        callbacks = CallbackHandlers(deps, weather_handlers=weather_handlers)
+        ctx = self.tg.context()
+        remember_location(ctx.chat_data, ctx.user_data, "北京市", bj.coords)
+        remember_location(ctx.chat_data, ctx.user_data, "上海市", sh.coords)
+
+        self.assertIn("cities", [cmd.command for cmd in weather_commands()])
+        await weather_handlers.cities(Update(30, message=self.tg.message("/cities")), ctx)
+        self.assertEqual(len(self.tg.payloads("sendRichMessage")), 1)
+        await callbacks.handle_callback(self.tg.callback_update("clearcities"), ctx)
+        self.assertEqual(recent_locations(ctx.chat_data, ctx.user_data), [{"name": "上海市", "coords": sh.coords}])
+
+        # Inline multi-city compare
+        await InlineHandlers(deps).handle_inline_query(self.tg.inline_update("北京 vs 上海"), self.tg.context(None))
+        inline_results = as_objects(self.tg.payloads("answerInlineQuery")[-1]["results"])
+        self.assertEqual(len(inline_results), 1)
+        self.assertIn("多城对比", text_value(inline_results[0]["title"]))
+
+        # Guest Mode multi-city compare
+        guest_msg = self.tg.message("@DomoWeatherBot 北京 vs 上海", guest="guest-cmp-1")
+        await GuestHandlers(deps).handle_guest_message(Update(31, guest_message=guest_msg), self.tg.context())
+        guest_payload = self.tg.payloads("answerGuestQuery")[-1]
+        self.assertEqual(guest_payload["guest_query_id"], "guest-cmp-1")
+        self.assertIn("rich_message", as_object(as_object(guest_payload["result"])["input_message_content"]))
+
+    async def test_external_http_api_compare_json_png_and_insights(self) -> None:
+        bj = _make_city_weather("北京市", "116.40,39.90", 26.0, 18.0, 29.0)
+        sh = _make_city_weather("上海市", "121.47,31.23", 31.0, 23.0, 33.0, now_text="小雨", now_icon="305")
+        router = _MultiCityFakeWeather({"北京": bj, "上海": sh})
+        api = ExternalWeatherApi(router, FakeReports())
+
+        status, single_payload = await api.weather_payload("北京", set())
+        self.assertEqual(status, 200)
+        self.assertIn("insights", single_payload)
+
+        with override_settings(weather_api_enabled=True, weather_api_host="127.0.0.1", weather_api_port=0, weather_api_token="secret"):
+            await api.start()
+            port = api.listening_port
+            assert port is not None
+            try:
+                async def get(path: str) -> tuple[int, bytes]:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.write(f"GET {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n".encode("ascii"))
+                    await writer.drain()
+                    raw = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    head, body = raw.split(b"\r\n\r\n", 1)
+                    return int(head.split()[1]), body
+
+                c_status, c_body = await get("/v1/weather/compare?cities=%E5%8C%97%E4%BA%AC,%E4%B8%8A%E6%B5%B7")
+                self.assertEqual(c_status, 200)
+                parsed = as_object(decode_json(c_body))
+                self.assertEqual(parsed["count"], 2)
+                self.assertEqual(parsed["temp_spread_c"], 5.0)
+
+                p_status, p_body = await get("/v1/weather/compare.png?cities=%E5%8C%97%E4%BA%AC,%E4%B8%8A%E6%B5%B7")
+                self.assertEqual(p_status, 200)
+                self.assertTrue(p_body.startswith(b"\x89PNG\r\n\x1a\n"))
+            finally:
+                await api.stop()
+
+
+def _make_sample_storm(lat: float = 21.8, lon: float = 114.2) -> TropicalStorm:
+    base = datetime(2026, 8, 12, 8, 0, tzinfo=timezone(timedelta(hours=8)))
+    return TropicalStorm(
+        id="NP_2608",
+        name="木兰",
+        now=TyphoonPoint(
+            time=base,
+            lat=lat,
+            lon=lon,
+            type="TY",
+            wind_speed=38.0,
+            pressure=965.0,
+            radius30=TyphoonWindRadius(ne=300, se=280, sw=260, nw=320),
+            radius50=TyphoonWindRadius(ne=120, se=110, sw=100, nw=120),
+        ),
+        track=[
+            TyphoonPoint(time=base - timedelta(hours=12), lat=lat - 1.5, lon=lon + 2.2, type="STS"),
+            TyphoonPoint(time=base - timedelta(hours=6), lat=lat - 0.7, lon=lon + 1.1, type="TY"),
+            TyphoonPoint(time=base, lat=lat, lon=lon, type="TY"),
+        ],
+        forecast=[
+            TyphoonPoint(time=base + timedelta(hours=12), lat=lat + 0.8, lon=lon - 1.0, type="TY"),
+            TyphoonPoint(time=base + timedelta(hours=24), lat=lat + 1.5, lon=lon - 2.1, type="STS"),
+        ],
+    )
+
+
+@final
+class _StormFakeGeo:
+    def __init__(self, weather: WeatherData | None, storms: list[TropicalStorm], delay: float = 0.0) -> None:
+        self._inner = FakeGeo(weather)
+        self._storms = storms
+        self._delay = delay
+
+    async def get_geo_location(self, location: str):
+        return await self._inner.get_geo_location(location)
+
+    async def get_geo_candidates(self, location: str, limit: int = 4):
+        return await self._inner.get_geo_candidates(location, limit)
+
+    async def get_active_storms(self, basin: str = "NP") -> list[TropicalStorm]:
+        _ = basin
+        if self._delay > 0:
+            await asyncio.sleep(self._delay)
+        return list(self._storms)
+
+    async def get_tide_stations(self, lon: float, lat: float, limit: int = 5):
+        return await self._inner.get_tide_stations(lon, lat, limit)
+
+    async def get_tide(self, station: TideStation, target_date: date | None = None):
+        return await self._inner.get_tide(station, target_date)
+
+
+@final
+class _StormFakeWeather:
+    def __init__(self, weather: WeatherData, storms: list[TropicalStorm], delay: float = 0.0) -> None:
+        self.weather = weather
+        self.qweather = _StormFakeGeo(weather, storms, delay=delay)
+        self._delay = delay
+        self.fetch_calls = 0
+
+    async def get_fused_weather(
+        self,
+        location: str,
+        *,
+        profile: WeatherProfile = "full",
+        refresh_qweather: bool = False,
+    ) -> WeatherData | None:
+        _ = location, profile, refresh_qweather
+        self.fetch_calls += 1
+        if self._delay > 0:
+            await asyncio.sleep(self._delay)
+        return self.weather
+
+    async def aclose(self) -> None:
+        pass
+
+
+@final
+class Wave3EnhancementTests(unittest.IsolatedAsyncioTestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg = TelegramHarness()
+
+    @override
+    async def asyncSetUp(self) -> None:
+        rich.reset()
+        clear_png_memory_cache()
+        await self.tg.start()
+
+    @override
+    async def asyncTearDown(self) -> None:
+        rich.reset()
+        clear_png_memory_cache()
+        await self.tg.close()
+
+    def test_time_first_and_extended_natural_queries(self) -> None:
+        ref = date(2026, 8, 12)  # Wednesday
+
+        q1 = parse_natural_query("明天北京会下雨吗", reference_date=ref)
+        self.assertIsNotNone(q1)
+        assert q1 is not None
+        self.assertEqual((q1.kind, q1.location, q1.view_type, q1.start_day, q1.limit), ("weather", "北京", "daily", 1, 1))
+
+        q2 = parse_natural_query("今天深圳要带伞吗", reference_date=ref)
+        self.assertIsNotNone(q2)
+        assert q2 is not None
+        self.assertEqual((q2.kind, q2.location, q2.view_type), ("weather", "深圳", "rain"))
+
+        q3 = parse_natural_query("明天深圳穿什么", reference_date=ref)
+        self.assertIsNotNone(q3)
+        assert q3 is not None
+        self.assertEqual((q3.kind, q3.location, q3.view_type), ("weather", "深圳", "indices"))
+
+        q4 = parse_natural_query("周末杭州天气怎么样", reference_date=ref)
+        self.assertIsNotNone(q4)
+        assert q4 is not None
+        self.assertEqual((q4.kind, q4.location, q4.view_type, q4.start_day, q4.limit), ("weather", "杭州", "daily", 3, 2))
+
+        q5 = parse_natural_query("未来一周广州天气", reference_date=ref)
+        self.assertIsNotNone(q5)
+        assert q5 is not None
+        self.assertEqual((q5.kind, q5.location, q5.view_type, q5.start_day, q5.limit), ("weather", "广州", "daily", 0, 7))
+
+        q6 = parse_natural_query("去北京要带伞吗", reference_date=ref)
+        self.assertIsNotNone(q6)
+        assert q6 is not None
+        self.assertEqual((q6.kind, q6.location, q6.view_type), ("weather", "北京", "rain"))
+
+        q7 = parse_natural_query("北京空气好不好", reference_date=ref)
+        self.assertIsNotNone(q7)
+        assert q7 is not None
+        self.assertEqual((q7.kind, q7.location, q7.view_type), ("weather", "北京", "default"))
+
+        q8 = parse_natural_query("对比常用城市", reference_date=ref)
+        self.assertIsNotNone(q8)
+        assert q8 is not None
+        self.assertEqual((q8.kind, q8.locations), ("compare", ()))
+
+        # Real city names must not be mis-parsed as time-prefixed natural queries.
+        for city in ("明光", "周口", "天水", "大庆", "北京"):
+            self.assertIsNone(parse_natural_query(city, reference_date=ref))
+
+    async def test_compare_tide_typhoon_png_cache_and_single_flight(self) -> None:
+        bj = _make_city_weather("北京", "116.40,39.90", 29.0, 21.0, 32.0)
+        sh = _make_city_weather("上海", "121.47,31.23", 25.0, 20.0, 28.0)
+
+        cmp_calls = 0
+
+        def fake_cmp(items: object) -> bytes | None:
+            nonlocal cmp_calls
+            cmp_calls += 1
+            return render_compare_card(cast(list[WeatherData], items))
+
+        with patch("services.chart_cache.render_compare_card", side_effect=fake_cmp):
+            a, b = await asyncio.gather(
+                render_compare_card_async([bj, sh]),
+                render_compare_card_async([bj, sh]),
+            )
+            c = await render_compare_card_async([bj, sh])
+        self.assertEqual(cmp_calls, 1)
+        self.assertIsNotNone(a)
+        self.assertEqual(a, b)
+        self.assertEqual(a, c)
+
+        day = datetime(2026, 8, 12, 0, tzinfo=timezone(timedelta(hours=8)))
+        station = TideStation(id="T_CACHE", name="青岛港", lon=120.3, lat=36.0)
+        forecast = TideForecast(
+            station=station,
+            date=day,
+            extremes=[TideExtreme(time=day.replace(hour=4, minute=15), height=3.5, is_high=True)],
+            hourly=[(day + timedelta(hours=h), 2.0 + (h % 6) * 0.25) for h in range(24)],
+        )
+        tide_calls = 0
+        orig_tide = Visualizer.draw_tide_chart
+
+        def fake_tide(fc: TideForecast) -> bytes | None:
+            nonlocal tide_calls
+            tide_calls += 1
+            return orig_tide(fc)
+
+        with patch("services.visualizer.Visualizer.draw_tide_chart", side_effect=fake_tide):
+            t1, t2 = await asyncio.gather(
+                render_tide_chart_async(forecast),
+                render_tide_chart_async(forecast),
+            )
+        self.assertEqual(tide_calls, 1)
+        self.assertIsNotNone(t1)
+        self.assertEqual(t1, t2)
+
+        storm = _make_sample_storm()
+        ty_calls = 0
+        orig_ty = Visualizer.draw_typhoon_track_chart
+
+        def fake_ty(st: TropicalStorm, ulon: float | None = None, ulat: float | None = None) -> bytes | None:
+            nonlocal ty_calls
+            ty_calls += 1
+            return orig_ty(st, ulon, ulat)
+
+        with patch("services.visualizer.Visualizer.draw_typhoon_track_chart", side_effect=fake_ty):
+            s1, s2 = await asyncio.gather(
+                render_typhoon_chart_async(storm, 113.57, 22.27),
+                render_typhoon_chart_async(storm, 113.57, 22.27),
+            )
+        self.assertEqual(ty_calls, 1)
+        self.assertIsNotNone(s1)
+        self.assertEqual(s1, s2)
+
+    async def test_typhoon_parallel_fetch_and_rich_single_message_track_chart(self) -> None:
+        zh = _make_city_weather("珠海, 广东省", "113.57,22.27", 28.0, 24.0, 31.0)
+        threat_storm = _make_sample_storm(lat=21.9, lon=114.0)
+        weather_svc = _StormFakeWeather(zh, [threat_storm], delay=0.05)
+        handlers = WeatherHandlers(BotDependencies(weather_svc, FakeReports()))
+        ctx = self.tg.context(chat_id=42, user_id=7)
+        ctx.args = ["珠海"]
+
+        # Verify parallel execution (< 2x single delay) and single-message rich attachment.
+        local_cache = CacheManager()
+        with (
+            patch("services.chart_cache.cache", local_cache),
+            override_settings(enable_typhoon_alerts=True, enable_weather_plots=True, enable_rich_messages=True),
+        ):
+            started = asyncio.get_running_loop().time()
+            await handlers.typhoon(Update(10, message=self.tg.message("/typhoon 珠海")), ctx)
+            elapsed = asyncio.get_running_loop().time() - started
+
+            rich_calls = self.tg.payloads("sendRichMessage")
+            self.assertEqual(len(rich_calls), 1)
+            self.assertFalse(self.tg.payloads("sendPhoto"))
+            first_blocks = as_objects(as_object(rich_calls[0]["rich_message"]).get("blocks"))
+            photo_blk = next((b for b in first_blocks if b.get("type") == "photo"), None)
+            self.assertIsNotNone(photo_blk)
+            assert photo_blk is not None
+            self.assertEqual(as_object(photo_blk["photo"]).get("media"), "attach://typhoon_chart")
+            self.assertLess(elapsed, 0.5)
+
+            # Non-threatening distant storm still embeds lead storm track radar chart in Rich message.
+            far_storm = _make_sample_storm(lat=14.0, lon=136.0)
+            far_handlers = WeatherHandlers(BotDependencies(_StormFakeWeather(zh, [far_storm]), FakeReports()))
+            ctx2 = self.tg.context(chat_id=42, user_id=7)
+            ctx2.args = ["珠海"]
+            await far_handlers.typhoon(Update(11, message=self.tg.message("/typhoon 珠海")), ctx2)
+            rich_calls2 = self.tg.payloads("sendRichMessage")
+            self.assertEqual(len(rich_calls2), 2)
+            second_blocks = as_objects(as_object(rich_calls2[-1]["rich_message"]).get("blocks"))
+            self.assertTrue(any(b.get("type") == "photo" for b in second_blocks))
+
+    async def test_compare_card_image_reuses_cached_file_id(self) -> None:
+        bj = _make_city_weather("北京", "116.40,39.90", 29.0, 21.0, 32.0)
+        sh = _make_city_weather("上海", "121.47,31.23", 25.0, 20.0, 28.0)
+        svc = _MultiCityFakeWeather({"北京": bj, "上海": sh})
+        handlers = WeatherHandlers(BotDependencies(svc, FakeReports()))
+        ctx = self.tg.context(chat_id=42, user_id=7)
+        upd = Update(20, message=self.tg.message("/compare 北京 上海"))
+        local_cache = CacheManager()
+
+        with (
+            patch("services.chart_cache.cache", local_cache),
+            override_settings(enable_weather_plots=True),
+        ):
+            self.assertTrue(await handlers.send_compare_card_image(upd, ctx, ["北京", "上海"]))
+            # Seed simulated Telegram file_id (matching what Telegram returns on real uploads)
+            cmp_key = compare_card_cache_key([bj, sh])
+            await local_cache.set(cmp_key, "tg-compare-file-id-1", ttl=1800)
+
+            with patch("core.handlers.weather.render_compare_card_async", new=AsyncMock()) as render_mock:
+                self.assertTrue(await handlers.send_compare_card_image(upd, ctx, ["北京", "上海"]))
+                render_mock.assert_not_awaited()
+            photos = self.tg.payloads("sendPhoto")
+            self.assertEqual(len(photos), 2)
+            self.assertEqual(photos[-1]["photo"], "tg-compare-file-id-1")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

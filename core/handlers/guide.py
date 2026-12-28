@@ -23,14 +23,14 @@ _PAGES = {
     "query": (
         "🔍 查天气",
         "<b>🔍 查天气</b>\n\n"
-        + "• 私聊里<b>直接发城市名</b>即可：<code>北京</code>\n"
-        + "• 带天数/时段也行（不用空格）：<code>北京明天</code>、<code>上海降水</code>\n"
+        + "• 私聊里<b>直接发城市名或自然口语</b>即可：<code>北京</code>、<code>北京明天会下雨吗</code>、<code>上海周末</code>\n"
+        + "• 一句话直达功能：<code>广州天气卡片</code>、<code>北京温度图</code>、<code>上海日报</code>、<code>北京 vs 上海</code>\n"
         + "• 📍 发送位置消息 → 查你所在地的天气\n"
-        + "• 群里用命令：<code>/tq 北京</code>\n\n"
+        + "• 群里用命令：<code>/tq 北京</code>、<code>/compare 北京 上海</code>\n\n"
         + "查询结果卡片上的按钮：\n"
-        + "🔄 刷新 · 视图切换（24小时/15天/指数）\n"
+        + "🔄 刷新 · 视图切换（24小时/7天/指数）\n"
         + "🌡️/🌧️/📆 图表 · 🪪 天气卡片 · 🤖 AI日报 · 📤 分享给朋友\n\n"
-        + "其他查询：<code>/card</code> 卡片 · <code>/typhoon</code> 台风 · <code>/tide</code> 潮汐 · <code>/chart</code> 图表",
+        + "其他查询：<code>/card</code> 卡片 · <code>/compare</code> 城市对比 · <code>/cities</code> 常用城市 · <code>/typhoon</code> 台风 · <code>/tide</code> 潮汐 · <code>/chart</code> 图表",
     ),
     "push": (
         "🔔 订阅推送",
@@ -49,6 +49,8 @@ _PAGES = {
     "more": (
         "⚙️ 更多",
         "<b>⚙️ 更多功能</b>\n\n"
+        + "• <b>⚔️ 多城横评</b>：<code>/compare 北京 上海 深圳</code> 或私聊直接发 <code>北京 vs 上海</code>，"
+        + "一键对比温度/降水/AQI 并生成同温标毛玻璃长图\n"
         + "• <b>🤖 AI 日报</b>：点卡片按钮或 <code>/report</code>，"
         + "AI 结合实时数据、生活指数和昨天的实测写一份穿衣/出行建议\n"
         + "• <b>📤 任意聊天分享</b>：在任何输入框里 @ 本 bot + 城市名，"

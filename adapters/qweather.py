@@ -3,6 +3,7 @@ from domain.payloads import ObjectMap, is_object, as_object, as_objects, as_list
 from typing import final
 import asyncio
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Literal, TypedDict
 from collections.abc import Coroutine, Mapping
@@ -52,7 +53,7 @@ class StormMeta(TypedDict):
     is_active: bool
 
 
-WeatherProfile = Literal["full", "card", "hourly", "daily", "rain", "indices"]
+WeatherProfile = Literal["full", "card", "hourly", "daily", "rain", "indices", "alert"]
 
 def profile_for_view(view: str) -> WeatherProfile:
     profiles: dict[str, WeatherProfile] = {"hourly": "hourly", "daily": "daily", "rain": "rain", "indices": "indices"}
@@ -82,11 +83,26 @@ class QWeatherAdapter(WeatherAdapter):
 
         self.api_key = settings.qweather_api_key
         self.base_url = settings.qweather_api_host.rstrip("/")
-        self.client = httpx.AsyncClient(timeout=10.0, http2=True)
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=4.0, read=8.0, pool=4.0),
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0),
+            http2=True,
+        )
+        self._request_count = 0
+        self._success_count = 0
+        self._total_latency_ms = 0.0
         # JWT when credentials are configured, otherwise the long-lived API key.
         self._jwt_signer = build_signer()
         if self._jwt_signer is None:
             logger.info("QWeather auth: API key")
+
+    def metrics(self) -> dict[str, object]:
+        avg_ms = round(self._total_latency_ms / self._request_count, 1) if self._request_count else 0.0
+        return {
+            "requests": self._request_count,
+            "success": self._success_count,
+            "avg_ms": avg_ms,
+        }
 
     def _auth_headers(self) -> dict[str, str]:
         if self._jwt_signer is not None:
@@ -134,6 +150,8 @@ class QWeatherAdapter(WeatherAdapter):
         url = f"{self.base_url}{endpoint}"
 
         max_attempts = 2
+        started_at = time.perf_counter()
+        self._request_count += 1
         for attempt in range(max_attempts):
             try:
                 response = await self.client.get(url, params=request_params, headers=headers)
@@ -141,9 +159,11 @@ class QWeatherAdapter(WeatherAdapter):
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.3)
                     continue
+                self._total_latency_ms += (time.perf_counter() - started_at) * 1000.0
                 logger.error(f"QWeather API Request Failed: {endpoint} - {error}")
                 return None
             except Exception as e:
+                self._total_latency_ms += (time.perf_counter() - started_at) * 1000.0
                 logger.error(f"QWeather API Request Failed: {endpoint} - {e}")
                 return None
 
@@ -151,6 +171,7 @@ class QWeatherAdapter(WeatherAdapter):
                 await asyncio.sleep(0.3)
                 continue
 
+            self._total_latency_ms += (time.perf_counter() - started_at) * 1000.0
             try:
                 data = as_object(decode_json(response.content))
             except ValueError:
@@ -158,6 +179,7 @@ class QWeatherAdapter(WeatherAdapter):
 
             if not response.is_success:
                 if allow_data_unavailable and self._is_data_not_available_error(data):
+                    self._success_count += 1
                     logger.debug(
                         "QWeather optional data unavailable: {} {}",
                         response.status_code,
@@ -183,14 +205,17 @@ class QWeatherAdapter(WeatherAdapter):
             if endpoint.startswith(("/v7/", "/geo/")):
                 code = str(data.get("code") or "")
                 if code == "200":
+                    self._success_count += 1
                     logger.debug(f"QWeather API Success: {endpoint}")
                     return data
                 if allow_data_unavailable and code == "204":
+                    self._success_count += 1
                     logger.debug("QWeather optional v7/geo data unavailable (204): {}", endpoint)
                     return self._unavailable_marker(endpoint)
                 logger.warning(f"QWeather API Error: {endpoint} - {code} - {data}")
                 return None
 
+            self._success_count += 1
             logger.debug(f"QWeather API Success: {endpoint}")
             return data
         return None
@@ -339,15 +364,30 @@ class QWeatherAdapter(WeatherAdapter):
     async def get_geo_candidates(self, location: str, limit: int = 4) -> list[GeoLocation]:
         from utils.cache import cache
 
+        single_key = self._geo_cache_key(location)
+
         async def resolve_candidates() -> list[GeoLocation] | None:
             data = await self._request("/geo/v2/city/lookup", {"location": location})
-            return [geo for raw in as_list(as_object(data).get("location"))[:10]
-                    if (geo := parse_geo_location(raw)) is not None] or None
+            parsed = [
+                geo
+                for raw in as_list(as_object(data).get("location"))[:10]
+                if (geo := parse_geo_location(raw)) is not None
+            ]
+            if parsed:
+                # Warm the single-location cache entry immediately so the
+                # follow-up weather fetch never pays a second GeoAPI round-trip.
+                if await cache.get(single_key) is None:
+                    await cache.set(single_key, parsed[0], ttl=self._GEO_CACHE_TTL)
+                return parsed
+            return None
 
         values = await cache.get_or_set(
-            f"{self._geo_cache_key(location)}:multi", resolve_candidates, ttl=self._GEO_CACHE_TTL,
+            f"{single_key}:multi", resolve_candidates, ttl=self._GEO_CACHE_TTL,
         )
-        return [geo for raw in as_list(values)[:limit] if (geo := parse_geo_location(raw)) is not None]
+        candidates = [geo for raw in as_list(values)[:limit] if (geo := parse_geo_location(raw)) is not None]
+        if candidates and await cache.get(single_key) is None:
+            await cache.set(single_key, candidates[0], ttl=self._GEO_CACHE_TTL)
+        return candidates
 
     async def _cached_request(
         self,
@@ -1035,6 +1075,9 @@ class QWeatherAdapter(WeatherAdapter):
             # are added. This avoids paying for hourly, indices and history
             # data that the raster card cannot display.
             "card": {"air", "warning", "daily", "history"},
+            # Lean profile for scheduled official-warning + derived-event checks:
+            # drops minutely, hourly/daily air panels, indices, and history (-5 calls).
+            "alert": {"air", "warning", "daily", "hourly"},
             "hourly": {"air", "air_hourly", "warning", "hourly"},
             "daily": {"air_daily", "warning", "daily"},
             "rain": {"minutely", "air", "warning", "hourly"},

@@ -29,7 +29,8 @@ class CacheManager:
 
     def __init__(self):
         self.redis: RedisClient | None = None
-        self._memory_cache: dict[str, tuple[(float) | None, str]] = {}
+        # Stores (expires_at, json_value, utf8_byte_size) in LRU order (oldest first).
+        self._memory_cache: dict[str, tuple[(float) | None, str, int]] = {}
         self._memory_cache_bytes = 0
         self._memory_cache_max_bytes = 32 * 1024 * 1024
         self._redis_unavailable_until = 0.0
@@ -40,27 +41,38 @@ class CacheManager:
         self._redis_init_lock = asyncio.Lock()
         self._hits = 0
         self._misses = 0
+        self._single_flight_joins = 0
 
     def stats(self) -> dict[str, object]:
+        total = self._hits + self._misses
+        hit_rate = round((self._hits / total) * 100.0, 1) if total > 0 else 0.0
         return {
             "backend": "redis" if self.redis is not None else "memory",
             "hits": self._hits,
             "misses": self._misses,
+            "hit_rate_pct": hit_rate,
+            "single_flight_joins": self._single_flight_joins,
             "memory_items": len(self._memory_cache),
             "memory_bytes": self._memory_cache_bytes,
             "inflight": len(self._inflight),
         }
 
-    def _pop_memory(self, key: str) -> tuple[(float) | None, str] | None:
+    def _pop_memory(self, key: str) -> tuple[(float) | None, str, int] | None:
         entry = self._memory_cache.pop(key, None)
         if entry is not None:
-            self._memory_cache_bytes = max(0, self._memory_cache_bytes - len(entry[1].encode("utf-8")))
+            self._memory_cache_bytes = max(0, self._memory_cache_bytes - entry[2])
         return entry
 
     def _put_memory(self, key: str, expires_at: (float) | None, json_value: str) -> None:
         _ = self._pop_memory(key)
-        self._memory_cache[key] = (expires_at, json_value)
-        self._memory_cache_bytes += len(json_value.encode("utf-8"))
+        byte_size = len(json_value.encode("utf-8"))
+        self._memory_cache[key] = (expires_at, json_value, byte_size)
+        self._memory_cache_bytes += byte_size
+
+    def _touch_memory(self, key: str, entry: tuple[(float) | None, str, int]) -> None:
+        # Refresh recency in O(1) using dict insertion order.
+        _ = self._memory_cache.pop(key, None)
+        self._memory_cache[key] = entry
 
     def _cleanup_memory_cache(self):
         now = time.monotonic()
@@ -74,29 +86,22 @@ class CacheManager:
         self._last_memory_cleanup = now
         expired_keys = [
             key
-            for key, (expires_at, _) in self._memory_cache.items()
+            for key, (expires_at, _, _) in self._memory_cache.items()
             if expires_at is not None and expires_at <= now
         ]
         for key in expired_keys:
             _ = self._pop_memory(key)
 
-        if (
-            len(self._memory_cache) <= self._memory_cache_max_items
-            and self._memory_cache_bytes <= self._memory_cache_max_bytes
+        # Evict least-recently-used entries in O(1) per eviction.
+        while (
+            self._memory_cache
+            and (
+                len(self._memory_cache) > self._memory_cache_max_items
+                or self._memory_cache_bytes > self._memory_cache_max_bytes
+            )
         ):
-            return
-
-        def expiry(key: str) -> float:
-            value = self._memory_cache[key][0]
-            return value if value is not None else float("inf")
-
-        for key in sorted(self._memory_cache, key=expiry):
-            if (
-                len(self._memory_cache) <= self._memory_cache_max_items
-                and self._memory_cache_bytes <= self._memory_cache_max_bytes
-            ):
-                break
-            _ = self._pop_memory(key)
+            oldest_key = next(iter(self._memory_cache))
+            _ = self._pop_memory(oldest_key)
 
     async def _get_redis(self):
         if self.redis is not None:
@@ -185,13 +190,15 @@ class CacheManager:
             self._misses += 1
             return None
 
-        expires_at, json_value = cached
+        expires_at, json_value, _byte_size = cached
         if expires_at is not None and expires_at <= time.monotonic():
             _ = self._pop_memory(key)
             self._misses += 1
             return None
 
-        if redis_client is not None:
+        if redis_client is None:
+            self._touch_memory(key, cached)
+        else:
             # Backfill Redis with the remaining TTL, then drop the local copy.
             try:
                 if expires_at is None:
@@ -281,6 +288,7 @@ class CacheManager:
         flight_key = f"__refresh__:{key}" if force_refresh else key
         existing = self._inflight.get(flight_key)
         if existing is not None:
+            self._single_flight_joins += 1
             logger.debug(f"Cache single-flight join: {key}")
             return await asyncio.shield(existing)
 

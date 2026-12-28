@@ -401,7 +401,7 @@ class Visualizer:
     ) -> tuple[Image.Image, tuple[float, float, float, float]]:
         cls._setup_style()
         atmo = cc.ATMOSPHERES.get(atmosphere, cc.ATMOSPHERES["rain"])
-        canvas = cc.create_backdrop(atmosphere)
+        canvas = cc.create_scene_backdrop(atmosphere, _PANEL_BOX)
         _ = cc.draw_header(
             canvas,
             kicker=kicker,
@@ -415,16 +415,6 @@ class Visualizer:
             sf(_PANEL_BOX[1]),
             sf(_PANEL_BOX[2]),
             sf(_PANEL_BOX[3]),
-        )
-        cc.draw_glass_panel(
-            canvas,
-            panel_px,
-            radius=26,
-            tint=(15, 24, 44, 134),
-            blur_radius=24,
-            border_color=(255, 255, 255, 42),
-            top_highlight=(255, 255, 255, 112),
-            shadow=True,
         )
         return canvas, panel_px
 
@@ -455,18 +445,7 @@ class Visualizer:
         def x_to_px(index: float) -> float:
             return span_left + (index + 0.5) * slot_w
 
-        # Overlay layer for night tint & alternating day tint inside plot bounds
-        bg_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        bd = ImageDraw.Draw(bg_layer)
-
-        # Nighttime subtle shadow bands (20:00 - 05:59)
-        for idx, dt in enumerate(times):
-            if dt.hour >= 20 or dt.hour < 6:
-                bx0 = span_left + idx * slot_w
-                bx1 = bx0 + slot_w
-                bd.rectangle((bx0, top_px, bx1, bot_px), fill=cc.NIGHT_BAND)
-
-        # Day group dividers & alternating faint day sheen
+        # Tight local overlay for night tint, day sheen, dividers, and "Now" marker
         groups: list[tuple[int, int, datetime]] = []
         start = 0
         for idx in range(1, count + 1):
@@ -474,22 +453,34 @@ class Visualizer:
                 groups.append((start, idx - 1, times[start]))
                 start = idx
 
-        for g_idx, (first, last, _day) in enumerate(groups):
-            gx0 = span_left + first * slot_w
-            gx1 = span_left + (last + 1) * slot_w
-            if g_idx % 2 == 1:
-                bd.rectangle((gx0, top_px, gx1, bot_px), fill=(255, 255, 255, 8))
-            if first > 0:
-                cc.draw_dashed_line(
-                    bd,
-                    (gx0, top_px - s(10)),
-                    (gx0, bot_px),
-                    cc.DAY_DIVIDER,
-                    s(1.2),
-                    dash=s(6),
-                    gap=s(6),
+        with cc.alpha_overlay(canvas, (span_left - s(4), top_px - s(12), span_right + s(4), bot_px + s(2))) as (bd, ox, oy):
+            for idx, dt in enumerate(times):
+                if dt.hour >= 20 or dt.hour < 6:
+                    bx0 = span_left + idx * slot_w - ox
+                    bx1 = bx0 + slot_w
+                    bd.rectangle((bx0, top_px - oy, bx1, bot_px - oy), fill=cc.NIGHT_BAND)
+
+            for g_idx, (first, last, _day) in enumerate(groups):
+                gx0 = span_left + first * slot_w - ox
+                gx1 = span_left + (last + 1) * slot_w - ox
+                if g_idx % 2 == 1:
+                    bd.rectangle((gx0, top_px - oy, gx1, bot_px - oy), fill=(255, 255, 255, 8))
+                if first > 0:
+                    cc.draw_dashed_line(
+                        bd,
+                        (gx0, top_px - s(10) - oy),
+                        (gx0, bot_px - oy),
+                        cc.DAY_DIVIDER,
+                        s(1.2),
+                        dash=s(6),
+                        gap=s(6),
+                    )
+            if now_at_start and count > 0:
+                now_x = x_to_px(0.0) - ox
+                bd.rectangle(
+                    (now_x - s(1.5), top_px - oy, now_x + s(1.5), bot_px - oy),
+                    fill=(255, 255, 255, 58),
                 )
-        canvas.alpha_composite(bg_layer)
 
         # Top date pills (centered per day span when wide enough)
         if show_dates:
@@ -512,17 +503,6 @@ class Visualizer:
                     pad_y=4,
                     bold=False,
                 )
-
-        # Soft "Now" highlight line at index 0
-        if now_at_start and count > 0:
-            now_x = x_to_px(0.0)
-            now_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-            nd = ImageDraw.Draw(now_layer)
-            nd.rectangle(
-                (now_x - s(1.5), top_px, now_x + s(1.5), bot_px),
-                fill=(255, 255, 255, 58),
-            )
-            canvas.alpha_composite(now_layer)
 
         # X-axis tick labels (~5-6 sparse ticks)
         step = max(1, (count + 4) // 5)
@@ -563,18 +543,18 @@ class Visualizer:
         baseline_value: float | None = None,
         unit_label: str | None = None,
     ) -> None:
-        layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
         lx0 = sf(left)
         lx1 = sf(right)
-        for val, _ in y_ticks:
-            py = y_to_px(val)
-            is_base = baseline_value is not None and abs(val - baseline_value) < 1e-6
-            if is_base:
-                ld.line([(lx0, py), (lx1, py)], fill=(255, 255, 255, 56), width=s(1.4))
-            else:
-                cc.draw_dashed_line(ld, (lx0, py), (lx1, py), cc.GRID_LINE, s(1.0), dash=s(6), gap=s(6))
-        canvas.alpha_composite(layer)
+        if y_ticks:
+            ys = [y_to_px(val) for val, _ in y_ticks]
+            with cc.alpha_overlay(canvas, (lx0 - 2, min(ys) - s(4), lx1 + 2, max(ys) + s(4))) as (ld, ox, oy):
+                for val, _ in y_ticks:
+                    py = y_to_px(val) - oy
+                    is_base = baseline_value is not None and abs(val - baseline_value) < 1e-6
+                    if is_base:
+                        ld.line([(lx0 - ox, py), (lx1 - ox, py)], fill=(255, 255, 255, 56), width=s(1.4))
+                    else:
+                        cc.draw_dashed_line(ld, (lx0 - ox, py), (lx1 - ox, py), cc.GRID_LINE, s(1.0), dash=s(6), gap=s(6))
 
         label_x = lx0 - s(14)
         for val, text in y_ticks:
@@ -740,11 +720,13 @@ class Visualizer:
         bar_obstacles: list[tuple[float, float, float, float]] = []
 
         if np.any(valid_probability):
+            bar_specs: list[
+                tuple[tuple[float, float, float, float], Sequence[RGBColor], int, int, RGBAColor]
+            ] = []
+            glow_specs: list[tuple[tuple[float, float, float, float], float, RGBColor, int]] = []
             for idx in range(len(times)):
                 pop_val = number_at(probability, idx)
-                if not np.isfinite(pop_val):
-                    continue
-                if pop_val <= 0:
+                if not np.isfinite(pop_val) or pop_val <= 0:
                     continue
                 cx = x_to_px(float(idx))
                 bx0 = cx - bar_w / 2.0
@@ -752,40 +734,40 @@ class Visualizer:
                 # Ensure tiny positive signals remain faintly visible as a sleek glass sliver.
                 display_pop = max(3.5, min(100.0, pop_val))
                 by0 = y_to_px(display_pop)
-                bar_obstacles.append((bx0, by0, bx1, bot_px))
+                box = (bx0, by0, bx1, bot_px)
+                bar_obstacles.append(box)
 
                 if pop_val >= 75:
                     stops: Sequence[RGBColor] = ((103, 232, 249), (14, 165, 233), (37, 99, 235))
                     a_top, a_bot = 250, 175
-                    glow_col: RGBColor | None = (14, 165, 233)
-                    glow_a = 48
+                    glow_specs.append((box, 8.0, (14, 165, 233), 48))
                 elif pop_val >= 50:
                     stops = ((56, 189, 248), (37, 99, 235))
                     a_top, a_bot = 232, 145
-                    glow_col = (56, 189, 248)
-                    glow_a = 28
+                    glow_specs.append((box, 8.0, (56, 189, 248), 28))
                 elif pop_val >= 25:
                     stops = ((56, 189, 248), (30, 64, 175))
                     a_top, a_bot = 190, 95
-                    glow_col = None
-                    glow_a = 0
                 else:
                     stops = ((125, 211, 252), (59, 130, 246))
                     a_top, a_bot = 115, 42
-                    glow_col = None
-                    glow_a = 0
 
+                bar_specs.append((box, stops, a_top, a_bot, (255, 255, 255, 130 if pop_val >= 50 else 65)))
+
+            # Render all bar blooms in a single downscaled Gaussian blur pass.
+            cc.draw_batched_bar_glows(canvas, glow_specs)
+            for box, stops, a_top, a_bot, hi in bar_specs:
                 cc.draw_rounded_gradient_bar(
                     canvas,
-                    (bx0, by0, bx1, bot_px),
+                    box,
                     stops,
                     radius=8,
                     alpha_top=a_top,
                     alpha_bottom=a_bot,
                     round_bottom=False,
-                    top_highlight=(255, 255, 255, 130 if pop_val >= 50 else 65),
-                    glow_color=glow_col,
-                    glow_alpha=glow_a,
+                    top_highlight=hi,
+                    glow_color=None,
+                    glow_alpha=0,
                 )
 
             label_obstacles: list[tuple[float, float, float, float]] = []
@@ -829,18 +811,16 @@ class Visualizer:
                 break
             if crossing is not None:
                 cross_x = sf(_PLOT_LEFT) + crossing * slot_w
-                line_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-                ld = ImageDraw.Draw(line_layer)
-                cc.draw_dashed_line(
-                    ld,
-                    (cross_x, top_px + s(4)),
-                    (cross_x, bot_px),
-                    (56, 189, 248, 210),
-                    s(1.8),
-                    dash=s(8),
-                    gap=s(6),
-                )
-                canvas.alpha_composite(line_layer)
+                with cc.alpha_overlay(canvas, (cross_x - s(4), top_px, cross_x + s(4), bot_px)) as (ld, ox, oy):
+                    cc.draw_dashed_line(
+                        ld,
+                        (cross_x - ox, top_px + s(4) - oy),
+                        (cross_x - ox, bot_px - oy),
+                        (56, 189, 248, 210),
+                        s(1.8),
+                        dash=s(8),
+                        gap=s(6),
+                    )
 
                 turn_text = f"{times[crossing].strftime('%H')}时转雨"
                 turn_sz = cc.measure_pill_size(turn_text, font_size=15, pad_x=12, pad_y=5, bold=True)
@@ -881,17 +861,15 @@ class Visualizer:
             precip_style = "amount" if has_amount else "intensity"
             spells = cls.plan_hourly_rain_spells(precip_series, precip_style)
             if spells:
-                span_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-                sd = ImageDraw.Draw(span_layer)
-                for spell in spells:
-                    span_x0 = x_to_px(float(spell.head)) - bar_w / 2.0
-                    span_x1 = x_to_px(float(spell.tail)) + bar_w / 2.0
-                    sd.rounded_rectangle(
-                        (span_x0, bot_px - s(5), span_x1, bot_px),
-                        radius=s(2.5),
-                        fill=(56, 189, 248, 220),
-                    )
-                canvas.alpha_composite(span_layer)
+                with cc.alpha_overlay(canvas, (sf(_PLOT_LEFT), bot_px - s(8), sf(_PLOT_RIGHT), bot_px + s(2))) as (sd, ox, oy):
+                    for spell in spells:
+                        span_x0 = x_to_px(float(spell.head)) - bar_w / 2.0 - ox
+                        span_x1 = x_to_px(float(spell.tail)) + bar_w / 2.0 - ox
+                        sd.rounded_rectangle(
+                            (span_x0, bot_px - s(5) - oy, span_x1, bot_px - oy),
+                            radius=s(2.5),
+                            fill=(56, 189, 248, 220),
+                        )
             for spell in spells:
                 head, tail = spell.head, spell.tail
                 span_x0 = x_to_px(float(head)) - bar_w / 2.0
@@ -1259,30 +1237,40 @@ class Visualizer:
             (249, 115, 22),   # #F97316 coral orange
         )
 
-        # Background glass tracks for every column
-        track_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        td = ImageDraw.Draw(track_layer)
+        # Background glass tracks + subtle "today" column highlight (true alpha blend)
         track_y0 = top_px + s(12)
         track_y1 = bot_px - s(12)
-        for idx in range(count):
-            cx = span_left + (idx + 0.5) * slot_w
-            td.rounded_rectangle(
-                (cx - bar_w / 2.0, track_y0, cx + bar_w / 2.0, track_y1),
-                radius=bar_w / 2.0,
-                fill=(255, 255, 255, 16),
-                outline=(255, 255, 255, 22),
-                width=max(1, s(0.8)),
-            )
-        canvas.alpha_composite(track_layer)
+        with cc.alpha_overlay(canvas, (span_left - s(12), top_px - s(10), span_right + s(12), sf(plot_bottom + 128.0))) as (td, ox, oy):
+            if count > 0:
+                today_cx = span_left + 0.5 * slot_w - ox
+                today_pad = min(slot_w * 0.44, s(56))
+                td.rounded_rectangle(
+                    (today_cx - today_pad, top_px - s(6) - oy, today_cx + today_pad, sf(plot_bottom + 124.0) - oy),
+                    radius=s(20),
+                    fill=(255, 255, 255, 13),
+                    outline=(255, 255, 255, 28),
+                    width=max(1, s(0.9)),
+                )
+            for idx in range(count):
+                cx = span_left + (idx + 0.5) * slot_w - ox
+                td.rounded_rectangle(
+                    (cx - bar_w / 2.0, track_y0 - oy, cx + bar_w / 2.0, track_y1 - oy),
+                    radius=bar_w / 2.0,
+                    fill=(255, 255, 255, 16),
+                    outline=(255, 255, 255, 22),
+                    width=max(1, s(0.8)),
+                )
 
-        # Continuous gradient range bars
+        # Continuous gradient range bars (batched bloom pass + crisp bars)
+        hottest_idx = int(np.argmax(highs))
+        daily_glows: list[tuple[tuple[float, float, float, float], float, RGBColor, int]] = []
+        daily_bars: list[tuple[int, float, float, float, list[RGBColor] | None]] = []
         for idx in range(count):
             low_v = number_at(lows, idx)
             high_v = number_at(highs, idx)
             cx = span_left + (idx + 0.5) * slot_w
             if high_v <= low_v:
-                t_mid = (low_v - data_min) / max(1e-6, data_max - data_min)
-                cc.draw_glow_dot(canvas, cx, y_to_px(low_v), bar_logical_w * 0.48, cc.sample_gradient(palette_stops, t_mid))
+                daily_bars.append((idx, cx, low_v, high_v, None))
                 continue
 
             py_top = y_to_px(high_v)
@@ -1294,23 +1282,32 @@ class Visualizer:
 
             t_low = (low_v - data_min) / max(1e-6, data_max - data_min)
             t_high = (high_v - data_min) / max(1e-6, data_max - data_min)
-            # Sample 6 vertical stops from top (high) down to bottom (low)
             bar_stops = [
                 cc.sample_gradient(palette_stops, t_high - (t_high - t_low) * frac)
                 for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
             ]
-            cc.draw_rounded_gradient_bar(
-                canvas,
-                (cx - bar_w / 2.0, py_top, cx + bar_w / 2.0, py_bot),
-                bar_stops,
-                radius=bar_rad,
-                alpha_top=245,
-                alpha_bottom=235,
-                round_bottom=True,
-                top_highlight=(255, 255, 255, 95),
-                glow_color=bar_stops[0] if idx in {0, int(np.argmax(highs))} else None,
-                glow_alpha=36,
-            )
+            if idx in {0, hottest_idx}:
+                daily_glows.append(((cx - bar_w / 2.0, py_top, cx + bar_w / 2.0, py_bot), bar_rad, bar_stops[0], 38))
+            daily_bars.append((idx, cx, py_top, py_bot, bar_stops))
+
+        cc.draw_batched_bar_glows(canvas, daily_glows)
+        for idx, cx, a_val, b_val, bar_stops in daily_bars:
+            if bar_stops is None:
+                t_mid = (a_val - data_min) / max(1e-6, data_max - data_min)
+                cc.draw_glow_dot(canvas, cx, y_to_px(a_val), bar_logical_w * 0.48, cc.sample_gradient(palette_stops, t_mid))
+            else:
+                cc.draw_rounded_gradient_bar(
+                    canvas,
+                    (cx - bar_w / 2.0, a_val, cx + bar_w / 2.0, b_val),
+                    bar_stops,
+                    radius=bar_rad,
+                    alpha_top=245,
+                    alpha_bottom=235,
+                    round_bottom=True,
+                    top_highlight=(255, 255, 255, 95),
+                    glow_color=None,
+                    glow_alpha=0,
+                )
 
         # Temperature labels: emphasize today + hottest/coolest; show subtle values for <=8 days
         high_emph, low_emph = cls.plan_daily_temp_emphasis(highs, lows)
@@ -1494,24 +1491,21 @@ class Visualizer:
             bold=True,
             anchor="rm",
         )
-        grid_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(grid_layer)
-        gd.line([(span_left, bot_px), (span_right, bot_px)], fill=(255, 255, 255, 58), width=s(1.4))
         threshold_pills: list[tuple[float, str, RGBColor]] = []
-        for threshold, word, tag_col in (
-            (2.5, "中雨", (56, 189, 248)),
-            (8.0, "大雨", (129, 140, 248)),
-            (16.0, "暴雨", (244, 63, 94)),
-        ):
-            if threshold >= top_val * 0.96:
-                continue
-            py = y_to_px(threshold)
-            cc.draw_dashed_line(gd, (span_left, py), (span_right, py), (255, 255, 255, 32), s(1.0), dash=s(6), gap=s(6))
-            threshold_pills.append((py, word, tag_col))
-        # Now highlight line at start (drawn onto same overlay to avoid extra 26MB allocation)
-        now_x = x_to_px(0.0)
-        gd.rectangle((now_x - s(1.5), top_px, now_x + s(1.5), bot_px), fill=(255, 255, 255, 56))
-        canvas.alpha_composite(grid_layer)
+        with cc.alpha_overlay(canvas, (span_left - s(4), top_px - s(2), span_right + s(4), bot_px + s(4))) as (gd, ox, oy):
+            gd.line([(span_left - ox, bot_px - oy), (span_right - ox, bot_px - oy)], fill=(255, 255, 255, 58), width=s(1.4))
+            for threshold, word, tag_col in (
+                (2.5, "中雨", (56, 189, 248)),
+                (8.0, "大雨", (129, 140, 248)),
+                (16.0, "暴雨", (244, 63, 94)),
+            ):
+                if threshold >= top_val * 0.96:
+                    continue
+                py = y_to_px(threshold)
+                cc.draw_dashed_line(gd, (span_left - ox, py - oy), (span_right - ox, py - oy), (255, 255, 255, 32), s(1.0), dash=s(6), gap=s(6))
+                threshold_pills.append((py, word, tag_col))
+            now_x = x_to_px(0.0) - ox
+            gd.rectangle((now_x - s(1.5), top_px - oy, now_x + s(1.5), bot_px - oy), fill=(255, 255, 255, 56))
         for py, word, tag_col in threshold_pills:
             _ = cc.draw_pill(
                 canvas,
@@ -1912,26 +1906,32 @@ class Visualizer:
         vis_lat_min = lat_mid - (ph / 2.0) / px_per_deg_lat
         vis_lat_max = lat_mid + (ph / 2.0) / px_per_deg_lat
 
-        # Radar graticule layer (clipped inside radar viewport)
-        grid_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(grid_layer)
+        # Radar graticule & compass badge in one tight viewport alpha overlay
         lon_ticks = cls._nice_ticks(vis_lon_min + 0.2, vis_lon_max - 0.2, target_count=6)
         lat_ticks = cls._nice_ticks(vis_lat_min + 0.2, vis_lat_max - 0.2, target_count=5)
-        for lo in lon_ticks:
-            px, _ = to_px(lo, lat_mid)
-            if r_left <= px <= r_right:
-                cc.draw_dashed_line(gd, (px, r_top), (px, r_bottom), (255, 255, 255, 22), s(1.0), dash=s(5), gap=s(7))
-        for la in lat_ticks:
-            _, py = to_px(lon_mid, la)
-            if r_top <= py <= r_bottom:
-                cc.draw_dashed_line(gd, (r_left, py), (r_right, py), (255, 255, 255, 22), s(1.0), dash=s(5), gap=s(7))
-        gd.rounded_rectangle(
-            (r_left, r_top, r_right, r_bottom),
-            radius=s(16),
-            outline=(255, 255, 255, 34),
-            width=s(1.0),
-        )
-        canvas.alpha_composite(grid_layer)
+        comp_x, comp_y = r_right - s(38), r_top + s(38)
+        cr = s(22)
+        with cc.alpha_overlay(canvas, (r_left - s(2), r_top - s(2), r_right + s(2), r_bottom + s(2))) as (gd, ox, oy):
+            for lo in lon_ticks:
+                px, _ = to_px(lo, lat_mid)
+                if r_left <= px <= r_right:
+                    cc.draw_dashed_line(gd, (px - ox, r_top - oy), (px - ox, r_bottom - oy), (255, 255, 255, 22), s(1.0), dash=s(5), gap=s(7))
+            for la in lat_ticks:
+                _, py = to_px(lon_mid, la)
+                if r_top <= py <= r_bottom:
+                    cc.draw_dashed_line(gd, (r_left - ox, py - oy), (r_right - ox, py - oy), (255, 255, 255, 22), s(1.0), dash=s(5), gap=s(7))
+            gd.rounded_rectangle(
+                (r_left - ox, r_top - oy, r_right - ox, r_bottom - oy),
+                radius=s(16),
+                outline=(255, 255, 255, 34),
+                width=s(1.0),
+            )
+            gd.ellipse(
+                (comp_x - cr - ox, comp_y - cr - oy, comp_x + cr - ox, comp_y + cr - oy),
+                fill=(15, 23, 42, 175),
+                outline=(255, 255, 255, 50),
+                width=s(1.0),
+            )
 
         for lo in lon_ticks:
             px, _ = to_px(lo, lat_mid)
@@ -1943,14 +1943,6 @@ class Visualizer:
             if r_top + s(18) <= py <= r_bottom - s(18):
                 hemi = "N" if la >= 0 else "S"
                 _ = cc.draw_text(canvas, r_left - s(12), py, f"{cls._format_number(abs(la), 1)}°{hemi}", 14, cc.INK_MUTED, anchor="rm")
-
-        # Minimal compass badge at top-right of radar viewport
-        comp_x, comp_y = r_right - s(38), r_top + s(38)
-        comp_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-        cd = ImageDraw.Draw(comp_layer)
-        cr = s(22)
-        cd.ellipse((comp_x - cr, comp_y - cr, comp_x + cr, comp_y + cr), fill=(15, 23, 42, 175), outline=(255, 255, 255, 50), width=s(1.0))
-        canvas.alpha_composite(comp_layer)
         _ = cc.draw_text(canvas, comp_x, comp_y, "N", 14, cc.INK_SECONDARY, bold=True, anchor="mm")
 
         # Optional user range rings + distance indicator (clipped cleanly inside radar viewport)
@@ -2072,17 +2064,39 @@ class Visualizer:
         clamp_x = (r_left + s(8), r_right - s(8))
         clamp_y = (r_top + s(8), r_bottom - s(8))
 
-        # Distance line between user and storm current center
+        # Reserve marker exclusion boxes so no pill collides with storm center or user dots.
+        if user_lon is not None and user_lat is not None:
+            ux0, uy0 = to_px(user_lon, user_lat)
+            obstacles.append((ux0 - s(20), uy0 - s(20), ux0 + s(20), uy0 + s(20)))
+        if current is not None:
+            cx0, cy0 = to_px(*current)
+            obstacles.append((cx0 - s(28), cy0 - s(28), cx0 + s(28), cy0 + s(28)))
+
+        # Draw markers before pills so pills never get overpainted by glowing dots.
+        if current is not None and user_lon is not None and user_lat is not None:
+            cx_s, cy_s = to_px(*current)
+            ux, uy = to_px(user_lon, user_lat)
+            with cc.alpha_overlay(canvas, (min(ux, cx_s) - s(6), min(uy, cy_s) - s(6), max(ux, cx_s) + s(6), max(uy, cy_s) + s(6))) as (dd, ox, oy):
+                cc.draw_dashed_line(dd, (ux - ox, uy - oy), (cx_s - ox, cy_s - oy), (125, 211, 252, 145), s(1.6), dash=s(6), gap=s(6))
+
+        if user_lon is not None and user_lat is not None:
+            ux, uy = to_px(user_lon, user_lat)
+            cc.draw_glow_dot(canvas, ux, uy, 7.2, (56, 189, 248), halo_alpha=135)
+
+        if current is not None:
+            cx_s, cy_s = to_px(*current)
+            prad = s(30)
+            with cc.alpha_overlay(canvas, (cx_s - prad, cy_s - prad, cx_s + prad, cy_s + prad)) as (pd, ox, oy):
+                for rad, alpha in ((s(26), 75), (s(17), 125)):
+                    pd.ellipse((cx_s - rad - ox, cy_s - rad - oy, cx_s + rad - ox, cy_s + rad - oy), outline=(244, 63, 94, alpha), width=s(1.6))
+            cc.draw_glow_dot(canvas, cx_s, cy_s, 8.5, track_col, ring_color=(255, 255, 255, 250), halo_alpha=155)
+
+        # Distance pill between user and storm current center
         if current is not None and user_lon is not None and user_lat is not None:
             cx_s, cy_s = to_px(*current)
             ux, uy = to_px(user_lon, user_lat)
             dist_km = cls._haversine_km(user_lon, user_lat, current[0], current[1])
-            dist_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-            dd = ImageDraw.Draw(dist_layer)
-            cc.draw_dashed_line(dd, (ux, uy), (cx_s, cy_s), (125, 211, 252, 145), s(1.6), dash=s(6), gap=s(6))
-            canvas.alpha_composite(dist_layer)
             mid_x, mid_y = (ux + cx_s) / 2.0, (uy + cy_s) / 2.0
-            # Offset pill perpendicular to the dashed line (away from forecast cone)
             dx, dy = cx_s - ux, cy_s - uy
             seg_len = max(1.0, sqrt(dx * dx + dy * dy))
             nx_p, ny_p = -dy / seg_len, dx / seg_len
@@ -2091,14 +2105,21 @@ class Visualizer:
             dist_txt = f"距你 {int(round(dist_km))} km"
             d_sz = cc.measure_pill_size(dist_txt, font_size=14, pad_x=10, pad_y=4, bold=True)
             dcx, dcy = cc.place_pill_avoiding(
-                mid_x + nx_p * s(28),
-                mid_y + ny_p * s(28),
+                mid_x + nx_p * s(36),
+                mid_y + ny_p * s(36),
                 d_sz,
                 clamp_x=clamp_x,
                 clamp_y=clamp_y,
                 obstacles=obstacles,
-                offsets=[(0.0, 0.0), (-nx_p * s(56), -ny_p * s(56)), (0.0, s(40))],
-                pad=s(8),
+                offsets=[
+                    (0.0, 0.0),
+                    (-nx_p * s(72), -ny_p * s(72)),
+                    (s(70), s(28)),
+                    (-s(70), s(28)),
+                    (0.0, s(62)),
+                    (0.0, -s(62)),
+                ],
+                pad=s(10),
             )
             dist_rect = cc.draw_pill(
                 canvas,
@@ -2151,20 +2172,27 @@ class Visualizer:
             )
             obstacles.append(e_rect)
 
-        # User marker
+        # User label pill
         if user_lon is not None and user_lat is not None:
             ux, uy = to_px(user_lon, user_lat)
-            cc.draw_glow_dot(canvas, ux, uy, 7.2, (56, 189, 248), halo_alpha=135)
             u_sz = cc.measure_pill_size("你的位置", font_size=15, pad_x=11, pad_y=5, bold=True)
             ucx, ucy = cc.place_pill_avoiding(
                 ux,
-                uy + s(32),
+                uy - s(36),
                 u_sz,
                 clamp_x=clamp_x,
                 clamp_y=clamp_y,
                 obstacles=obstacles,
-                offsets=[(0.0, 0.0), (0.0, -s(64)), (s(58), 0.0), (-s(58), 0.0)],
-                pad=s(8),
+                offsets=[
+                    (0.0, 0.0),
+                    (-s(82), -s(18)),
+                    (s(82), -s(18)),
+                    (0.0, s(74)),
+                    (-s(96), s(36)),
+                    (s(96), s(36)),
+                    (0.0, -s(72)),
+                ],
+                pad=s(10),
             )
             u_rect = cc.draw_pill(
                 canvas,
@@ -2183,25 +2211,27 @@ class Visualizer:
             )
             obstacles.append(u_rect)
 
-        # Current storm center pulse & "现在" pill
+        # Current storm center label pill
         if current is not None:
             cx_s, cy_s = to_px(*current)
-            pulse_layer = Image.new("RGBA", (cc.CANVAS_W, cc.CANVAS_H), (0, 0, 0, 0))
-            pd = ImageDraw.Draw(pulse_layer)
-            for rad, alpha in ((s(26), 75), (s(17), 125)):
-                pd.ellipse((cx_s - rad, cy_s - rad, cx_s + rad, cy_s + rad), outline=(244, 63, 94, alpha), width=s(1.6))
-            canvas.alpha_composite(pulse_layer)
-            cc.draw_glow_dot(canvas, cx_s, cy_s, 8.5, track_col, ring_color=(255, 255, 255, 250), halo_alpha=155)
             now_sz = cc.measure_pill_size("台风中心", font_size=15, pad_x=11, pad_y=5, bold=True)
             ncx, ncy = cc.place_pill_avoiding(
-                cx_s,
-                cy_s - s(36),
+                cx_s + s(78),
+                cy_s,
                 now_sz,
                 clamp_x=clamp_x,
                 clamp_y=clamp_y,
                 obstacles=obstacles,
-                offsets=[(0.0, 0.0), (0.0, s(72)), (s(64), 0.0), (-s(64), 0.0)],
-                pad=s(8),
+                offsets=[
+                    (0.0, 0.0),
+                    (0.0, -s(42)),
+                    (0.0, s(42)),
+                    (-s(156), 0.0),
+                    (s(36), -s(52)),
+                    (s(36), s(52)),
+                    (-s(78), s(64)),
+                ],
+                pad=s(10),
             )
             _ = cc.draw_pill(
                 canvas,

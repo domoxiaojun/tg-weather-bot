@@ -6,8 +6,10 @@ from collections.abc import Callable
 if TYPE_CHECKING:
     from loguru import Record
 
+import os
 import sys
 from datetime import timedelta, timezone
+from pathlib import Path
 
 from loguru import logger
 
@@ -37,15 +39,41 @@ _ = logger.configure(patcher=_stamp_cst)
 # Traceback locals can include the Telegram bot token and other credentials.
 _ = logger.add(sys.stderr, level=settings.log_level.upper(), diagnose=False)
 
-# File sink follows LOG_LEVEL too (owner decision 2026-07-27): one knob
-# controls both sinks instead of a hardcoded DEBUG black box.
-_ = logger.add(
-    "logs/weather_bot.log",
-    rotation="10 MB",
-    retention="10 days",
-    level=settings.log_level.upper(),
-    diagnose=False,
-)
+def _current_uid_gid() -> str:
+    getuid = cast(Callable[[], int] | None, getattr(os, "getuid", None))
+    getgid = cast(Callable[[], int] | None, getattr(os, "getgid", None))
+    if getuid is not None and getgid is not None:
+        return f"{getuid()}:{getgid()}"
+    return "unknown"
+
+
+def configure_file_logging(log_path: str | Path = "logs/weather_bot.log") -> int | None:
+    """Attach the rotating file log sink, degrading gracefully to stderr on permission errors."""
+    target = Path(log_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # File sink follows LOG_LEVEL too (owner decision 2026-07-27): one knob
+        # controls both sinks instead of a hardcoded DEBUG black box.
+        return logger.add(
+            str(target),
+            rotation="10 MB",
+            retention="10 days",
+            level=settings.log_level.upper(),
+            diagnose=False,
+        )
+    except OSError as error:
+        uid_gid = _current_uid_gid()
+        logger.warning(
+            "无法写入文件日志 {} ({})，将仅输出到 stderr；如以自定义用户 ({}) 运行容器，请确认宿主机日志目录权限（如 chown -R {} logs）。",
+            target,
+            error,
+            uid_gid,
+            uid_gid,
+        )
+        return None
+
+
+_ = configure_file_logging()
 
 def main():
     """Main Entry Point"""
@@ -68,7 +96,7 @@ def main():
             logger.info("Bot is starting in WEBHOOK mode...")
             logger.info(f"Webhook URL: {settings.webhook_url}{settings.webhook_path}")
             logger.info(f"Listening on port: {settings.webhook_port}")
-            
+
             app.run_webhook(
                 listen="0.0.0.0",
                 port=settings.webhook_port,

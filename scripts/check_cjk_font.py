@@ -23,6 +23,7 @@ from PIL import ImageFont  # noqa: E402
 from domain.models import (  # noqa: E402
     DailyForecast,
     HourlyForecast,
+    MinutelyPrecipitation,
     TideExtreme,
     TideForecast,
     TideStation,
@@ -33,7 +34,7 @@ from domain.models import (  # noqa: E402
 )
 from services import chart_canvas as cc  # noqa: E402
 from services.visualizer import Visualizer  # noqa: E402
-from services.weather_card import render_weather_card  # noqa: E402
+from services.weather_card import render_compare_card, render_weather_card  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
 PROBE_TEXT = "北京 逐小时温度 周日 降水 潮汐 台风"
@@ -75,6 +76,16 @@ def build_weather() -> WeatherData:
                 icon_night="151",
             )
             for i in range(5)
+        ],
+        minutely=[
+            MinutelyPrecipitation(
+                time=start + timedelta(minutes=5 * i),
+                precip=0.15 if 3 <= i <= 10 else 0.0,
+                precip_type="rain",
+                precip_kind="amount",
+                interval_minutes=5,
+            )
+            for i in range(24)
         ],
     )
 
@@ -163,11 +174,22 @@ def main() -> int:
             print(f"rare CJK fallback coverage OK: {RARE_CJK_PROBE}")
 
     weather = build_weather()
+    weather_sh = weather.model_copy(
+        update={
+            "location_name": "上海, 上海市",
+            "coords": "121.47,31.23",
+            "now_temp": 27.0,
+            "now_text": "多云",
+            "now_icon": "101",
+        }
+    )
     renders: tuple[tuple[str, bytes | None], ...] = (
         ("hourly_temp", Visualizer.draw_hourly_temp_chart(weather)),
         ("hourly_rain", Visualizer.draw_hourly_rain_chart(weather)),
         ("daily_temp", Visualizer.draw_daily_temp_chart(weather)),
+        ("minutely_rain", Visualizer.draw_minutely_rain_chart(weather)),
         ("weather_card", render_weather_card(weather)),
+        ("compare_card", render_compare_card([weather, weather_sh])),
         ("tide", Visualizer.draw_tide_chart(build_tide())),
         ("typhoon", Visualizer.draw_typhoon_track_chart(build_storm(), 113.57, 22.27)),
     )

@@ -517,49 +517,33 @@ async def check_rain_alerts(
 
             async def deliver(chat_id: int, thread_id: int | None = None) -> None:
                 nonlocal chart_file_id, chart_bytes
-                chart_sent = False
-                # Prefer one rich alert. Cached Telegram media can be embedded
-                # directly; a first-time byte upload is sent as a visual lead,
-                # followed by the same rich alert card instead of degrading the
-                # whole notification to a photo caption.
+                # Prefer a single rich alert with the chart embedded directly:
+                # first upload attaches bytes via attach://rain_chart and caches
+                # the returned file_id for every remaining subscriber.
                 if rich.supports(FEATURE_SEND):
-                    embed_file_id = chart_file_id
-                    if embed_file_id is None and chart_bytes:
-                        try:
-                            chart_message = await context.bot.send_photo(
-                                chat_id=chat_id,
-                                photo=InputFile(io.BytesIO(chart_bytes or b""), filename="rain.png"),
-                                message_thread_id=thread_id,
-                            )
-                            await remember_chart_file_id(weather, chart_type, chart_message)
-                            photos = chart_message.photo
-                            if photos:
-                                chart_file_id = photos[-1].file_id
-                                chart_bytes = None
-                            chart_sent = True
-                        except Exception as error:
-                            logger.warning(f"Rich rain chart lead failed; sending alert card only: {error}")
-
                     blocks = build_rain_alert_blocks(weather)
-                    if embed_file_id:
-                        caption = "未来 2 小时分钟级降水" if chart_type == "minutely" else "逐小时降水"
-                        blocks.insert(2, photo_block(embed_file_id, caption))
-                    if await rich.send_rich(
+                    attachments: dict[str, InputFile] | None = None
+                    caption = "未来 2 小时分钟级降水" if chart_type == "minutely" else "逐小时降水"
+                    if chart_file_id:
+                        blocks.insert(2, photo_block(chart_file_id, caption))
+                    elif chart_bytes:
+                        blocks.insert(2, photo_block("attach://rain_chart", caption))
+                        attachments = {"rain_chart": InputFile(io.BytesIO(chart_bytes), filename="rain.png")}
+                    sent_rich = await rich.send_rich(
                         context.bot,
                         chat_id,
                         blocks=blocks,
                         message_thread_id=thread_id,
                         reply_markup=keyboard,
-                    ) is not None:
-                        return
-                    if chart_sent:
-                        _ = await context.bot.send_message(
-                            chat_id=chat_id,
-                            text=alert_text,
-                            parse_mode=ParseMode.MARKDOWN_V2,
-                            message_thread_id=thread_id,
-                            reply_markup=keyboard,
-                        )
+                        attachments=attachments,
+                    )
+                    if sent_rich is not None:
+                        if chart_file_id is None and attachments is not None:
+                            await remember_chart_file_id(weather, chart_type, sent_rich)
+                            cached_id = await get_cached_chart_file_id(weather, chart_type)
+                            if cached_id:
+                                chart_file_id = cached_id
+                                chart_bytes = None
                         return
 
                 caption_fits = len(alert_text) <= 1000
@@ -768,7 +752,7 @@ async def check_weather_alerts(
         job_progress(app, "weather-alerts")
         try:
             weather = await asyncio.wait_for(
-                weather_service.get_fused_weather(entry["query"], profile="full"),
+                weather_service.get_fused_weather(entry["query"], profile="alert"),
                 timeout=LOCATION_WEATHER_TIMEOUT,
             )
             if not weather:

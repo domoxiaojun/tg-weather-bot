@@ -1,8 +1,7 @@
-# 图表字体
+# 图表与卡片字体
 
-三张天气图（逐小时温度 / 逐小时降水 / 逐日温度）用的中文字体。
-`Visualizer._discover_bundled_fonts()` 会自动扫描本目录，按文件名里的
-`Regular` / `Bold` 关键字配对；目录为空则回退到系统 Noto / Hiragino。
+全部暗色毛玻璃天气图表与卡片（逐小时温度 / 逐小时降水 / 逐日温度 / 分钟降水 / 综合天气卡 / 多城对比长图 / 潮汐曲线 / 台风路径雷达）共用的中文字体。
+`services/chart_canvas.py` 中的 `discover_bundled_font_pair()` 会自动扫描本目录，按文件名里的 `Regular` / `Bold` 关键字配对；目录为空则回退到系统 Noto / Hiragino。
 
 ## 当前字体
 
@@ -18,10 +17,7 @@
 完整的 Regular + Bold 是 27MB，对一个 Telegram Bot 仓库太重。这里是
 **GB2312 一二级汉字**（6763 字）+ ASCII + 常用符号的子集，共 5.6MB。
 
-子集之外的生僻字（如「筼筜」）靠 matplotlib 的**逐字形回退**用系统字体补，
-那几个字不圆润但不会变成豆腐块。这依赖 `_setup_style()` 把 `font.family`
-设成**字体名列表**——写成 `"sans-serif"` + `font.sans-serif` 不会触发逐字
-回退，整串会直接画成方框。改那里时务必注意。
+子集之外的生僻字（如「筼筜」「衢州」「亳州」「氹仔」）由 `services/chart_canvas.py` 解析主字体 OpenType `cmap` 表，实现**按字形自动分段回退**到系统 `fonts-noto-cjk`（macOS 为冬青黑体/苹方），既保持圆润主视觉又彻底避免豆腐块。容器冒烟脚本 `scripts/check_cjk_font.py` 会在每次 CI 中自动校验该回退链路。
 
 GB2312 覆盖了实测的珲春 / 什邡 / 儋州 / 盱眙 / 涪陵 / 犍为等生僻地名字。
 

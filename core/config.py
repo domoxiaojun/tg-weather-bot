@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     Reads from environment variables and .env file.
     """
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
-        env_file=".env", 
+        env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False
@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # Bot
     bot_token: str = Field(..., description="Telegram Bot Token")
     super_admin_id: (int) | None = Field(default=None, description="Admin User ID for critical alerts")
-    
+
     # Weather APIs
     # Either an API key or a full JWT credential set must be present; the
     # model validator below enforces that.
@@ -124,7 +124,7 @@ class Settings(BaseSettings):
         description="Max extra wait for Caiyun once QWeather returns; slow Caiyun still fills its 1h cache in background",
     )
 
-    
+
     # Infrastructure
     redis_url: str = Field(default="redis://localhost:6379/0", description="Redis Connection URL")
 
@@ -138,7 +138,7 @@ class Settings(BaseSettings):
     weather_api_timeout_seconds: float = Field(default=45.0, description="Maximum wall-clock time for one internal weather API request")
     weather_api_max_concurrency: int = Field(default=4, description="Maximum concurrent internal weather API requests")
     weather_api_max_connections: int = Field(default=32, ge=1, description="Maximum concurrent open TCP connections for the internal weather API")
-    
+
     weather_mcp_enabled: bool = False
     weather_mcp_host: str = "127.0.0.1"
     weather_mcp_port: int = Field(default=8081, ge=1, le=65535)
@@ -163,7 +163,7 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = Field(default="INFO", description="Logging Level")
-    
+
     # Feature Flags
     enable_caiyun_api: bool = Field(default=False, description="Enable Caiyun as an optional rain enhancement source")
     enable_caiyun_minutely: bool = Field(default=False, description="Deprecated alias for ENABLE_CAIYUN_API")

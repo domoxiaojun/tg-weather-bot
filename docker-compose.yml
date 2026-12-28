@@ -3,6 +3,9 @@ services:
     build: .
     container_name: weather_bot
     restart: always
+    # 默认以 root (0:0) 运行（配合下方 cap_drop: ALL + no-new-privileges 降权），兼容宿主机挂载目录。
+    # 如需以自定义用户运行，在 .env 中设置 CONTAINER_USER=1000:1000（并确保宿主机 ./data、./logs、./secrets 权限匹配）。
+    user: "${CONTAINER_USER:-0:0}"
     env_file:
       - .env # 继承所有配置
     environment:
@@ -47,7 +50,7 @@ services:
         max-file: "5"
 
   redis:
-    image: redis:7-alpine
+    image: redis:alpine
     container_name: weather_redis
     restart: always
     command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
@@ -55,6 +58,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # 官方入口脚本修正数据卷权限后，切换到 redis 用户并丢弃剩余权限。
+    cap_add: [CHOWN, FOWNER, SETGID, SETUID, SETPCAP]
     mem_limit: 192m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

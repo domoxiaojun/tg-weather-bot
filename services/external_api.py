@@ -24,17 +24,16 @@ from urllib.parse import parse_qs, quote, urlsplit
 from loguru import logger
 
 from core.config import settings
-from services.chart_cache import chart_cache_key, render_chart_bytes_async
+from services.chart_cache import render_chart_bytes_async, render_compare_card_async
 from services.llm import WeatherReportResult
-from utils.formatter import format_weather_response
-from utils.rich_formatter import build_weather_blocks
+from services.weather_insights import build_quick_tips, find_best_outing_window
+from utils.formatter import format_compare_response, format_weather_response
+from utils.rich_formatter import build_compare_blocks, build_weather_blocks
 
 
 MAX_HEADERS = 16 * 1024
 CONCURRENCY_ACQUIRE_TIMEOUT = 0.05
 GRACEFUL_SHUTDOWN_TIMEOUT = 5.0
-CARD_PNG_CACHE_TTL = 120.0
-CARD_PNG_CACHE_MAX_ITEMS = 64
 
 
 def _sanitize_log(value: str) -> str:
@@ -63,6 +62,24 @@ def parse_weather_query(city: str | None, location: str | None, include: str = "
     return name, parts
 
 
+def parse_compare_cities(raw: str | None) -> list[str]:
+    """Parse 2–4 cities separated by commas or pipes for multi-city comparison."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("missing_cities")
+    cities: list[str] = []
+    for part in text.replace("，", ",").replace("|", ",").split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 100 or any(ord(c) < 32 for c in cleaned):
+            raise ValueError("city_too_long")
+        cities.append(cleaned)
+    if len(cities) < 2 or len(cities) > 4:
+        raise ValueError("invalid_cities_count")
+    return cities
+
+
 class QueryCapacityError(Exception):
     """All shared HTTP/MCP query slots are busy."""
 
@@ -79,7 +96,6 @@ class ExternalWeatherApi:
         self._semaphore = asyncio.Semaphore(settings.weather_api_max_concurrency)
         self._active_requests: set[asyncio.Task[object]] = set()
         self._stopping = False
-        self._png_cache: dict[str, tuple[float, bytes]] = {}
 
     async def start(self) -> None:
         if not settings.weather_api_enabled:
@@ -263,12 +279,36 @@ class ExternalWeatherApi:
             )
             return
 
-        supported_paths = {"/v1/weather", "/v1/weather/report", "/v1/weather/card.png"}
+        supported_paths = {
+            "/v1/weather",
+            "/v1/weather/report",
+            "/v1/weather/card.png",
+            "/v1/weather/compare",
+            "/v1/weather/compare.png",
+        }
         if parsed.path not in supported_paths:
             await self._write(writer, self._json_response(404, {"ok": False, "error": "not_found"}))
             return
 
         query = parse_qs(parsed.query, keep_blank_values=True)
+        if parsed.path in {"/v1/weather/compare", "/v1/weather/compare.png"}:
+            try:
+                cities = parse_compare_cities((query.get("cities") or [None])[0])
+            except ValueError as error:
+                await self._write(writer, self._json_response(400, {"ok": False, "error": str(error)}))
+                return
+            try:
+                async with self.query_slot():
+                    if parsed.path == "/v1/weather/compare.png":
+                        status, body, content_type = await self.compare_image(cities)
+                        await self._write(writer, self._response(status, body, content_type))
+                        return
+                    status, payload = await self.compare_payload(cities)
+                    await self._write(writer, self._json_response(status, payload))
+            except QueryCapacityError:
+                await self._write(writer, self._json_response(429, {"ok": False, "error": "too_many_requests"}))
+            return
+
         try:
             location, include = parse_weather_query(
                 (query.get("city") or [None])[0], (query.get("location") or [None])[0],
@@ -331,24 +371,12 @@ class ExternalWeatherApi:
         from datetime import datetime, timezone
 
         as_of = datetime.now(timezone.utc)
-        key = chart_cache_key(data, "card", as_of=as_of)
-        now = asyncio.get_running_loop().time()
-        cached = self._png_cache.get(key)
-        if cached is not None and cached[0] > now:
-            return cached[1]
         rendered = await asyncio.wait_for(
             render_chart_bytes_async(data, "card", as_of=as_of),
             timeout=timeout,
         )
         if not rendered:
             raise RuntimeError("card render returned empty bytes")
-        if len(self._png_cache) >= CARD_PNG_CACHE_MAX_ITEMS:
-            expired = [k for k, (exp, _b) in self._png_cache.items() if exp <= now]
-            for k in expired:
-                _ = self._png_cache.pop(k, None)
-            if len(self._png_cache) >= CARD_PNG_CACHE_MAX_ITEMS:
-                _ = self._png_cache.pop(next(iter(self._png_cache)), None)
-        self._png_cache[key] = (now + CARD_PNG_CACHE_TTL, rendered)
         return rendered
 
     async def weather_payload(self, location: str, include: set[str]) -> tuple[int, ObjectMap]:
@@ -370,11 +398,16 @@ class ExternalWeatherApi:
             "fallback_text": format_weather_response(data),
             "image_path": f"/v1/weather/card.png?city={quote(location, safe='')}",
         }
+        outing = find_best_outing_window(data)
         payload: ObjectMap = {
             "ok": True,
             "location": data.location_name,
             "updated_at": data.update_time.isoformat(),
             "card": card,
+            "insights": {
+                "quick_tips": build_quick_tips(data),
+                "outing_window": outing.to_dict() if outing is not None else None,
+            },
             "weather": data.model_dump(mode="json"),
         }
         if "image" in include:
@@ -419,4 +452,70 @@ class ExternalWeatherApi:
             return 408, b"image_timeout", "text/plain; charset=utf-8"
         return 200, png, "image/png"
 
-__all__ = ["ExternalWeatherApi"]
+    async def _fetch_compare_weathers(self, cities: list[str], *, deadline: float) -> list[WeatherData]:
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(self.weather_service.get_fused_weather(city, profile="card") for city in cities[:4]),
+                return_exceptions=True,
+            ),
+            timeout=self._remaining(deadline),
+        )
+        weathers: list[WeatherData] = []
+        seen_coords: set[str] = set()
+        for item in results:
+            if isinstance(item, WeatherData) and item.coords not in seen_coords:
+                seen_coords.add(item.coords)
+                weathers.append(item)
+        return weathers
+
+    async def compare_payload(self, cities: list[str]) -> tuple[int, ObjectMap]:
+        deadline = asyncio.get_running_loop().time() + settings.weather_api_timeout_seconds
+        try:
+            weathers = await self._fetch_compare_weathers(cities, deadline=deadline)
+        except asyncio.TimeoutError:
+            return 408, {"ok": False, "error": "weather_timeout"}
+        except Exception:
+            logger.exception("Weather API compare request failed")
+            return 503, {"ok": False, "error": "weather_provider_unavailable"}
+        if len(weathers) < 2:
+            return 404, {"ok": False, "error": "insufficient_cities"}
+        warmest = max(weathers, key=lambda w: w.now_temp)
+        coolest = min(weathers, key=lambda w: w.now_temp)
+        return 200, {
+            "ok": True,
+            "count": len(weathers),
+            "warmest": {"location": warmest.location_name, "temp_c": warmest.now_temp},
+            "coolest": {"location": coolest.location_name, "temp_c": coolest.now_temp},
+            "temp_spread_c": round(warmest.now_temp - coolest.now_temp, 1),
+            "card": {
+                "format": "telegram-rich-blocks",
+                "blocks": build_compare_blocks(weathers),
+                "fallback_text": format_compare_response(weathers),
+                "image_path": f"/v1/weather/compare.png?cities={quote(','.join(cities[:4]), safe=',')}",
+            },
+            "cities": [w.model_dump(mode="json") for w in weathers],
+        }
+
+    async def compare_image(self, cities: list[str]) -> tuple[int, bytes, str]:
+        deadline = asyncio.get_running_loop().time() + settings.weather_api_timeout_seconds
+        try:
+            weathers = await self._fetch_compare_weathers(cities, deadline=deadline)
+        except asyncio.TimeoutError:
+            return 408, b"weather_timeout", "text/plain; charset=utf-8"
+        except Exception:
+            logger.exception("Weather API compare image fetch failed")
+            return 503, b"weather_provider_unavailable", "text/plain; charset=utf-8"
+        if len(weathers) < 2:
+            return 404, b"insufficient_cities", "text/plain; charset=utf-8"
+        try:
+            png = await asyncio.wait_for(
+                render_compare_card_async(weathers),
+                timeout=self._remaining(deadline),
+            )
+        except asyncio.TimeoutError:
+            return 408, b"image_timeout", "text/plain; charset=utf-8"
+        if not png:
+            return 500, b"render_failed", "text/plain; charset=utf-8"
+        return 200, png, "image/png"
+
+__all__ = ["ExternalWeatherApi", "parse_compare_cities"]

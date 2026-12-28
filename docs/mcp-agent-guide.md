@@ -1,6 +1,6 @@
 # 天气 MCP 接入与使用说明
 
-本项目提供 15 个只读 MCP 工具，默认关闭。部署者先完成第 6 节，Agent 再使用实际 HTTPS 端点接入。示例域名 `weather.example.com` 需要替换。[设计与工具映射](plans/full-weather-mcp/plan.md)
+本项目提供 17 个只读 MCP 工具，默认关闭。部署者先完成第 6 节，Agent 再使用实际 HTTPS 端点接入。示例域名 `weather.example.com` 需要替换。[设计与工具映射](plans/full-weather-mcp/plan.md)
 
 ## 1. 把天气服务加到 Agent
 
@@ -109,17 +109,19 @@ SDK 负责协议发现、版本元数据、JSON-RPC 和 HTTP/SSE。写自有客�
 {"name":"weather_get","arguments":{"city":"潮安","include":"report,image"}}
 ```
 
-## 4. 全部 15 个工具与输入示例
+## 4. 全部 17 个工具与输入示例
 
 下面的地点、站点、风暴和日期只用于展示输入形状。查询实时潮汐和风暴时，用上一步返回的站点或 ID；如果年份、站点或上游预报窗口不匹配，可能得到空结果。
 
 | 工具 | 输入示例 | 返回或限制 |
 |---|---|---|
 | `weather_health` | `{}` | 原 `/healthz` 状态，MCP 调用需凭证。 |
-| `weather_get` | `{"city":"深圳","include":"report,image"}` | 原组合 JSON；`city` 也可写作 `location`，一般只传一个。 |
+| `weather_get` | `{"city":"深圳","include":"report,image"}` | 原组合 JSON（含 `insights` 出行窗口与建议）；`city` 也可写作 `location`，一般只传一个。 |
 | `weather_report` | `{"location":"深圳"}` | 完整天气响应及 `report` 状态、正文或错误。 |
-| `weather_card_png` | `{"city":"深圳"}` | 综合天气卡 PNG。 |
-| `weather_data` | `{"location":"113.57,22.27","source":"fusion","profile":"hourly"}` | 原 `WeatherData`。`source` 可取 `fusion`（默认）、`qweather`、`caiyun`。融合/和风支持 `full`（默认）、`card`、`hourly`、`daily`、`rain`、`indices`。`refresh_qweather` 默认 `false`；彩云单源使用坐标、`full` 和原缓存。 |
+| `weather_card_png` | `{"city":"深圳"}` | 综合天气卡 PNG（含微仪表与 12h 温度微缩折线）。 |
+| `weather_compare` | `{"cities":"北京,上海,深圳"}` | 并行对比 2–4 个城市，返回最暖/最凉摘要、温差、Rich Blocks 与各城完整数据。 |
+| `weather_compare_png` | `{"cities":"北京,上海,深圳"}` | 同温标暗色毛玻璃多城对比长图 PNG。 |
+| `weather_data` | `{"location":"113.57,22.27","source":"fusion","profile":"hourly"}` | 原 `WeatherData`。`source` 可取 `fusion`（默认）、`qweather`、`caiyun`。融合/和风支持 `full`（默认）、`card`、`hourly`、`daily`、`rain`、`indices`、`alert`。`refresh_qweather` 默认 `false`；彩云单源使用坐标、`full` 和原缓存。 |
 | `location_lookup` | `{"location":"珠海"}` | 一个地点或 `null`。坐标文本顺序为 `经度,纬度`。 |
 | `location_search` | `{"location":"朝阳","limit":4}` | 同名候选地点，默认 4、范围 1–10。按省市区选定后，用候选坐标继续查询。 |
 | `storm_list` | `{"basin":"NP","year":"2026"}` | 年度台风目录。当前洋盆 `NP` 为西北太平洋；年份为字符串。 |
@@ -215,4 +217,4 @@ curl --fail-with-body --silent --show-error --get \
   'http://127.0.0.1:8080/v1/weather' | jq '{location, updated_at, report_available: .report.available}'
 ```
 
-只要 PNG 时使用 `GET /v1/weather/card.png?city=…`，只要日报时使用 `GET /v1/weather/report?city=…`。这三个业务路由和 `GET /healthz` 已在项目中实现。具体启用方式、返回字段和 HTTP 错误说明见[现有内网 API 指南](external-weather-api-guide.md)。
+只要 PNG 时使用 `GET /v1/weather/card.png?city=…`，只要日报时使用 `GET /v1/weather/report?city=…`，多城对比使用 `GET /v1/weather/compare?cities=北京,上海` 与 `GET /v1/weather/compare.png?cities=北京,上海`。这五个业务路由和 `GET /healthz` 已在项目中实现。具体启用方式、返回字段和 HTTP 错误说明见[现有内网 API 指南](external-weather-api-guide.md)。

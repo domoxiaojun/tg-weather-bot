@@ -105,11 +105,22 @@ class WeatherMCPTests(unittest.IsolatedAsyncioTestCase):
             _ = self.stack.enter_context(patch.object(self.weather.qweather, method, return_value=value))
         _ = self.stack.enter_context(patch.object(self.weather, "get_fused_weather", return_value=self.sample))
         _ = self.stack.enter_context(patch("services.mcp_tools.render_chart_bytes_async", return_value=png))
-        _ = self.stack.enter_context(patch("services.mcp_tools.run_chart_render", return_value=png))
+        _ = self.stack.enter_context(patch("services.mcp_tools.render_tide_chart_async", return_value=png))
+        _ = self.stack.enter_context(patch("services.mcp_tools.render_typhoon_chart_async", return_value=png))
+        _ = self.stack.enter_context(patch("services.external_api.render_compare_card_async", return_value=png))
+        second = self.sample.model_copy(update={"location_name": "北京", "coords": "116.40,39.90", "now_temp": 21})
+
+        async def _fake_get_fused(location: str, *, profile: str = "full", refresh_qweather: bool = False):
+            _ = profile, refresh_qweather
+            self.fake.locations.append(location)
+            return second if "北京" in location else self.sample
+
+        _ = self.stack.enter_context(patch.object(self.fake, "get_fused_weather", side_effect=_fake_get_fused))
         station_arg = station.model_dump(mode="json")
         cases: dict[str, ObjectMap] = {
             "weather_health": {}, "weather_get": {"city": "珠海", "include": "report,image"},
             "weather_report": {"location": "珠海"}, "weather_card_png": {"city": "珠海"},
+            "weather_compare": {"cities": "珠海,北京"}, "weather_compare_png": {"cities": "珠海,北京"},
             "weather_data": {"location": "珠海"}, "location_lookup": {"location": "珠海"},
             "location_search": {"location": "珠海"}, "storm_list": {}, "storm_active": {},
             "storm_detail": {"storm_id":"storm"}, "tide_stations": {"lon":113.57, "lat":22.27},

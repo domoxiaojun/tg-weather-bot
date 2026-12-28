@@ -47,6 +47,7 @@ data/.health-*.tmp
 
 # Generated weather custom-emoji PNGs (run prepare_weather_emoji_assets.py)
 data/weather_emoji_assets/
+data/chart_preview/
 
 # Docker
 .docker/

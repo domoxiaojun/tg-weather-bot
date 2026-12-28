@@ -1,5 +1,5 @@
 from core.contexts import BotContext
-from typing import final
+from typing import cast, final
 from collections.abc import Callable, Awaitable
 from domain.models import WeatherData
 from core.handlers.common import last_location
@@ -257,6 +257,18 @@ class ReportHandlers:
         )
         return True
 
+    async def _peek_cached(self, weather_data: WeatherData) -> str | None:
+        raw_peek = cast(object, getattr(self.deps.llm_service, "peek_cached_report", None))
+        if callable(raw_peek):
+            try:
+                peek_fn = cast(Callable[[WeatherData], Awaitable[str | None]], raw_peek)
+                cached = await peek_fn(weather_data)
+                if isinstance(cached, str) and cached:
+                    return cached
+            except Exception:
+                return None
+        return None
+
     async def send_report_for_weather(
         self,
         update: Update,
@@ -267,6 +279,33 @@ class ReportHandlers:
         title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
         plain_title = f"🤖 {weather_data.location_name} 天气日报"
         reply_markup = self._report_actions_keyboard(weather_data)
+
+        # Fast path: deliver a cached report in one single message without
+        # flashing a draft or placeholder message.
+        cached_report = await self._peek_cached(weather_data)
+        if cached_report is not None:
+            chat = update.effective_chat
+            thread = topic_id(update)
+            if chat is not None and rich.supports(FEATURE_SEND):
+                blocks = build_report_blocks(
+                    cached_report, title=plain_title, weather=weather_data, collapse_tail=True
+                )
+                if await rich.send_rich(
+                    context.bot,
+                    chat.id,
+                    blocks=blocks,
+                    message_thread_id=thread,
+                    reply_markup=reply_markup,
+                ) is not None:
+                    return
+            _ = await send_text(
+                update,
+                context,
+                f"{title}\n\n{cached_report}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+            return
 
         if await self._stream_via_rich_draft(update, context, weather_data, title, plain_title):
             return
@@ -366,40 +405,44 @@ class ReportHandlers:
             if not self.deps.llm_service.provider:
                 await edit_notice("⚠️ AI 天气日报功能尚未配置。")
                 return
-            _ = await context.bot.edit_message_text(
-                inline_message_id=inline_message_id, text="⏳ 正在读取天气并生成 AI 日报…",
-                reply_markup=loading_keyboard,
-            )
             weather_data = await self.deps.weather_service.get_fused_weather(location, profile="full")
             if not weather_data:
                 await edit_notice(f"❌ 获取数据失败：{location}")
                 return
 
             title = f"🤖 <b>{escape(weather_data.location_name)} 天气日报</b>"
-
-            async def edit_inline(text_html: str):
+            cached_report = await self._peek_cached(weather_data)
+            if cached_report is not None:
+                report_text = cached_report
+            else:
                 _ = await context.bot.edit_message_text(
-                    inline_message_id=inline_message_id,
-                    text=text_html,
-                    parse_mode=ParseMode.HTML,
+                    inline_message_id=inline_message_id, text="⏳ 正在读取天气并生成 AI 日报…",
                     reply_markup=loading_keyboard,
                 )
 
-            # Inline edits share stricter rate limits; throttle harder.
-            on_progress = self._make_stream_editor(edit_inline, title, min_interval=2.5)
+                async def edit_inline(text_html: str):
+                    _ = await context.bot.edit_message_text(
+                        inline_message_id=inline_message_id,
+                        text=text_html,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=loading_keyboard,
+                    )
 
-            result = await self.deps.llm_service.generate_weather_report_result(
-                weather_data,
-                on_progress=on_progress,
-            )
-            if not result.available or not result.text:
-                await edit_notice({
-                    "report_timeout": "⏱️ AI 响应超时，请重试。",
-                    "report_empty": "❌ AI 未返回有效正文，请重试。",
-                    "report_incomplete": "❌ AI 输出未完成，请重试。",
-                }.get(result.error or "", "❌ 生成日报失败，请稍后重试。"))
-                return
-            report_text = result.text
+                # Inline edits share stricter rate limits; throttle harder.
+                on_progress = self._make_stream_editor(edit_inline, title, min_interval=2.5)
+
+                result = await self.deps.llm_service.generate_weather_report_result(
+                    weather_data,
+                    on_progress=on_progress,
+                )
+                if not result.available or not result.text:
+                    await edit_notice({
+                        "report_timeout": "⏱️ AI 响应超时，请重试。",
+                        "report_empty": "❌ AI 未返回有效正文，请重试。",
+                        "report_incomplete": "❌ AI 输出未完成，请重试。",
+                    }.get(result.error or "", "❌ 生成日报失败，请稍后重试。"))
+                    return
+                report_text = result.text
             final_keyboard = InlineKeyboardMarkup([[weather_button]])
             if await rich.edit_rich(
                 context.bot,

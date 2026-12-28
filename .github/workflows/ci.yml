@@ -70,10 +70,41 @@ jobs:
       - name: Verify CJK font resolution and chart rendering
         run: docker run --rm tg-weather-bot:ci /app/.venv/bin/python scripts/check_cjk_font.py
 
-      - name: Verify non-root user and application factory wiring
+      - name: Verify default root and arbitrary custom UID runtime
         run: |
+          SMOKE_PY='import asyncio, os, pathlib; import main; from core.bot import create_app; from services.health import HealthMonitor, check_health; app = create_app(); hm = HealthMonitor(); hm.write(); ok, st = check_health(pathlib.Path("data/health.json")); assert ok, st; asyncio.run(app.persistence.update_bot_data({"smoke": os.getuid()})); asyncio.run(app.persistence.flush()); assert pathlib.Path("data/bot_data.pickle").exists(); print(f"runtime smoke OK uid={os.getuid()} gid={os.getgid()} status={st}")'
+          # Default root with compose-equivalent hardening (cap_drop: ALL)
           docker run --rm \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
             -e BOT_TOKEN=123:ci-placeholder-token \
             -e QWEATHER_API_KEY=ci-key \
             tg-weather-bot:ci \
-            /app/.venv/bin/python -c "import os; assert os.getuid() != 0; from core.bot import create_app; create_app(); print('factory OK (non-root)')"
+            /app/.venv/bin/python -c "$SMOKE_PY"
+          # Arbitrary custom UID:GID not present in /etc/passwd (charts + full runtime)
+          docker run --rm \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -e BOT_TOKEN=123:ci-placeholder-token \
+            -e QWEATHER_API_KEY=ci-key \
+            tg-weather-bot:ci \
+            /app/.venv/bin/python scripts/check_cjk_font.py
+          docker run --rm \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -e BOT_TOKEN=123:ci-placeholder-token \
+            -e QWEATHER_API_KEY=ci-key \
+            tg-weather-bot:ci \
+            /app/.venv/bin/python -c "$SMOKE_PY"
+          # Read-only logs directory under custom UID must degrade cleanly to stderr
+          docker run --rm \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /app/logs:ro \
+            -e BOT_TOKEN=123:ci-placeholder-token \
+            -e QWEATHER_API_KEY=ci-key \
+            tg-weather-bot:ci \
+            /app/.venv/bin/python -c "$SMOKE_PY"

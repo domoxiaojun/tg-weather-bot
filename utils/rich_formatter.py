@@ -12,6 +12,7 @@ from datetime import date
 from services.typhoon import StormThreat
 
 from domain.models import WeatherData, WarningAlert, LifeIndex, HourlyForecast, TideForecast, TropicalStorm
+from services.weather_insights import build_quick_tips as build_quick_tips
 from services.telegram_rich import (
     RichBlock, RichText,
     expandable_blockquote,
@@ -723,6 +724,10 @@ def build_realtime_blocks(data: WeatherData) -> list[RichBlock]:
         hero.append(f"（体感 {format_weather_number(data.now_feels_like)}°C）")
     blocks.append(paragraph(hero))
 
+    tips = build_quick_tips(data)
+    if tips:
+        blocks.append(paragraph([ui_icon_rich("detail"), " ", italic(" · ".join(tips))]))
+
     for line in display_summary_lines(data.summary):
         blocks.append(paragraph(italic(line)))
 
@@ -1013,6 +1018,76 @@ def build_rain_blocks(data: WeatherData) -> list[RichBlock]:
         blocks.append(paragraph("暂无可用降水预报"))
 
     blocks.append(build_footer(data))
+    return blocks
+
+
+def build_compare_blocks(weathers: Sequence[WeatherData]) -> list[RichBlock]:
+    """Build a compact rich comparison table across 2–4 cities."""
+    items = list(weathers)[:4]
+    if not items:
+        return []
+    warmest = max(items, key=lambda w: w.now_temp)
+    coolest = min(items, key=lambda w: w.now_temp)
+    spread = round(warmest.now_temp - coolest.now_temp, 1)
+    warm_city = warmest.location_name.split(",")[0].strip()
+    cool_city = coolest.location_name.split(",")[0].strip()
+
+    blocks: list[RichBlock] = [
+        heading([ui_icon_rich("detail"), f" 多城天气对比 · {len(items)}城"], size=2),
+        paragraph(
+            italic(
+                f"最暖 {warm_city} {format_weather_number(warmest.now_temp)}°C · "
+                + f"最凉 {cool_city} {format_weather_number(coolest.now_temp)}°C · "
+                + f"跨城温差 {format_weather_number(spread)}°C"
+            )
+        ),
+    ]
+
+    rows: list[Sequence[RichText]] = []
+    alert_notes: list[str] = []
+    for item in items:
+        city = item.location_name.split(",")[0].strip() or item.location_name
+        day = item.get_current_daily_forecast()
+        range_text = (
+            f"{format_weather_number(day.temp_min)}~{format_weather_number(day.temp_max)}°"
+            if day is not None
+            else "—"
+        )
+        now_temp_text = f"{format_weather_number(item.now_temp)}°"
+        now_cell: RichText = (
+            marked(now_temp_text)
+            if len(items) >= 2 and item is warmest and spread >= 3
+            else bold(now_temp_text)
+        )
+        extra_bits: list[str] = []
+        if item.now_humidity is not None:
+            extra_bits.append(f"{item.now_humidity}%")
+        if item.air_quality and item.air_quality.display_value:
+            extra_bits.append(f"AQI {item.air_quality.display_value}")
+        elif item.now_wind_scale:
+            extra_bits.append(f"{item.now_wind_scale}级风")
+        rows.append([
+            bold(city),
+            [weather_icon_rich(item.now_icon), f" {item.now_text or '—'}"],
+            now_cell,
+            range_text,
+            " / ".join(extra_bits) or "—",
+        ])
+        if item.alerts:
+            alert_notes.append(f"{city}：{item.alerts[0].title}")
+
+    blocks.append(
+        table(
+            rows,
+            headers=["城市", "天气", "实况", "今日", "湿度/空气"],
+            aligns=["left", "left", "right", "right", "right"],
+            bordered=True,
+            compact=True,
+        )
+    )
+    if alert_notes:
+        blocks.append(paragraph([ui_icon_rich("storm"), " ", bold("生效预警："), "；".join(alert_notes[:3])]))
+    blocks.append(build_footer(items[0]))
     return blocks
 
 

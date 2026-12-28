@@ -117,13 +117,13 @@ def foldable_text_v2(body_lines: list[str], folding_threshold: int = 8) -> str:
     first = f"**> {body_lines[0]}"
     rest = [f"> {line}" for line in body_lines[1:]]
     all_lines = [first, *rest]
-    
+
     if all_lines:
         if all_lines[-1].endswith("||"):
              all_lines[-1] += " ||"
         else:
              all_lines[-1] += "||"
-             
+
     return "\n".join(all_lines)
 
 
@@ -226,7 +226,7 @@ def format_realtime_weather(
         f"🕐 {escape_v2(data.update_time.strftime('%m-%d %H:%M'))} 更新",
         "",
     ]
-    
+
     for line in display_summary_lines(data.summary):
         lines.append(f"*{escape_v2(line)}*")
 
@@ -282,18 +282,18 @@ def format_realtime_weather(
                 f"{ui_icon_md('sun')} 辐射: {escape_v2(format_weather_number(data.now_radiation))}W/m²"
             )
         lines.append(" \\| ".join(extra_parts))
-    
+
     if include_air:
         air_line = _format_air_quality_line(data)
         if air_line:
             lines.append(air_line)
-    
+
     if data.alerts:
         lines.append("")
         for a in data.alerts:
             level = alert_level_suffix(a.title, a.level)
             lines.append(f"{ui_icon_md('storm')} *{escape_v2(a.title)}*{level}")
-    
+
     return "\n".join(lines)
 
 def format_forecast_header(data: WeatherData, title: (str) | None = None) -> str:
@@ -378,7 +378,7 @@ def format_today_detail(
         forecast_parts.append(f"夜间降概 {escape_v2(int(day.precip_night_probability))}%")
     if forecast_parts:
         lines.append(" \\| ".join(forecast_parts))
-    
+
     return "\n".join(lines)
 
 def format_daily_weather(daily_data: list[DailyForecast]) -> str:
@@ -695,7 +695,7 @@ def format_weather_response(data: WeatherData, view_type: str="default", days: (
             body = format_unavailable_current_daily_weather(data)
             index_section = format_index_pairs(data.indices, data.local_update_date)
         air_section = _format_air_quality_line(data)
-    
+
     source_label = {
         "qweather": "和风天气",
         "caiyun": "彩云天气",
@@ -845,3 +845,64 @@ def get_weather_keyboard(
     keyboard.append(bottom_row)
 
     return InlineKeyboardMarkup(keyboard)
+
+
+def format_compare_response(weathers: Sequence[WeatherData]) -> str:
+    """MarkdownV2 fallback formatter for multi-city weather comparison."""
+    items = list(weathers)[:4]
+    if not items:
+        return ""
+    warmest = max(items, key=lambda w: w.now_temp)
+    coolest = min(items, key=lambda w: w.now_temp)
+    spread = round(warmest.now_temp - coolest.now_temp, 1)
+    lines = [
+        f"{ui_icon_md('detail')} *多城天气对比（{len(items)} 城）*",
+        f"_最暖 {escape_v2(warmest.location_name.split(',')[0])} {escape_v2(format_weather_number(warmest.now_temp))}°C"
+        + f" · 最凉 {escape_v2(coolest.location_name.split(',')[0])} {escape_v2(format_weather_number(coolest.now_temp))}°C"
+        + f" · 温差 {escape_v2(format_weather_number(spread))}°C_",
+        "",
+    ]
+    for item in items:
+        city = item.location_name.split(",")[0].strip() or item.location_name
+        day = item.get_current_daily_forecast()
+        range_str = (
+            f"（{escape_v2(format_weather_number(day.temp_min))}\\~{escape_v2(format_weather_number(day.temp_max))}°C）"
+            if day is not None
+            else ""
+        )
+        bits = [
+            f"{weather_icon_md(item.now_icon)} *{escape_v2(city)}* {escape_v2(item.now_text or '')}",
+            f"*{escape_v2(format_weather_number(item.now_temp))}°C*{range_str}",
+        ]
+        if item.now_humidity is not None:
+            bits.append(f"湿 {escape_v2(item.now_humidity)}%")
+        if item.air_quality and item.air_quality.display_value:
+            bits.append(f"AQI {escape_v2(item.air_quality.display_value)}")
+        lines.append(" · ".join(bits))
+    lines.append("")
+    lines.append(f"_更新：{escape_v2(items[0].update_time.strftime('%m-%d %H:%M'))}_")
+    return "\n".join(lines)
+
+
+def get_compare_keyboard(
+    weathers: Sequence[WeatherData],
+    compare_token: str,
+) -> InlineKeyboardMarkup:
+    """Action keyboard under a multi-city comparison card."""
+    items = list(weathers)[:4]
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            styled_button("🪪 对比长图", style="primary", ui_icon="detail", callback_data=f"cmpcard|{compare_token}"),
+            InlineKeyboardButton("🔄 刷新对比", callback_data=f"cmpref|{compare_token}"),
+        ]
+    ]
+    city_buttons: list[InlineKeyboardButton] = []
+    for item in items:
+        short_name = item.location_name.split(",")[0].strip()[:8] or item.location_name[:8]
+        token = callback_location_token(short_name, item.coords)
+        city_buttons.append(
+            InlineKeyboardButton(f"🌤 {short_name}", callback_data=f"tq|{token}|default|0|0")
+        )
+    for idx in range(0, len(city_buttons), 2):
+        rows.append(city_buttons[idx : idx + 2])
+    return InlineKeyboardMarkup(rows)

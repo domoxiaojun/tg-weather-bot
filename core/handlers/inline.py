@@ -17,7 +17,7 @@ from telegram import (
 from telegram.constants import ParseMode
 
 from core.config import settings
-from core.handlers.common import BotDependencies, parse_location_and_view
+from core.handlers.common import BotDependencies, parse_location_and_view, parse_natural_query
 from core.handlers.special_queries import (
     SpecialQueryResult, extract_special_query,
     resolve_tide,
@@ -31,8 +31,8 @@ from services.telegram_rich import (
     paragraph,
     rich,
 )
-from utils.formatter import format_weather_response, get_weather_keyboard
-from utils.rich_formatter import build_weather_blocks
+from utils.formatter import format_compare_response, format_weather_response, get_weather_keyboard
+from utils.rich_formatter import build_compare_blocks, build_weather_blocks
 from utils.weather_icons import weather_icon_rich
 
 
@@ -201,6 +201,7 @@ class InlineHandlers:
                     "广州 24h — 逐小时",
                     "深圳 降水 — 降水预报",
                     "杭州 指数 — 生活指数",
+                    "北京 vs 上海 — 多城实时天气对比",
                     "AI 日报 — 选择日报结果，或点天气卡片上的 AI日报按钮",
                     "台风 / 台风 珠海 — 活跃台风与影响",
                     "潮汐 青岛 — 当日高低潮",
@@ -216,6 +217,7 @@ class InlineHandlers:
                 + "   • <code>广州 24h</code> - 逐小时\n"
                 + "   • <code>深圳 降水</code> - 降水预报\n"
                 + "   • <code>杭州 指数</code> - 生活指数\n"
+                + "   • <code>北京 vs 上海</code> - 多城天气对比\n"
                 + "   • AI 日报 - 选择日报结果，或点天气卡片上的 AI日报按钮\n"
                 + "   • <code>台风</code> / <code>台风 珠海</code> - 活跃台风\n"
                 + "   • <code>潮汐 青岛</code> - 当日高低潮"
@@ -248,9 +250,69 @@ class InlineHandlers:
                 parts = query.split()
                 special_mode, special_location = extract_special_query(parts)
                 if special_mode is None:
-                    parsed_location, view_type, start_day, days = parse_location_and_view(parts)
-                    if parsed_location:
-                        location_query = parsed_location
+                    natural = parse_natural_query(query)
+                    if natural is not None and natural.kind == "compare":
+                        from domain.models import WeatherData
+
+                        fetched = await asyncio.wait_for(
+                            asyncio.gather(
+                                *(
+                                    self.deps.weather_service.get_fused_weather(loc, profile="card")
+                                    for loc in natural.locations[:4]
+                                ),
+                                return_exceptions=True,
+                            ),
+                            timeout=8.0,
+                        )
+                        weathers: list[WeatherData] = []
+                        seen_coords: set[str] = set()
+                        for item in fetched:
+                            if isinstance(item, WeatherData) and item.coords not in seen_coords:
+                                seen_coords.add(item.coords)
+                                weathers.append(item)
+                        if len(weathers) >= 2:
+                            warmest = max(weathers, key=lambda w: w.now_temp)
+                            coolest = min(weathers, key=lambda w: w.now_temp)
+                            spread = round(warmest.now_temp - coolest.now_temp, 1)
+                            names = " vs ".join(w.location_name.split(",")[0].strip() for w in weathers)
+                            cmp_rich, cmp_plain = _article_variants(
+                                result_id=str(uuid4()),
+                                title=f"⚔️ {names} · 多城对比",
+                                description=(
+                                    f"最暖 {warmest.location_name.split(',')[0]} {warmest.now_temp:g}° · "
+                                    + f"最凉 {coolest.location_name.split(',')[0]} {coolest.now_temp:g}° · "
+                                    + f"温差 {spread:g}°"
+                                ),
+                                blocks=build_compare_blocks(weathers),
+                                fallback_text=format_compare_response(weathers),
+                                fallback_parse_mode=ParseMode.MARKDOWN_V2,
+                            )
+                            await self._answer(update, context, [cmp_rich], [cmp_plain], cache_time=15)
+                            return
+                        await self._answer_notice(
+                            update,
+                            context,
+                            title="⚠️ 多城对比数据不足",
+                            description="至少需要 2 个有效城市名称",
+                            heading_text="⚠️ 无法完成多城对比",
+                            detail="请检查城市名后重试，例如：北京 vs 上海",
+                            cache_time=10,
+                        )
+                        return
+                    if natural is not None and natural.kind in {"typhoon", "tide"}:
+                        special_mode = natural.kind
+                        special_location = natural.location or None
+                        if special_location:
+                            location_query = special_location
+                    elif natural is not None and natural.kind == "weather" and natural.location:
+                        location_query = natural.location
+                        view_type = natural.view_type
+                        start_day = natural.start_day
+                        days = natural.limit
+                    else:
+                        parsed_location, view_type, start_day, days = parse_location_and_view(parts)
+                        if parsed_location:
+                            location_query = parsed_location
                 elif special_location:
                     location_query = special_location
 
@@ -304,9 +366,31 @@ class InlineHandlers:
 
             summary_short = data.summary.split("\n")[0] if data.summary else ""
             if query:
-                _parsed_location, view_type, start_day, days = parse_weather_request(query.split(), data)
+                natural_local = parse_natural_query(query, data.local_today)
+                if natural_local is not None and natural_local.kind == "weather" and natural_local.location:
+                    view_type = natural_local.view_type
+                    start_day = natural_local.start_day + (
+                        (data.local_today - data.local_update_date).days if view_type == "daily" else 0
+                    )
+                    days = natural_local.limit
+                else:
+                    _parsed_location, view_type, start_day, days = parse_weather_request(query.split(), data)
+
+            desc_bits = [f"{data.now_text} {data.now_temp:g}°C"]
+            if data.now_feels_like is not None:
+                desc_bits[0] += f"（体感 {data.now_feels_like:g}°）"
+            if data.now_humidity is not None:
+                desc_bits.append(f"湿{data.now_humidity}%")
+            if data.air_quality and data.air_quality.display_value:
+                desc_bits.append(f"AQI {data.air_quality.display_value}")
+            if data.alerts:
+                desc_bits.append(f"⚠️{data.alerts[0].level or ''}预警")
+            elif summary_short:
+                desc_bits.append(summary_short[:22])
+            rich_desc = " · ".join(desc_bits)
+
             specs: list[tuple[str, str, str, str, int | None]] = [
-                ("default", f"🌤️ {data.location_name} · 实时", f"{data.now_text} {data.now_temp}°C · {summary_short[:35]}", "default", None),
+                ("default", f"🌤️ {data.location_name} · 实时", rich_desc, "default", None),
                 ("daily3", f"📅 {data.location_name} · 未来3天", "详细逐日预报", "daily", 3),
                 ("daily7", f"📅 {data.location_name} · 未来7天", "一周天气趋势", "daily", 7),
                 ("hourly12", f"⏰ {data.location_name} · 未来12小时", "逐小时预报", "hourly", 12),
@@ -410,7 +494,7 @@ class InlineHandlers:
                 context,
                 rich_results,
                 plain_results,
-                cache_time=1,
+                cache_time=15,
             )
 
         except asyncio.TimeoutError:

@@ -13,7 +13,8 @@ import math
 import os
 import struct
 import threading
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal, cast
@@ -580,9 +581,66 @@ def _cached_backdrop(atmosphere_name: str) -> Image.Image:
     return small.resize((CANVAS_W, CANVAS_H), Image.Resampling.BICUBIC)
 
 
+@lru_cache(maxsize=8)
+def _cached_scene_backdrop(
+    atmosphere_name: str,
+    panel_box: tuple[float, float, float, float],
+) -> Image.Image:
+    """Pre-render static atmospheric backdrop + main frosted glass panel once per atmosphere."""
+    canvas = _cached_backdrop(atmosphere_name).copy()
+    panel_px = (
+        sf(panel_box[0]),
+        sf(panel_box[1]),
+        sf(panel_box[2]),
+        sf(panel_box[3]),
+    )
+    draw_glass_panel(
+        canvas,
+        panel_px,
+        radius=26,
+        tint=(15, 24, 44, 134),
+        blur_radius=24,
+        border_color=(255, 255, 255, 42),
+        top_highlight=(255, 255, 255, 112),
+        shadow=True,
+    )
+    return canvas
+
+
+def create_scene_backdrop(
+    atmosphere_name: str,
+    panel_box: tuple[float, float, float, float],
+) -> Image.Image:
+    """Return a mutable copy of the cached backdrop with its frosted main glass panel."""
+    return _cached_scene_backdrop(atmosphere_name, panel_box).copy()
+
+
 def create_backdrop(atmosphere_name: str) -> Image.Image:
     """Return a mutable copy of the cached deep atmospheric gradient backdrop."""
     return _cached_backdrop(atmosphere_name).copy()
+
+
+@contextmanager
+def alpha_overlay(
+    canvas: Image.Image,
+    box: tuple[float, float, float, float],
+) -> Generator[tuple[ImageDraw.ImageDraw, int, int], None, None]:
+    """Allocate a tight RGBA patch for ``box``, yield ``(draw, x0, y0)``, and composite.
+
+    Pillow's ``ImageDraw.Draw(rgba_img, "RGBA")`` overwrites alpha channels on
+    RGBA canvases rather than blending; compositing a tight region patch gives
+    true alpha blending at a fraction of full-canvas memory.
+    """
+    x0 = max(0, int(math.floor(box[0])))
+    y0 = max(0, int(math.floor(box[1])))
+    x1 = min(canvas.width, int(math.ceil(box[2])) + 1)
+    y1 = min(canvas.height, int(math.ceil(box[3])) + 1)
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    patch = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(patch)
+    yield draw, x0, y0
+    canvas.alpha_composite(patch, dest=(x0, y0))
 
 
 def rounded_mask(size: tuple[int, int], radius: int) -> Image.Image:
@@ -631,6 +689,9 @@ def draw_glass_panel(
         return
 
     rad = min(s(radius), w // 2, h // 2)
+    # Gaussian blur is low-pass; blurring large panels at 1/4 scale is visually
+    # identical while cutting blur + resize work by ~4x.
+    blur_div = 4 if (w >= 400 or h >= 400) else 2
 
     if shadow:
         pad = s(22)
@@ -639,23 +700,29 @@ def draw_glass_panel(
         sx1 = min(canvas.width, x1 + pad)
         sy1 = min(canvas.height, y1 + pad + s(8))
         sw, sh = sx1 - sx0, sy1 - sy0
-        sh_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-        sh_draw = ImageDraw.Draw(sh_layer)
+        sh_div = 4 if (sw >= 400 or sh >= 400) else 2
+        small_w, small_h = max(2, sw // sh_div), max(2, sh // sh_div)
+        small_sh = Image.new("RGBA", (small_w, small_h), (0, 0, 0, 0))
+        sh_draw = ImageDraw.Draw(small_sh)
         sh_draw.rounded_rectangle(
-            (x0 - sx0, y0 - sy0 + s(6), x1 - sx0, y1 - sy0 + s(6)),
-            radius=rad,
+            (
+                (x0 - sx0) / sh_div,
+                (y0 - sy0 + s(6)) / sh_div,
+                (x1 - sx0) / sh_div,
+                (y1 - sy0 + s(6)) / sh_div,
+            ),
+            radius=max(1, rad // sh_div),
             fill=(2, 6, 18, 92),
         )
-        small_sh = sh_layer.resize((max(1, sw // 2), max(1, sh // 2)), Image.Resampling.BILINEAR)
-        small_sh = small_sh.filter(ImageFilter.GaussianBlur(radius=max(1, s(8))))
+        small_sh = small_sh.filter(ImageFilter.GaussianBlur(radius=max(1.0, s(16) / sh_div)))
         sh_layer = small_sh.resize((sw, sh), Image.Resampling.BILINEAR)
         canvas.alpha_composite(sh_layer, dest=(sx0, sy0))
 
-    # Blur background slice at 1/2 scale for fast, creamy glass diffusion
+    # Blur background slice at reduced scale for fast, creamy glass diffusion
     region = canvas.crop((x0, y0, x1, y1))
     if blur_radius > 0:
-        down = region.resize((max(2, w // 2), max(2, h // 2)), Image.Resampling.BILINEAR)
-        blurred = down.filter(ImageFilter.GaussianBlur(radius=max(1.0, sf(blur_radius) / 2.0)))
+        down = region.resize((max(2, w // blur_div), max(2, h // blur_div)), Image.Resampling.BILINEAR)
+        blurred = down.filter(ImageFilter.GaussianBlur(radius=max(1.0, sf(blur_radius) / blur_div)))
         frosted = blurred.resize((w, h), Image.Resampling.BILINEAR)
     else:
         frosted = region
@@ -666,7 +733,7 @@ def draw_glass_panel(
     glass.putalpha(mask)
     canvas.alpha_composite(glass, dest=(x0, y0))
 
-    # Crisp glass rim + specular top edge highlight on an overlay slice
+    # Crisp glass rim + specular top edge highlight drawn on the region slice
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
     od.rounded_rectangle(
@@ -879,6 +946,45 @@ def draw_dashed_line(
         pos += dash + gap
 
 
+def draw_batched_bar_glows(
+    canvas: Image.Image,
+    specs: Sequence[tuple[tuple[float, float, float, float], float, RGBColor, int]],
+) -> None:
+    """Render soft glow behind multiple bars with a single downscaled Gaussian blur."""
+    if not specs:
+        return
+    pad = s(18)
+    x0 = max(0, int(math.floor(min(box[0] for box, _, _, _ in specs))) - pad)
+    y0 = max(0, int(math.floor(min(box[1] for box, _, _, _ in specs))) - pad)
+    x1 = min(canvas.width, int(math.ceil(max(box[2] for box, _, _, _ in specs))) + pad)
+    y1 = min(canvas.height, int(math.ceil(max(box[3] for box, _, _, _ in specs))) + pad)
+    w, h = x1 - x0, y1 - y0
+    if w <= 4 or h <= 4:
+        return
+
+    div = 4
+    small_w, small_h = max(2, w // div), max(2, h // div)
+    layer = Image.new("RGBA", (small_w, small_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    for box, radius, color, alpha in specs:
+        bx0 = (box[0] - x0) / div
+        by0 = (box[1] - y0) / div
+        bx1 = (box[2] - x0) / div
+        by1 = (box[3] - y0) / div
+        bw = bx1 - bx0
+        bh = by1 - by0
+        if bw <= 0.5 or bh <= 0.5:
+            continue
+        draw.rounded_rectangle(
+            (bx0, by0, bx1, by1),
+            radius=min(sf(radius) / div, bw / 2.0, bh / 2.0),
+            fill=(*color, alpha),
+        )
+    blurred = layer.filter(ImageFilter.GaussianBlur(radius=max(1.0, s(12) / div)))
+    full = blurred.resize((w, h), Image.Resampling.BILINEAR)
+    canvas.alpha_composite(full, dest=(x0, y0))
+
+
 def draw_rounded_gradient_bar(
     canvas: Image.Image,
     box: tuple[float, float, float, float],
@@ -985,19 +1091,19 @@ def draw_glow_curve(
     local_pts = [(px - x0, py - y0) for px, py in points]
 
     if glow_alpha > 0 and glow_width > width:
-        gw_layer = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(gw_layer)
-        gw_px = max(2, s(glow_width))
+        bw_box, bh_box = x1 - x0, y1 - y0
+        div = 4 if (bw_box >= 320 or bh_box >= 320) else 2
+        small_w, small_h = max(2, bw_box // div), max(2, bh_box // div)
+        small = Image.new("RGBA", (small_w, small_h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(small)
+        gw_px = max(2, int(round(sf(glow_width) / div)))
+        scaled_pts = [(px / div, py / div) for px, py in local_pts]
         if dashed:
-            _draw_polyline_dashed(gd, local_pts, (*color, glow_alpha), gw_px, sf(dash_len), sf(gap_len))
+            _draw_polyline_dashed(gd, scaled_pts, (*color, glow_alpha), gw_px, sf(dash_len) / div, sf(gap_len) / div)
         else:
-            gd.line(local_pts, fill=(*color, glow_alpha), width=gw_px, joint="curve")
-        small = gw_layer.resize(
-            (max(2, (x1 - x0) // 2), max(2, (y1 - y0) // 2)),
-            Image.Resampling.BILINEAR,
-        )
-        small = small.filter(ImageFilter.GaussianBlur(radius=max(1, s(glow_width * 0.36))))
-        gw_layer = small.resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+            gd.line(scaled_pts, fill=(*color, glow_alpha), width=gw_px, joint="curve")
+        small = small.filter(ImageFilter.GaussianBlur(radius=max(1.0, sf(glow_width * 0.72) / div)))
+        gw_layer = small.resize((bw_box, bh_box), Image.Resampling.BILINEAR)
         canvas.alpha_composite(gw_layer, dest=(x0, y0))
 
     line_layer = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
@@ -1451,8 +1557,12 @@ def draw_weather_micro_icon(
 
 
 def export_png(canvas: Image.Image) -> bytes:
-    """Downsample 2x canvas to 1620x1080 RGB PNG bytes via LANCZOS."""
-    final = canvas.convert("RGB").resize((LOGICAL_W, LOGICAL_H), Image.Resampling.LANCZOS)
+    """Downsample 2x canvas to 1620x1080 RGB PNG bytes via LANCZOS.
+
+    Resizing before RGB conversion cuts the RGBA->RGB pixel work by 4x, and
+    zlib compress_level=2 delivers lossless output ~3x faster with minimal size delta.
+    """
+    final = canvas.resize((LOGICAL_W, LOGICAL_H), Image.Resampling.LANCZOS).convert("RGB")
     buf = io.BytesIO()
-    final.save(buf, format="PNG", compress_level=6)
+    final.save(buf, format="PNG", compress_level=2)
     return buf.getvalue()

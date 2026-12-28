@@ -1,13 +1,29 @@
-from core.handlers.common import parse_weather_request
+from core.handlers.common import (
+    BotDependencies,
+    fire_and_forget,
+    join_location_args,
+    last_location,
+    parse_chart_request,
+    parse_location_and_view,
+    parse_natural_query,
+    parse_weather_request,
+    recent_locations,
+    remember_location,
+)
 from domain.locations import parse_coordinates
-from domain.models import WeatherData
-from core.handlers.common import last_location
+from domain.models import TropicalStorm, WeatherData
 from adapters.qweather import profile_for_view
 from core.contexts import BotContext
-from typing import final
+from typing import TYPE_CHECKING, cast, final
+import asyncio
+import hashlib
 import io
+import re
 from datetime import datetime, timezone
 from html import escape
+
+if TYPE_CHECKING:
+    from core.handlers.report import ReportHandlers
 
 from loguru import logger
 from telegram import (
@@ -21,33 +37,38 @@ from telegram import (
 from telegram.constants import ChatAction, ChatType, ParseMode
 
 from core.config import settings
-from core.handlers.common import (
-    BotDependencies,
-    fire_and_forget,
-    join_location_args,
-    parse_chart_request,
-    parse_location_and_view,
-)
 from core.handlers.messages import send_photo, send_text, send_weather_view, topic_id
 from services.chart_cache import (
     ChartType,
     PreparedChart,
     CHART_PROFILES,
+    chart_render_stats,
+    compare_card_cache_key,
     get_cached_chart_file_id,
+    get_cached_media_file_id,
     get_chart_caption,
     normalize_chart_type,
     prepare_chart,
     remember_chart_file_id,
+    remember_media_file_id,
     render_chart_bytes_async,
+    render_compare_card_async,
+    render_tide_chart_async,
+    render_typhoon_chart_async,
+    tide_chart_cache_key,
+    typhoon_chart_cache_key,
+    warm_chart_bytes,
 )
-from services.telegram_rich import FEATURE_SEND, rich
-from services.visualizer import Visualizer
+from services.telegram_rich import FEATURE_SEND, RichBlock, bold, heading, paragraph, photo_block, rich
 from core.handlers.guide import GUIDE_DEFAULT_PAGE
 from utils.formatter import (
     callback_location_token,
+    format_compare_response,
+    get_compare_keyboard,
     get_weather_keyboard,
     styled_button,
 )
+from utils.rich_formatter import build_compare_blocks
 
 
 def _looks_like_coords(text: str) -> bool:
@@ -85,8 +106,21 @@ def select_auto_chart_type(data: WeatherData, view_type: str) -> str | None:
 
 @final
 class WeatherHandlers:
-    def __init__(self, deps: BotDependencies):
+    def __init__(self, deps: BotDependencies, report_handlers: "ReportHandlers | None" = None):
         self.deps = deps
+        self.report_handlers = report_handlers
+        self._compare_tokens: dict[str, tuple[str, ...]] = {}
+
+    def register_compare_locations(self, locations: list[str]) -> str:
+        cleaned = tuple(loc.strip() for loc in locations if loc.strip())[:4]
+        digest = hashlib.sha256("|".join(cleaned).encode("utf-8")).hexdigest()[:10]
+        if digest not in self._compare_tokens and len(self._compare_tokens) >= 128:
+            _ = self._compare_tokens.pop(next(iter(self._compare_tokens)), None)
+        self._compare_tokens[digest] = cleaned
+        return digest
+
+    def resolve_compare_locations(self, token: str) -> tuple[str, ...]:
+        return self._compare_tokens.get(token, ())
 
     async def prepare_auto_chart(self, data: WeatherData, view_type: str) -> PreparedChart | None:
         """Prepare the chart embedded in the same rich weather message."""
@@ -110,6 +144,7 @@ class WeatherHandlers:
         chat = update.effective_chat
         thread = topic_id(update)
         last = last_location(context.chat_data, context.user_data)
+        recents = recent_locations(context.chat_data, context.user_data, limit=4)
 
         # Quick-start card: the things a new user actually does next.
         if last.get("name"):
@@ -125,10 +160,25 @@ class WeatherHandlers:
                 styled_button("🔔 降雨提醒", style="success", callback_data="submy|rain"),
                 styled_button("📅 早安简报", callback_data="submy|daily"),
             ]
-        quick_keyboard = InlineKeyboardMarkup([
-            subscribe_row,
-            [styled_button("📖 使用指南", callback_data=f"help|{GUIDE_DEFAULT_PAGE}")],
-        ])
+        quick_rows: list[list[InlineKeyboardButton]] = [subscribe_row]
+        if len(recents) >= 2:
+            city_row = [
+                InlineKeyboardButton(
+                    f"🌤 {item['name'].split(',')[0][:6]}",
+                    callback_data=f"tq|{callback_location_token(item['name'], item['coords'])}|default|0|0",
+                )
+                for item in recents[:3]
+                if item.get("name")
+            ]
+            if city_row:
+                quick_rows.append(city_row)
+            quick_rows.append([
+                styled_button("⚔️ 一键对比常用城", style="primary", callback_data="cmpauto"),
+                styled_button("📖 使用指南", callback_data=f"help|{GUIDE_DEFAULT_PAGE}"),
+            ])
+        else:
+            quick_rows.append([styled_button("📖 使用指南", callback_data=f"help|{GUIDE_DEFAULT_PAGE}")])
+        quick_keyboard = InlineKeyboardMarkup(quick_rows)
 
         if chat and chat.type == ChatType.PRIVATE:
             # Message 1: how to query. (A reply keyboard cannot share a message
@@ -389,10 +439,63 @@ class WeatherHandlers:
 
         await self.send_weather(update, context, location_query, view_type, start_day, limit)
 
+    @staticmethod
+    async def _send_rich_with_optional_media(
+        update: Update,
+        context: BotContext,
+        *,
+        blocks: list[RichBlock],
+        fallback_html: str,
+        media_key: str = "",
+        cached_file_id: str | None = None,
+        png_bytes: bytes | None = None,
+        attach_name: str = "chart",
+        filename: str = "chart.png",
+        rich_caption: str = "",
+        fallback_caption: str = "",
+        insert_index: int = 2,
+    ) -> None:
+        """Send a Rich message with an optional embedded photo (file_id or multipart), with HTML+photo fallback."""
+        if update.effective_chat is None:
+            return
+        if rich.supports(FEATURE_SEND):
+            send_blocks = list(blocks)
+            attachments: dict[str, InputFile] | None = None
+            idx = min(insert_index, len(send_blocks))
+            if cached_file_id:
+                send_blocks.insert(idx, photo_block(cached_file_id, rich_caption))
+            elif png_bytes:
+                send_blocks.insert(idx, photo_block(f"attach://{attach_name}", rich_caption))
+                attachments = {attach_name: InputFile(io.BytesIO(png_bytes), filename=filename)}
+            sent = await rich.send_rich(
+                context.bot,
+                update.effective_chat.id,
+                blocks=send_blocks,
+                message_thread_id=topic_id(update),
+                attachments=attachments,
+            )
+            if sent is not None:
+                if png_bytes and not cached_file_id and media_key:
+                    await remember_media_file_id(media_key, sent)
+                return
+
+        _ = await send_text(update, context, fallback_html, parse_mode=ParseMode.HTML)
+        if cached_file_id or png_bytes:
+            photo_payload: str | InputFile = (
+                cached_file_id if cached_file_id else InputFile(io.BytesIO(png_bytes or b""), filename=filename)
+            )
+            sent_photo = await send_photo(
+                update,
+                context,
+                photo=photo_payload,
+                caption=fallback_caption or rich_caption,
+            )
+            if sent_photo is not None and png_bytes and not cached_file_id and media_key:
+                await remember_media_file_id(media_key, sent_photo)
+
     async def typhoon(self, update: Update, context: BotContext):
-        """/typhoon [城市] - 当前活跃台风，并判断对该地点的影响"""
-        from services.telegram_rich import FEATURE_SEND, rich
-        from services.typhoon import assess_storms, format_threat_summary
+        """/typhoon [城市] - 并行查询当前活跃台风与地点影响，并在 Rich 消息中单消息嵌入路径图。"""
+        from services.typhoon import assess_storms, format_threat_summary, storm_type_label
         from utils.rich_formatter import build_active_typhoon_blocks, build_typhoon_push_blocks
 
         if not settings.enable_typhoon_alerts:
@@ -405,14 +508,40 @@ class WeatherHandlers:
             context,
             context.bot.send_chat_action(chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.TYPING),
         )
+
+        # Resolve target location upfront so storm list and location weather can fetch in parallel.
+        location = join_location_args(list(context.args)) if context.args else None
+        if not location and context.chat_data:
+            last = last_location(context.chat_data, context.user_data)
+            location = last["coords"] or None
+
+        async def _fetch_location_weather() -> WeatherData | None:
+            if not location:
+                return None
+            try:
+                return await self.deps.weather_service.get_fused_weather(location, profile="rain")
+            except Exception as e:
+                logger.debug(f"Typhoon location lookup failed: {e}")
+                return None
+
+        storms_task = asyncio.create_task(
+            self.deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
+        )
+        loc_task = asyncio.create_task(_fetch_location_weather())
         try:
-            storms = await self.deps.weather_service.qweather.get_active_storms(settings.typhoon_basin)
+            storms = await storms_task
         except Exception as e:
+            if not loc_task.done():
+                _ = loc_task.cancel()
+                _ = await asyncio.gather(loc_task, return_exceptions=True)
             logger.error(f"Typhoon lookup failed: {e}")
             _ = await send_text(update, context, "❌ 台风数据获取失败，请稍后再试。")
             return
 
         if not storms:
+            if not loc_task.done():
+                _ = loc_task.cancel()
+                _ = await asyncio.gather(loc_task, return_exceptions=True)
             _ = await send_text(
                 update,
                 context,
@@ -421,41 +550,46 @@ class WeatherHandlers:
             )
             return
 
-        # With a location we can say whether it actually reaches the user.
-        location = join_location_args(list(context.args)) if context.args else None
-        if not location and context.chat_data:
-            last = last_location(context.chat_data)
-            location = last["coords"] or None
-
+        data = await loc_task
         threats = []
         location_name = ""
-        if location:
-            try:
-                data = await self.deps.weather_service.get_fused_weather(location, profile="rain")
-            except Exception as e:
-                logger.debug(f"Typhoon location lookup failed: {e}")
-                data = None
-            if data is not None:
-                location_name = data.location_name
-                coords = parse_coordinates(data.coords)
-                if coords is not None:
-                    threats = assess_storms(storms, coords[0], coords[1])
+        user_lon: float | None = None
+        user_lat: float | None = None
+        if data is not None:
+            location_name = data.location_name
+            coords = parse_coordinates(data.coords)
+            if coords is not None:
+                user_lon, user_lat = coords
+                threats = assess_storms(storms, user_lon, user_lat)
+
+        async def _prepare_storm_media(storm: TropicalStorm) -> tuple[str, str | None, bytes | None]:
+            key = typhoon_chart_cache_key(storm, user_lon, user_lat)
+            if not settings.enable_weather_plots:
+                return key, None, None
+            cached_fid = await get_cached_media_file_id(key)
+            if cached_fid:
+                return key, cached_fid, None
+            png = await render_typhoon_chart_async(storm, user_lon, user_lat)
+            return key, None, png
 
         if threats:
             for threat in threats[:2]:
-                blocks = build_typhoon_push_blocks(threat, location_name)
-                if rich.supports(FEATURE_SEND):
-                    sent = await rich.send_rich(
-                        context.bot, update.effective_chat.id, message_thread_id=topic_id(update), blocks=blocks
-                    )
-                    if sent is not None:
-                        continue
-                _ = await send_text(
+                ty_key, cached_fid, ty_png = await _prepare_storm_media(threat.storm)
+                await self._send_rich_with_optional_media(
                     update,
                     context,
-                    f"🌀 <b>{escape(format_threat_summary(threat))}</b>\n"
-                    + f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km",
-                    parse_mode=ParseMode.HTML,
+                    blocks=build_typhoon_push_blocks(threat, location_name),
+                    fallback_html=(
+                        f"🌀 <b>{escape(format_threat_summary(threat))}</b>\n"
+                        + f"{escape(location_name)} · 距中心约 {threat.distance_km:.0f}km"
+                    ),
+                    media_key=ty_key,
+                    cached_file_id=cached_fid,
+                    png_bytes=ty_png,
+                    attach_name="typhoon_chart",
+                    filename="typhoon.png",
+                    rich_caption=f"{threat.storm.display_name} 路径图",
+                    fallback_caption=f"🌀 {threat.storm.display_name} 路径图",
                 )
             return
 
@@ -463,8 +597,6 @@ class WeatherHandlers:
         for storm in storms:
             bits = [f"• <b>{escape(storm.display_name)}</b>"]
             if storm.now is not None:
-                from services.typhoon import storm_type_label
-
                 bits.append(storm_type_label(storm.now.type))
                 bits.append(f"{storm.now.lat:.1f}°N {storm.now.lon:.1f}°E")
             lines.append(" · ".join(bits))
@@ -475,21 +607,30 @@ class WeatherHandlers:
             )
         else:
             lines.append("\n发送 /typhoon 城市 可判断对该地点的影响。")
-        if rich.supports(FEATURE_SEND):
-            sent = await rich.send_rich(
-                context.bot,
-                update.effective_chat.id,
-                blocks=build_active_typhoon_blocks(storms, location_name),
-                message_thread_id=topic_id(update),
-            )
-            if sent is not None:
-                return
-        _ = await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
+
+        lead_storm = next((s for s in storms if s.now is not None or s.track or s.forecast), None)
+        lead_key = ""
+        lead_fid: str | None = None
+        lead_png: bytes | None = None
+        if lead_storm is not None:
+            lead_key, lead_fid, lead_png = await _prepare_storm_media(lead_storm)
+
+        await self._send_rich_with_optional_media(
+            update,
+            context,
+            blocks=build_active_typhoon_blocks(storms, location_name),
+            fallback_html="\n".join(lines),
+            media_key=lead_key,
+            cached_file_id=lead_fid,
+            png_bytes=lead_png,
+            attach_name="typhoon_chart",
+            filename="typhoon.png",
+            rich_caption=f"{lead_storm.display_name} 路径图" if lead_storm is not None else "",
+            fallback_caption=f"🌀 {lead_storm.display_name} 路径图" if lead_storm is not None else "",
+        )
 
     async def tide(self, update: Update, context: BotContext):
         """/tide [城市] - 最近潮汐站的当日高低潮"""
-        from services.chart_cache import run_chart_render
-        from services.telegram_rich import FEATURE_SEND, photo_block, rich
         from utils.rich_formatter import build_tide_blocks
 
         if not settings.enable_tide:
@@ -498,7 +639,7 @@ class WeatherHandlers:
 
         location = join_location_args(list(context.args)) if context.args else None
         if not location and context.chat_data:
-            last = last_location(context.chat_data)
+            last = last_location(context.chat_data, context.user_data)
             location = last["coords"] or None
         if not location:
             _ = await send_text(update, context, "请提供城市或位置，例如：/tide 青岛")
@@ -551,28 +692,13 @@ class WeatherHandlers:
             _ = await send_text(update, context, "🌊 最近的潮汐站暂无当日数据，请稍后再试。")
             return
 
-        blocks = build_tide_blocks(forecast)
-        chart = None
+        tide_key = tide_chart_cache_key(forecast)
+        cached_fid: str | None = None
+        chart: bytes | None = None
         if settings.enable_weather_plots:
-            chart = await run_chart_render(Visualizer.draw_tide_chart, forecast)
-
-        if rich.supports(FEATURE_SEND):
-            attachments: dict[str, InputFile] | None = None
-            send_blocks = list(blocks)
-            if chart:
-                send_blocks.insert(2, photo_block("attach://tide_chart", "潮位曲线"))
-                attachments = {"tide_chart": InputFile(io.BytesIO(chart), filename="tide.png")}
-            if (
-                await rich.send_rich(
-                    context.bot,
-                    update.effective_chat.id,
-                    blocks=send_blocks,
-                    message_thread_id=topic_id(update),
-                    attachments=attachments,
-                )
-                is not None
-            ):
-                return
+            cached_fid = await get_cached_media_file_id(tide_key)
+            if not cached_fid:
+                chart = await render_tide_chart_async(forecast)
 
         lines = [f"🌊 <b>{escape(forecast.station.name)} 潮汐</b> · {forecast.date.strftime('%m-%d')}"]
         for item in forecast.extremes:
@@ -580,26 +706,319 @@ class WeatherHandlers:
             lines.append(f"{item.time.strftime('%H:%M')} {label} {item.height:.2f} m")
         if not forecast.extremes:
             lines.append("该站当日没有高低潮数据")
-        _ = await send_text(update, context, "\n".join(lines), parse_mode=ParseMode.HTML)
-        if chart:
-            _ = await send_photo(
-                update,
-                context,
-                photo=InputFile(io.BytesIO(chart), filename="tide.png"),
-                caption=f"🌊 {forecast.station.name} 潮位曲线",
-            )
+
+        await self._send_rich_with_optional_media(
+            update,
+            context,
+            blocks=build_tide_blocks(forecast),
+            fallback_html="\n".join(lines),
+            media_key=tide_key,
+            cached_file_id=cached_fid,
+            png_bytes=chart,
+            attach_name="tide_chart",
+            filename="tide.png",
+            rich_caption="潮位曲线",
+            fallback_caption=f"🌊 {forecast.station.name} 潮位曲线",
+        )
 
     async def handle_private_text(self, update: Update, context: BotContext):
-        """私聊里直接发城市名即可查天气（支持"北京 明天"等参数写法）。"""
+        """私聊里直接发城市名或自然口语即可直达天气、卡片、图表、日报与多城对比。"""
         message = update.effective_message
         if message is None or not message.text:
             return
         text = message.text.strip()
-        # 太长/多行/明显闲聊句子安静忽略，放宽到 48 字符以覆盖完整中文区县与英文城市名。
-        if not text or len(text) > 48 or "\n" in text or any(ch in text for ch in "。！？!?"):
+        # 太长/多行/明显句号或感叹句闲聊安静忽略；保留以问号结尾的简短天气提问。
+        if not text or len(text) > 48 or "\n" in text or any(ch in text for ch in "。！!"):
+            return
+
+        natural = parse_natural_query(text)
+        if natural is not None:
+            if natural.kind == "cities":
+                await self.cities(update, context)
+                return
+            if natural.kind == "compare":
+                if natural.locations:
+                    fire_and_forget(context, message.set_reaction("👀"))
+                    _ = await self.send_compare(update, context, list(natural.locations))
+                else:
+                    context.args = []
+                    await self.compare(update, context)
+                return
+            if natural.kind == "card":
+                fire_and_forget(context, message.set_reaction("👀"))
+                await self._send_chart_for_location(update, context, natural.location, "card")
+                return
+            if natural.kind == "chart":
+                fire_and_forget(context, message.set_reaction("👀"))
+                await self._send_chart_for_location(
+                    update, context, natural.location, normalize_chart_type(natural.chart_type)
+                )
+                return
+            if natural.kind == "report" and self.report_handlers is not None:
+                context.args = [natural.location]
+                await self.report_handlers.report(update, context)
+                return
+            if natural.kind == "typhoon":
+                context.args = [natural.location] if natural.location else []
+                await self.typhoon(update, context)
+                return
+            if natural.kind == "tide":
+                context.args = [natural.location]
+                await self.tide(update, context)
+                return
+            if natural.kind == "weather" and natural.location:
+                fire_and_forget(context, message.set_reaction("👀"))
+                if not _looks_like_coords(natural.location):
+                    if await self._offer_geo_choices(
+                        update, context, natural.location, natural.view_type, natural.start_day, natural.limit
+                    ):
+                        return
+                await self.send_weather(
+                    update,
+                    context,
+                    natural.location,
+                    view_type=natural.view_type,
+                    start_day=natural.start_day,
+                    limit=natural.limit,
+                )
+                return
+
+        if any(ch in text for ch in "？?"):
             return
         context.args = text.split()
         await self.handle_weather_request(update, context)
+
+    async def cities(self, update: Update, context: BotContext) -> None:
+        """/cities - 常用城市与已订阅城市一键切换和对比面板。"""
+        if update.effective_chat is None:
+            return
+        from domain.subscriptions import list_subscriptions
+
+        merged: list[tuple[str, str, bool]] = []
+        seen: set[str] = set()
+        subscribed_keys: set[str] = set()
+        if context.chat_data is not None:
+            for kind in ("rain", "daily"):
+                for rec in list_subscriptions(context.chat_data, kind):
+                    q_key = (rec["query"] or rec["location"]).strip().casefold()
+                    if q_key:
+                        subscribed_keys.add(q_key)
+                    if q_key and q_key not in seen:
+                        seen.add(q_key)
+                        merged.append((rec["location"], rec["query"], True))
+
+        recents = recent_locations(context.chat_data, context.user_data, limit=5)
+        for item in recents:
+            key = (item["coords"] or item["name"]).strip().casefold()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append((item["name"] or item["coords"], item["coords"] or item["name"], key in subscribed_keys))
+
+        merged = merged[:6]
+        if not merged:
+            _ = await send_text(
+                update,
+                context,
+                "📍 还没有常用城市记录。\n直接发送城市名（如 <code>北京</code>）查一次天气，系统会自动帮你记住。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        rows: list[list[InlineKeyboardButton]] = []
+        city_btns: list[InlineKeyboardButton] = []
+        for name, query_val, is_sub in merged:
+            short = name.split(",")[0].strip()[:8] or name[:8]
+            prefix = "🔔 " if is_sub else "🌤 "
+            token = callback_location_token(short, query_val)
+            city_btns.append(InlineKeyboardButton(f"{prefix}{short}", callback_data=f"tq|{token}|default|0|0"))
+        for idx in range(0, len(city_btns), 2):
+            rows.append(city_btns[idx : idx + 2])
+
+        footer_row: list[InlineKeyboardButton] = []
+        if len(merged) >= 2:
+            cmp_token = self.register_compare_locations([q for _, q, _ in merged[:4]])
+            footer_row.append(styled_button("⚔️ 对比前几城", style="primary", callback_data=f"cmpref_new|{cmp_token}"))
+        if recents:
+            footer_row.append(InlineKeyboardButton("🧹 清空历史", callback_data="clearcities"))
+        if footer_row:
+            rows.append(footer_row)
+
+        keyboard = InlineKeyboardMarkup(rows)
+        if rich.supports(FEATURE_SEND):
+            desc = " · ".join(f"{'🔔' if is_sub else '📍'}{name.split(',')[0]}" for name, _, is_sub in merged)
+            sent = await rich.send_rich(
+                context.bot,
+                update.effective_chat.id,
+                blocks=[
+                    heading([bold("📍 常用城市快捷面板")], size=3),
+                    paragraph(desc),
+                    paragraph("点击任意城市一键查天气，或直接横向对比。"),
+                ],
+                message_thread_id=topic_id(update),
+                reply_markup=keyboard,
+            )
+            if sent is not None:
+                return
+        names_html = " · ".join(escape(name.split(",")[0]) for name, _, _ in merged)
+        _ = await send_text(
+            update,
+            context,
+            f"📍 <b>常用城市快捷面板</b>\n{names_html}\n\n点击下方按钮一键查天气或对比：",
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+
+    async def compare(self, update: Update, context: BotContext) -> None:
+        """/compare 城市1 城市2 [城市3] [城市4] -> 并行对比多城天气与温标长图。"""
+        if update.effective_chat is None:
+            return
+        raw_args = list(context.args) if context.args else []
+        locations: list[str] = []
+        if raw_args:
+            joined = " ".join(raw_args)
+            locations = [
+                part.strip(" ，,、")
+                for part in re.split(r"[\s,，、]+|\bvs\.?\b|对比", joined, flags=re.IGNORECASE)
+                if part.strip(" ，,、")
+            ]
+        else:
+            recents = recent_locations(context.chat_data, context.user_data, limit=4)
+            locations = [item["coords"] or item["name"] for item in recents if item.get("coords") or item.get("name")]
+
+        if len(locations) < 2:
+            _ = await send_text(
+                update,
+                context,
+                "⚠️ 请提供 2–4 个城市进行对比。\n\n"
+                + "示例：\n"
+                + "• <code>/compare 北京 上海 深圳</code>\n"
+                + "• 私聊可直接发：<code>北京 vs 上海</code>\n"
+                + "• 查过 2 个以上城市后可直接发 <code>/compare</code> 对比常用城",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        message = update.effective_message
+        if message:
+            fire_and_forget(context, message.set_reaction("👀"))
+        _ = await self.send_compare(update, context, locations[:4])
+
+    async def send_compare(
+        self,
+        update: Update,
+        context: BotContext,
+        locations: list[str],
+        *,
+        refresh_qweather: bool = False,
+    ) -> list[WeatherData]:
+        """Fetch 2–4 cities in parallel and render a unified comparison card."""
+        if update.effective_chat is None:
+            return []
+        targets = [loc.strip() for loc in locations if loc.strip()][:4]
+        if len(targets) < 2:
+            return []
+        fire_and_forget(
+            context,
+            context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, message_thread_id=topic_id(update), action=ChatAction.TYPING
+            ),
+        )
+        results = await asyncio.gather(
+            *(
+                self.deps.weather_service.get_fused_weather(
+                    loc, profile="card", refresh_qweather=refresh_qweather
+                )
+                for loc in targets
+            ),
+            return_exceptions=True,
+        )
+        weathers: list[WeatherData] = []
+        seen_coords: set[str] = set()
+        for item in results:
+            if isinstance(item, WeatherData) and item.coords not in seen_coords:
+                seen_coords.add(item.coords)
+                weathers.append(item)
+        if len(weathers) < 2:
+            _ = await send_text(
+                update,
+                context,
+                "⚠️ 至少需要成功获取到 2 个不同城市的天气才能对比，请检查城市名后重试。",
+            )
+            return weathers
+
+        token = self.register_compare_locations([w.coords for w in weathers])
+        keyboard = get_compare_keyboard(weathers, token)
+        if rich.supports(FEATURE_SEND):
+            sent = await rich.send_rich(
+                context.bot,
+                update.effective_chat.id,
+                blocks=build_compare_blocks(weathers),
+                message_thread_id=topic_id(update),
+                reply_markup=keyboard,
+            )
+            if sent is not None:
+                if settings.enable_weather_plots:
+                    fire_and_forget(context, render_compare_card_async(weathers))
+                return weathers
+        _ = await send_text(
+            update,
+            context,
+            format_compare_response(weathers),
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=keyboard,
+        )
+        if settings.enable_weather_plots:
+            fire_and_forget(context, render_compare_card_async(weathers))
+        return weathers
+
+    async def send_compare_card_image(
+        self,
+        update: Update,
+        context: BotContext,
+        locations: list[str],
+    ) -> bool:
+        """Render and send a dark frosted-glass multi-city comparison PNG (with PNG + file_id cache)."""
+        if update.effective_chat is None:
+            return False
+        targets = [loc.strip() for loc in locations if loc.strip()][:4]
+        if len(targets) < 2:
+            return False
+        results = await asyncio.gather(
+            *(self.deps.weather_service.get_fused_weather(loc, profile="card") for loc in targets),
+            return_exceptions=True,
+        )
+        weathers = [item for item in results if isinstance(item, WeatherData)]
+        if len(weathers) < 2:
+            return False
+        token = self.register_compare_locations([w.coords for w in weathers])
+        keyboard = get_compare_keyboard(weathers, token)
+        cmp_key = compare_card_cache_key(weathers)
+        cached_fid = await get_cached_media_file_id(cmp_key)
+        if cached_fid:
+            sent = await send_photo(
+                update,
+                context,
+                photo=cached_fid,
+                caption="🪪 多城天气对比卡片",
+                reply_markup=keyboard,
+            )
+            if sent is not None:
+                return True
+        png_bytes = await render_compare_card_async(weathers)
+        if not png_bytes:
+            return False
+        sent = await send_photo(
+            update,
+            context,
+            photo=InputFile(io.BytesIO(png_bytes), filename="compare_weather.png"),
+            caption="🪪 多城天气对比卡片",
+            reply_markup=keyboard,
+        )
+        if sent is not None:
+            await remember_media_file_id(cmp_key, sent)
+            return True
+        return False
 
     async def handle_write_access_allowed(self, update: Update, context: BotContext) -> None:
         """Welcome users invited via Bot API 10.5 ``https://t.me/botinvite/...`` links."""
@@ -625,15 +1044,40 @@ class WeatherHandlers:
         provider_obj = self.deps.llm_service.provider
         llm_label = f"{settings.llm_provider}/{getattr(provider_obj, 'model', 'none')}" if provider_obj else "disabled"
         cache_stats = cache.stats()
+        render_stats = chart_render_stats()
+        fused_metrics_fn = cast(object, getattr(self.deps.weather_service, "metrics", None))
+        fused_metrics = as_object(fused_metrics_fn()) if callable(fused_metrics_fn) else {}
+        qw_metrics_fn = cast(object, getattr(self.deps.weather_service.qweather, "metrics", None))
+        qw_metrics = as_object(qw_metrics_fn()) if callable(qw_metrics_fn) else {}
         lines = [
             "🩺 <b>DomoWeather 诊断摘要</b>",
             f"• 总体状态：<code>{escape(str(snapshot.get('status', 'unknown')))}</code>",
-            f"• 缓存后端：<code>{escape(str(cache_stats['backend']))}</code>（命中 {cache_stats['hits']} / 未命中 {cache_stats['misses']}）",
+            (
+                f"• 数据缓存：<code>{escape(str(cache_stats['backend']))}</code>"
+                + f"（命中率 {cache_stats['hit_rate_pct']}% · {cache_stats['hits']}/{cache_stats['misses']} · 单飞合并 {cache_stats['single_flight_joins']}）"
+            ),
+            (
+                f"• 渲染引擎：<code>{render_stats['workers']} workers</code>"
+                + f"（PNG 缓存 {render_stats['png_cache_items']} 项 / {render_stats['png_cache_kb']}KB · "
+                + f"命中率 {render_stats['png_hit_rate_pct']}% · 均耗 {render_stats['avg_render_ms']}ms）"
+            ),
             f"• LLM：{escape(llm_label)}",
             f"• 彩云融合：<code>{'ON' if settings.enable_caiyun_api and settings.caiyun_api_token else 'OFF'}</code>",
             f"• Bot API 降级能力：{escape(', '.join(unsupported))}",
             f"• 订阅总会话数：<code>{len(context.application.chat_data)}</code>",
         ]
+        if fused_metrics:
+            lines.insert(
+                3,
+                f"• 融合热缓存：<code>{fused_metrics.get('items', 0)} 项</code>"
+                + f"（命中率 {fused_metrics.get('hit_rate_pct', 0.0)}% · 超集复用 {fused_metrics.get('superset_hits', 0)} 次）",
+            )
+        if qw_metrics:
+            lines.insert(
+                4,
+                f"• QWeather 上游：<code>{qw_metrics.get('success', 0)}/{qw_metrics.get('requests', 0)}</code>"
+                + f"（平均延迟 {qw_metrics.get('avg_ms', 0.0)}ms）",
+            )
         jobs = as_object(snapshot.get("jobs"))
         if jobs:
             lines.append("• 定时任务：")
@@ -739,14 +1183,7 @@ class WeatherHandlers:
             )
             return
 
-        saved_loc = {
-            "coords": data.coords,
-            "name": data.location_name,
-        }
-        if context.chat_data is not None:
-            context.chat_data["last_location"] = saved_loc
-        if context.user_data is not None:
-            context.user_data["last_location"] = dict(saved_loc)
+        remember_location(context.chat_data, context.user_data, data.location_name, data.coords)
 
         if context.args and view_type == "daily":
             _, local_view, local_start, local_limit = parse_weather_request(list(context.args), data)
@@ -770,6 +1207,10 @@ class WeatherHandlers:
                 reply_markup=keyboard,
                 chart=chart,
             )
+            # Zero-cost speculative PNG warmup in background while the user
+            # reads the text card: tapping 「🪪 天气卡片」 renders in ~0 ms.
+            if view_type == "default" and settings.enable_weather_plots and context.application.running:
+                fire_and_forget(context, warm_chart_bytes(data, "card"))
         except Exception as e:
             logger.error(f"Reply failed: {e}")
             try:

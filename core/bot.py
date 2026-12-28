@@ -6,7 +6,7 @@ from copy import deepcopy
 
 from loguru import logger
 from telegram import BotCommand, BotCommandScope, Update, __version__ as ptb_version
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import cast
 from domain.payloads import ObjectMap
 from telegram.constants import BOT_API_VERSION
@@ -69,6 +69,8 @@ def weather_commands() -> list[BotCommand]:
     return [
         BotCommand("tq", "天气查询 - /tq [城市] [参数]"),
         BotCommand("card", "天气卡片 - /card [城市]"),
+        BotCommand("compare", "多城对比 - /compare 北京 上海"),
+        BotCommand("cities", "常用城市 - 一键切城与对比"),
         BotCommand("chart", "趋势图 - /chart [城市] [daily|rain|minutely|card]"),
         BotCommand("report", "AI天气日报 - /report [城市]"),
         BotCommand("typhoon", "台风查询 - /typhoon [城市]"),
@@ -127,26 +129,27 @@ async def _register_bot_commands(application: BotApplication):
     # a long list clutters the group command popup.
     group_commands = [*weather_commands(), *_subscription_commands()]
 
-    try:
-        await _set_commands(application, private_commands, BotCommandScopeAllPrivateChats())
-        await _set_commands(application, group_commands, BotCommandScopeAllGroupChats())
-        # Default scope covers channels and anything Telegram adds later.
-        await _set_commands(application, private_commands)
-        logger.info("✅ Bot命令已按私聊/群聊分别注册到Telegram")
-    except Exception as error:
-        logger.warning(f"命令注册失败: {error}")
-
-    # Profile texts: what users see when they find the bot but have not started it.
-    for setter, value, label in (
-        (application.bot.set_my_short_description, BOT_SHORT_DESCRIPTION, "短描述"),
-        (application.bot.set_my_description, BOT_DESCRIPTION, "描述"),
-    ):
+    async def _reg_commands() -> None:
         try:
-            _ = await setter(value)
+            _ = await asyncio.gather(
+                _set_commands(application, private_commands, BotCommandScopeAllPrivateChats()),
+                _set_commands(application, group_commands, BotCommandScopeAllGroupChats()),
+                _set_commands(application, private_commands),
+            )
+            logger.info("✅ Bot命令已按私聊/群聊分别注册到Telegram")
+        except Exception as error:
+            logger.warning(f"命令注册失败: {error}")
+
+    async def _reg_profile(setter: object, value: str, label: str) -> None:
+        try:
+            call = cast(Callable[[str], Awaitable[object]], setter)
+            _ = await call(value)
         except Exception as error:
             logger.warning(f"设置 Bot {label} 失败: {error}")
 
-    if settings.auto_sync_bot_settings:
+    async def _sync_settings() -> None:
+        if not settings.auto_sync_bot_settings:
+            return
         from services.telegram_rich import rich
 
         synced = await rich.set_my_settings(
@@ -162,7 +165,9 @@ async def _register_bot_commands(application: BotApplication):
         if synced:
             logger.info("✅ Bot API 10.5 setMySettings 已同步")
 
-    if settings.enable_guest_mode:
+    async def _check_guest_info() -> None:
+        if not settings.enable_guest_mode:
+            return
         from services.telegram_rich import rich
 
         info = await rich.get_bot_full_info(application.bot)
@@ -176,6 +181,14 @@ async def _register_bot_commands(application: BotApplication):
                 )
             if info.get("has_topic_sidebar"):
                 logger.info("✅ Telegram 私聊话题侧边栏（Bot API 10.5）已启用")
+
+    _ = await asyncio.gather(
+        _reg_commands(),
+        _reg_profile(application.bot.set_my_short_description, BOT_SHORT_DESCRIPTION, "短描述"),
+        _reg_profile(application.bot.set_my_description, BOT_DESCRIPTION, "描述"),
+        _sync_settings(),
+        _check_guest_info(),
+    )
 
 
 def create_app() -> BotApplication:
@@ -209,17 +222,24 @@ def create_app() -> BotApplication:
         from domain.subscriptions import validate_subscriptions
         if any("subscriptions_v2" not in data and ("subs" in data or "daily_subs" in data) for data in application.chat_data.values()):
             _ = preserve_pre_migration_backup(PERSISTENCE_PATH)
+        dirty_count = 0
         for chat_id, data in application.chat_data.items():
+            before = deepcopy(data)
             validate_subscriptions(data)
-            application.mark_data_for_update_persistence(chat_ids=chat_id)
-            await persistence.update_chat_data(chat_id, deepcopy(data))
-        await persistence.flush()
+            if data != before:
+                dirty_count += 1
+                application.mark_data_for_update_persistence(chat_ids=chat_id)
+                await persistence.update_chat_data(chat_id, deepcopy(data))
+        if dirty_count:
+            await persistence.flush()
         register_monitor(application, health)
         await health.start()
-        await _register_bot_commands(application)
-        await external_api.start()
+        _ = await asyncio.gather(
+            _register_bot_commands(application),
+            external_api.start(),
+            mcp_listener.start(),
+        )
         health.set_subsystem("external_api", "running" if settings.weather_api_enabled else "disabled")
-        await mcp_listener.start()
         health.set_subsystem("mcp", "running" if settings.weather_mcp_enabled else "disabled")
 
     async def close_resources(application: BotApplication):
@@ -265,8 +285,8 @@ def create_app() -> BotApplication:
     app.post_init = post_init
     app.post_shutdown = close_resources
 
-    weather = WeatherHandlers(deps)
     reports = ReportHandlers(deps)
+    weather = WeatherHandlers(deps, report_handlers=reports)
     inline = InlineHandlers(deps)
     guest = GuestHandlers(deps)
     subscriptions = SubscriptionHandlers(deps)
@@ -291,6 +311,8 @@ def create_app() -> BotApplication:
     app.add_handler(CommandHandler("diag", weather.diag))
     app.add_handler(CommandHandler("tq", weather.handle_weather_request))
     app.add_handler(CommandHandler("card", weather.card))
+    app.add_handler(CommandHandler("compare", weather.compare))
+    app.add_handler(CommandHandler("cities", weather.cities))
     app.add_handler(CommandHandler("chart", weather.chart))
     app.add_handler(CommandHandler("report", reports.report))
     app.add_handler(CommandHandler("typhoon", weather.typhoon))

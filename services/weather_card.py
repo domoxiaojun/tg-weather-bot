@@ -11,16 +11,18 @@ from __future__ import annotations
 
 import io
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Literal
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from domain.models import WarningAlert, WeatherData, normalize_warning_level
+from domain.models import HourlyForecast, WarningAlert, WeatherData, normalize_warning_level
 from services import chart_canvas as cc
+from services.visualizer import FloatArray, pchip_interpolate
 from services.weather_warnings import active_weather_warnings
 from utils.formatter import (
     display_summary_lines,
@@ -165,6 +167,7 @@ class _BentoItem:
     value: str
     badge: BadgeStyle | None = None
     trend: Literal["up", "down", "flat"] | None = None
+    gauge: tuple[Literal["humidity", "uv", "sun", "air"], float, bool] | None = None
 
 
 def _s(value: float) -> int:
@@ -352,6 +355,21 @@ def _alert_colors(level: str) -> tuple[RGBAColor, RGBAColor, RGBColor, RGBColor,
     )
 
 
+def _parse_hhmm_minutes(text: str | None) -> int | None:
+    if not text:
+        return None
+    parts = text.strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
 def _bento_items(data: WeatherData) -> list[_BentoItem]:
     day = data.get_current_daily_forecast()
     items: list[_BentoItem] = []
@@ -365,7 +383,15 @@ def _bento_items(data: WeatherData) -> list[_BentoItem]:
             )
 
     if data.now_humidity is not None:
-        items.append(_BentoItem(icon="humidity", label="湿度", value=f"{data.now_humidity}%"))
+        hum_ratio = max(0.0, min(1.0, float(data.now_humidity) / 100.0))
+        items.append(
+            _BentoItem(
+                icon="humidity",
+                label="湿度",
+                value=f"{data.now_humidity}%",
+                gauge=("humidity", hum_ratio, True),
+            )
+        )
 
     wind = _wind_text(data)
     if wind:
@@ -378,18 +404,38 @@ def _bento_items(data: WeatherData) -> list[_BentoItem]:
 
     if day is not None and day.uv_index not in (None, ""):
         uv_val, uv_badge = _uv_badge(day.uv_index)
+        uv_gauge: tuple[Literal["humidity", "uv", "sun", "air"], float, bool] | None = None
+        try:
+            uv_ratio = max(0.0, min(1.0, float(day.uv_index) / 12.0))
+            uv_gauge = ("uv", uv_ratio, True)
+        except (TypeError, ValueError):
+            uv_gauge = None
         items.append(
             _BentoItem(
                 icon="uv",
                 label="紫外线",
                 value=uv_val,
                 badge=uv_badge if uv_badge.text else None,
+                gauge=uv_gauge,
             )
         )
 
     if day is not None and (day.sunrise or day.sunset):
+        sun_gauge: tuple[Literal["humidity", "uv", "sun", "air"], float, bool] | None = None
+        sr_m = _parse_hhmm_minutes(day.sunrise)
+        ss_m = _parse_hhmm_minutes(day.sunset)
+        if sr_m is not None and ss_m is not None and ss_m > sr_m:
+            now_m = data.update_time.hour * 60 + data.update_time.minute
+            is_day = sr_m <= now_m <= ss_m
+            ratio = max(0.0, min(1.0, (now_m - sr_m) / float(ss_m - sr_m)))
+            sun_gauge = ("sun", ratio, is_day)
         items.append(
-            _BentoItem(icon="sun", label="日出 / 日落", value=f"{day.sunrise or '—'} / {day.sunset or '—'}")
+            _BentoItem(
+                icon="sun",
+                label="日出 / 日落",
+                value=f"{day.sunrise or '—'} / {day.sunset or '—'}",
+                gauge=sun_gauge,
+            )
         )
 
     if data.air_quality is not None:
@@ -397,8 +443,11 @@ def _bento_items(data: WeatherData) -> list[_BentoItem]:
         aqi_str = air.display_value
         value = f"AQI {aqi_str}" if aqi_str else (air.category or "")
         badge = air_badge_style(air.category) if aqi_str and air.category else None
+        air_gauge: tuple[Literal["humidity", "uv", "sun", "air"], float, bool] | None = None
+        if air.aqi is not None:
+            air_gauge = ("air", max(0.0, min(1.0, float(air.aqi) / 300.0)), True)
         if value:
-            items.append(_BentoItem(icon="air", label="空气质量", value=value, badge=badge))
+            items.append(_BentoItem(icon="air", label="空气质量", value=value, badge=badge, gauge=air_gauge))
 
     if (
         data.yesterday is not None
@@ -510,10 +559,11 @@ def _summary_lines(data: WeatherData) -> list[str]:
 # --- Backdrop, gradient, halo & vector icon drawing (2x canvas) ---
 
 
-def _create_card_backdrop(width: int, height: int, theme: _MoodTheme) -> Image.Image:
-    """Create a deep atmospheric gradient backdrop with radial mood orbs."""
-    bw = max(64, width // 4)
-    bh = max(64, height // 4)
+@lru_cache(maxsize=12)
+def _cached_mood_backdrop_small(mood: WeatherMood) -> Image.Image:
+    """Pre-compute the low-frequency atmospheric backdrop once per weather mood."""
+    theme = _MOOD_THEMES[mood]
+    bw, bh = 500, 620
     yy = np.linspace(0.0, 1.0, bh, dtype=np.float32)[:, None, None]
     c_top = np.array(theme.bg_top, dtype=np.float32)[None, None, :]
     c_mid = np.array(theme.bg_mid, dtype=np.float32)[None, None, :]
@@ -553,8 +603,100 @@ def _create_card_backdrop(width: int, height: int, theme: _MoodTheme) -> Image.I
     noise = rng.uniform(-0.85, 0.85, size=(bh, bw, 3)).astype(np.float32)
     rgb = np.clip(rgb + noise, 0.0, 255.0).astype(np.uint8)
     alpha = np.full((bh, bw, 1), 255, dtype=np.uint8)
-    small = Image.fromarray(np.concatenate([rgb, alpha], axis=2), mode="RGBA")
-    return small.resize((width, height), Image.Resampling.BICUBIC)
+    return Image.fromarray(np.concatenate([rgb, alpha], axis=2), mode="RGBA")
+
+
+def _create_card_backdrop(width: int, height: int, theme: _MoodTheme) -> Image.Image:
+    """Create a deep atmospheric gradient backdrop with cached mood orbs."""
+    # Backdrop is strictly low-frequency atmospheric gradients + subtle dither;
+    # BILINEAR upscale is visually indistinguishable from BICUBIC at ~2.5x speed.
+    return _cached_mood_backdrop_small(theme.mood).resize((width, height), Image.Resampling.BILINEAR)
+
+
+@lru_cache(maxsize=16)
+def _cached_card_scene(
+    mood: WeatherMood,
+    canvas_w: int,
+    canvas_h: int,
+    panel_x0: int,
+    panel_y0: int,
+    panel_w: int,
+    panel_h: int,
+    panel_radius: float,
+) -> Image.Image:
+    """Pre-composite backdrop + shadow + main frosted-glass panel per (mood, geometry)."""
+    theme = _MOOD_THEMES[mood]
+    canvas = _create_card_backdrop(canvas_w, canvas_h, theme)
+    cc.draw_glass_panel(
+        canvas,
+        (float(panel_x0), float(panel_y0), float(panel_x0 + panel_w), float(panel_y0 + panel_h)),
+        radius=panel_radius,
+        tint=_GLASS_PANEL_TINT,
+        blur_radius=24,
+        border_color=_GLASS_PANEL_BORDER,
+        top_highlight=_GLASS_PANEL_HIGHLIGHT,
+        shadow=True,
+    )
+    return canvas
+
+
+def _draw_bento_micro_gauge(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    kind: Literal["humidity", "uv", "sun", "air"],
+    ratio: float,
+    active: bool,
+) -> None:
+    """Render a sleek 5px Apple-Weather-grade micro gauge bar at the bottom of a Bento tile."""
+    x0, y0, x1, y1 = box
+    w = x1 - x0
+    h = max(4, y1 - y0)
+    if w < _s(40):
+        return
+    cy = (y0 + y1) / 2.0
+    r = max(0.0, min(1.0, ratio))
+    with cc.alpha_overlay(canvas, (x0, y0, x1, y1)) as (draw, ox, oy):
+        draw.rounded_rectangle((x0 - ox, y0 - oy, x1 - ox, y1 - oy), radius=h // 2, fill=(255, 255, 255, 26))
+
+    if kind == "humidity":
+        fill_w = max(h, int(round(w * r)))
+        stops: tuple[RGBColor, ...] = ((56, 189, 248), (125, 211, 252))
+        _draw_linear_gradient_bar(canvas, (x0, y0, x0 + fill_w, y1), stops)
+        cc.draw_glow_dot(canvas, x0 + fill_w - h / 2.0, cy, 3.0, (125, 211, 252), halo_alpha=75)
+    elif kind == "uv":
+        uv_stops: tuple[RGBColor, ...] = (
+            (52, 211, 153),
+            (56, 189, 248),
+            (250, 204, 21),
+            (251, 146, 60),
+            (244, 63, 94),
+        )
+        _draw_linear_gradient_bar(canvas, (x0, y0, x1, y1), uv_stops)
+        dot_x = x0 + h / 2.0 + r * max(0.0, w - h)
+        cc.draw_glow_dot(canvas, dot_x, cy, 3.4, cc.sample_gradient(uv_stops, r), halo_alpha=95)
+    elif kind == "air":
+        air_stops: tuple[RGBColor, ...] = (
+            (52, 211, 153),
+            (250, 204, 21),
+            (251, 146, 60),
+            (244, 63, 94),
+            (192, 132, 252),
+        )
+        _draw_linear_gradient_bar(canvas, (x0, y0, x1, y1), air_stops)
+        dot_x = x0 + h / 2.0 + r * max(0.0, w - h)
+        cc.draw_glow_dot(canvas, dot_x, cy, 3.4, cc.sample_gradient(air_stops, r), halo_alpha=95)
+    else:  # sun daylight progress
+        if active:
+            fill_w = max(h, int(round(w * r)))
+            sun_stops: tuple[RGBColor, ...] = ((251, 191, 36), (249, 115, 22))
+            _draw_linear_gradient_bar(canvas, (x0, y0, x0 + fill_w, y1), sun_stops)
+            dot_x = x0 + h / 2.0 + r * max(0.0, w - h)
+            cc.draw_glow_dot(canvas, dot_x, cy, 3.6, (253, 224, 71), halo_alpha=110)
+        else:
+            # Nighttime subtle indigo shimmer track
+            _draw_linear_gradient_bar(canvas, (x0, y0, x1, y1), ((30, 41, 78), (51, 65, 110)))
+            dot_x = x0 + h / 2.0 + (0.0 if r <= 0.0 else 1.0) * max(0.0, w - h)
+            cc.draw_glow_dot(canvas, dot_x, cy, 3.0, (129, 140, 248), halo_alpha=85)
 
 
 def _apply_radial_halo(
@@ -1141,6 +1283,146 @@ def _draw_value_line(
     return int(round(cur_x - x))
 
 
+def _draw_hourly_sparkline_strip(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    hours: Sequence[HourlyForecast],
+    accent: RGBColor,
+) -> None:
+    """Draw a sleek embedded 12-hour temperature & rain-chance sparkline card."""
+    x0, y0, x1, y1 = box
+    _draw_glass_box(
+        canvas,
+        box,
+        radius=_s(22),
+        fill=_GLASS_TILE_BG,
+        border=_GLASS_TILE_BORDER,
+        border_width=_s(1),
+        top_highlight=(255, 255, 255, 76),
+    )
+
+    pad_x = _s(26)
+    pad_top = _s(18)
+    count = len(hours)
+    temps = [float(h.temp) for h in hours]
+    t_min = min(temps)
+    t_max = max(temps)
+    span = max(2.0, t_max - t_min)
+    pops = [float(h.pop) if h.pop is not None else 0.0 for h in hours]
+    max_pop = max(pops) if pops else 0.0
+
+    # Header inside sparkline strip
+    cc.draw_glow_dot(canvas, x0 + pad_x + _s(4), y0 + pad_top + _s(10), 3.6, accent, ring_color=None, halo_alpha=95)
+    _ = _draw_text_top(
+        canvas,
+        x0 + pad_x + _s(16),
+        y0 + pad_top - _s(1),
+        f"未来 {count} 小时走势",
+        18.0,
+        _INK_SECONDARY,
+        bold=True,
+    )
+    right_bits = [f"{_fmt(round(t_min, 1))}° ~ {_fmt(round(t_max, 1))}°"]
+    if max_pop >= 40.0:
+        right_bits.append(f"峰值降概 {int(round(max_pop))}%")
+    right_txt = " · ".join(right_bits)
+    _ = cc.draw_text(canvas, x1 - pad_x, y0 + pad_top + _s(10), right_txt, 16.0, _INK_MUTED, anchor="rm")
+
+    # Inner plot coordinates (leave clear headroom for top temp labels and
+    # keep the curve cleanly above the bottom time tick labels).
+    px0 = float(x0 + pad_x + _s(16))
+    px1 = float(x1 - pad_x - _s(16))
+    py0 = float(y0 + _s(62))
+    py1 = float(y1 - _s(40))
+    plot_w = max(20.0, px1 - px0)
+    plot_h = max(20.0, py1 - py0)
+
+    def x_at(idx: float) -> float:
+        return px0 + (idx / max(1, count - 1)) * plot_w
+
+    def y_at(temp: float) -> float:
+        norm = (temp - t_min) / span
+        return py1 - (0.16 + norm * 0.56) * plot_h
+
+    # Subtle baseline & optional micro rain-chance bars hugging the bottom
+    with cc.alpha_overlay(canvas, (px0 - _s(6), py0, px1 + _s(6), py1 + _s(4))) as (od, ox, oy):
+        od.line([(px0 - ox, py1 - oy), (px1 - ox, py1 - oy)], fill=(255, 255, 255, 24), width=max(1, _s(1)))
+        if max_pop >= 30.0:
+            bar_w = max(_s(8), int(plot_w / max(1, count) * 0.36))
+            for idx, pop_v in enumerate(pops):
+                if pop_v < 30.0:
+                    continue
+                bx = x_at(float(idx)) - ox
+                bh = max(_s(5), (min(100.0, pop_v) / 100.0) * (plot_h * 0.46))
+                od.rounded_rectangle(
+                    (bx - bar_w / 2.0, py1 - bh - oy, bx + bar_w / 2.0, py1 - oy),
+                    radius=max(2, _s(3)),
+                    fill=(56, 189, 248, 108 if pop_v >= 50.0 else 64),
+                )
+
+    # Smooth PCHIP curve + translucent gradient area
+    xs_arr: FloatArray = np.arange(count, dtype=np.float64)
+    ys_arr: FloatArray = np.array(temps, dtype=np.float64)
+    smooth_x: FloatArray = np.linspace(0.0, float(count - 1), max(36, count * 10), dtype=np.float64)
+    smooth_y = pchip_interpolate(xs_arr, ys_arr, smooth_x)
+    pts = [(x_at(float(xv)), y_at(float(yv))) for xv, yv in zip(smooth_x, smooth_y)]
+
+    curve_col: RGBColor = (251, 146, 60) if t_max >= 26.0 else (56, 189, 248)
+    cc.draw_gradient_area(
+        canvas,
+        pts,
+        py1,
+        top_color=curve_col,
+        bottom_color=curve_col,
+        top_alpha=68,
+        bottom_alpha=0,
+    )
+    cc.draw_glow_curve(canvas, pts, curve_col, width=3.2, glow_width=9.0, glow_alpha=72, alpha=250)
+
+    # Key dots: Now + Peak High + Peak Low — always place labels above points
+    # so they never collide with the bottom hour axis ticks.
+    hi_i = max(range(count), key=lambda i: temps[i])
+    lo_i = min(range(count), key=lambda i: temps[i])
+    labeled_x: list[float] = []
+    for idx in sorted({0, hi_i, lo_i}):
+        px = x_at(float(idx))
+        py = y_at(temps[idx])
+        dot_col: RGBColor = (
+            (251, 146, 60) if idx == hi_i else (56, 189, 248) if idx == lo_i else (253, 224, 71)
+        )
+        cc.draw_glow_dot(canvas, px, py, 4.4, dot_col, halo_alpha=95)
+        if any(abs(px - prev_x) < _s(54) for prev_x in labeled_x):
+            continue
+        labeled_x.append(px)
+        anchor_lbl: cc.TextAnchor = "lb" if idx == 0 else "rb" if idx == count - 1 else "mb"
+        _ = cc.draw_text(
+            canvas,
+            px,
+            py - _s(11),
+            f"{_fmt(round(temps[idx], 1))}°",
+            15.0,
+            _INK_PRIMARY if idx in {0, hi_i} else (125, 211, 252),
+            bold=True,
+            anchor=anchor_lbl,
+        )
+
+    # Sparse bottom hour ticks (4 evenly spaced ticks)
+    tick_indices = sorted({0, count // 3, (2 * count) // 3, count - 1})
+    tick_y = py1 + _s(14)
+    for idx in tick_indices:
+        label = "现在" if idx == 0 else f"{hours[idx].time.strftime('%H')}时"
+        _ = cc.draw_text(
+            canvas,
+            x_at(float(idx)),
+            tick_y,
+            label,
+            14.0,
+            _INK_PRIMARY if idx == 0 else _INK_MUTED,
+            bold=(idx == 0),
+            anchor="mt",
+        )
+
+
 def card_warning_banners(
     data: WeatherData, *, as_of: datetime | None = None
 ) -> tuple[list[WarningAlert], int]:
@@ -1242,6 +1524,10 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
         )
     summary_h = (_s(30) + len(summary_lines) * _s(32)) if summary_lines else 0
 
+    # --- 4b. Optional Embedded 12h Temperature Sparkline Strip ---
+    spark_hours = list(data.hourly[:12]) if len(data.hourly) >= 4 else []
+    spark_h = _s(164) if spark_hours else 0
+
     # --- 5. Pre-measure Bento Grid ---
     bento_items = _bento_items(data)
     col_gap = _s(20)
@@ -1289,7 +1575,8 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
                     bold=True,
                 )
             extra_badge_row = _s(36) if (item.badge and not inline_badge) else 0
-            th = _s(22 + 28 + 14) + len(v_lines) * _s(38) + extra_badge_row + _s(22)
+            gauge_space = _s(18) if item.gauge is not None else 0
+            th = _s(22 + 28 + 14) + len(v_lines) * _s(38) + extra_badge_row + gauge_space + _s(22)
             row_max_h = max(row_max_h, th)
             row_layouts.append(_TileLayout(item=item, width=tw, height=th, value_lines=v_lines, inline_badge=inline_badge))
 
@@ -1322,6 +1609,8 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
         panel_content_h += overflow_gap + overflow_h
     if summary_h:
         panel_content_h += sec_gap + summary_h
+    if spark_h:
+        panel_content_h += sec_gap + spark_h
     if bento_total_h:
         panel_content_h += sec_gap + bento_total_h
     panel_content_h += _s(30) + footer_h + _s(_PAD_BOTTOM)
@@ -1332,18 +1621,17 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
     panel_y0 = _s(_OUTER_MARGIN)
     canvas_h_2x = panel_content_h + 2 * _s(_OUTER_MARGIN)
 
-    # --- Render Dark Atmospheric Backdrop + Frosted Glass Panel ---
-    canvas = _create_card_backdrop(canvas_w_2x, canvas_h_2x, theme)
-    cc.draw_glass_panel(
-        canvas,
-        (float(panel_x0), float(panel_y0), float(panel_x0 + panel_w_2x), float(panel_y0 + panel_content_h)),
-        radius=_PANEL_RADIUS,
-        tint=_GLASS_PANEL_TINT,
-        blur_radius=24,
-        border_color=_GLASS_PANEL_BORDER,
-        top_highlight=_GLASS_PANEL_HIGHLIGHT,
-        shadow=True,
-    )
+    # --- Render Dark Atmospheric Backdrop + Frosted Glass Panel (cached by mood & geometry) ---
+    canvas = _cached_card_scene(
+        theme.mood,
+        canvas_w_2x,
+        canvas_h_2x,
+        panel_x0,
+        panel_y0,
+        panel_w_2x,
+        panel_content_h,
+        _PANEL_RADIUS,
+    ).copy()
 
     content_x = panel_x0 + _s(_PAD_X)
     content_right = panel_x0 + panel_w_2x - _s(_PAD_X)
@@ -1376,6 +1664,7 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
 
     # --- Draw 2. Hero Realtime Weather Area ---
     hero_y = y
+    _apply_radial_halo(canvas, (content_x + _s(110), hero_y + _s(54)), _s(155), theme.accent, 26)
     temp_str = f"{now_temp_num}°"
     temp_w, _ = _draw_text_top(canvas, content_x, hero_y, temp_str, sz_temp, _INK_PRIMARY)
     _ = _draw_text_top(canvas, content_x + temp_w - _s(4), hero_y + _s(58), "C", sz_temp_unit, _INK_MUTED)
@@ -1500,6 +1789,17 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
             sy += _s(32)
         y += summary_h
 
+    # --- Draw 4b. Embedded 12h Temperature Sparkline Strip ---
+    if spark_h and spark_hours:
+        y += sec_gap
+        _draw_hourly_sparkline_strip(
+            canvas,
+            (content_x, y, content_right, y + spark_h),
+            spark_hours,
+            theme.accent,
+        )
+        y += spark_h
+
     # --- Draw 5. Bento Metrics Grid ---
     for r_idx, row_layouts in enumerate(tile_rows):
         y += sec_gap if r_idx == 0 else row_gap
@@ -1560,6 +1860,18 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
                 draw = ImageDraw.Draw(canvas)
                 _draw_trend_arrow(draw, arrow_cx, arrow_cy, _s(24), tl.item.trend)
 
+            if tl.item.gauge is not None:
+                g_kind, g_ratio, g_active = tl.item.gauge
+                g_y1 = y + row_h - _s(18)
+                g_y0 = g_y1 - _s(6)
+                _draw_bento_micro_gauge(
+                    canvas,
+                    (tx + pad_tile, g_y0, tx + tl.width - pad_tile, g_y1),
+                    g_kind,
+                    g_ratio,
+                    g_active,
+                )
+
             tx += tl.width + col_gap
         y += row_h
 
@@ -1578,7 +1890,254 @@ def render_weather_card(data: WeatherData, *, as_of: datetime | None = None) -> 
         _ = _draw_text_top(canvas, (canvas_w_2x - lw) / 2.0, fy, line, sz_footer_attr, _INK_MUTED)
         fy += _s(25)
 
-    final_img = canvas.convert("RGB").resize((_CANVAS_W, canvas_h_2x // _SCALE), Image.Resampling.LANCZOS)
+    final_img = canvas.resize((_CANVAS_W, canvas_h_2x // _SCALE), Image.Resampling.LANCZOS).convert("RGB")
     buffer = io.BytesIO()
-    final_img.save(buffer, format="PNG", optimize=True)
+    final_img.save(buffer, format="PNG", compress_level=2)
+    return buffer.getvalue()
+
+
+def render_compare_card(weathers: Sequence[WeatherData]) -> bytes | None:
+    """Render a high-craft dark frosted-glass multi-city weather comparison card."""
+    items = list(weathers)[:4]
+    if len(items) < 2:
+        return None
+
+    cmp_w = 1120
+    margin = 28
+    panel_w = cmp_w - 2 * margin
+    pad_x = 42
+    inner_w = panel_w - 2 * pad_x
+
+    # Compute shared global temperature scale across all compared cities.
+    all_lows: list[float] = []
+    all_highs: list[float] = []
+    for item in items:
+        day = item.get_current_daily_forecast()
+        if day is not None:
+            all_lows.append(float(day.temp_min))
+            all_highs.append(float(day.temp_max))
+        all_lows.append(float(item.now_temp))
+        all_highs.append(float(item.now_temp))
+    global_min = min(all_lows)
+    global_max = max(all_highs)
+    temp_span = max(1.0, global_max - global_min)
+
+    warmest = max(items, key=lambda w: w.now_temp)
+    coolest = min(items, key=lambda w: w.now_temp)
+
+    header_h = _s(104)
+    row_h = _s(128)
+    row_gap = _s(18)
+    rows_h = len(items) * row_h + max(0, len(items) - 1) * row_gap
+    footer_h = _s(54)
+    panel_h = _s(36) + header_h + _s(24) + rows_h + _s(28) + footer_h + _s(28)
+
+    w_2x = _s(cmp_w)
+    h_2x = panel_h + 2 * _s(margin)
+    canvas = _cached_card_scene(
+        "cloudy",
+        w_2x,
+        h_2x,
+        _s(margin),
+        _s(margin),
+        _s(panel_w),
+        panel_h,
+        30.0,
+    ).copy()
+
+    x_left = _s(margin + pad_x)
+    x_right = _s(margin + panel_w - pad_x)
+    y = _s(margin + 36)
+
+    # Header left: kicker + title
+    cc.draw_glow_dot(canvas, x_left + _s(5), y + _s(11), 4.5, (56, 189, 248), ring_color=None, halo_alpha=110)
+    _ = _draw_text_top(canvas, x_left + _s(18), y, f"{len(items)} 城实时气象横评", 16.0, _INK_SECONDARY, bold=True)
+    _ = _draw_text_top(canvas, x_left, y + _s(28), "城市天气对比", 36.0, _INK_PRIMARY, bold=True)
+    _ = _draw_text_top(
+        canvas,
+        x_left,
+        y + _s(76),
+        f"统一温标 {_fmt(round(global_min, 1))}° ~ {_fmt(round(global_max, 1))}°C",
+        17.0,
+        _INK_MUTED,
+    )
+
+    # Header right: Warmest / Coolest mini KPI pills
+    kpi_specs = (
+        ("最暖", f"{warmest.location_name.split(',')[0][:6]} {_fmt(round(warmest.now_temp, 1))}°", (251, 146, 60)),
+        ("最凉", f"{coolest.location_name.split(',')[0][:6]} {_fmt(round(coolest.now_temp, 1))}°", (56, 189, 248)),
+    )
+    kpi_gap = _s(14)
+    kpi_w_list: list[int] = []
+    for k_lbl, k_val, _ in kpi_specs:
+        lw, _ = _measure_size(k_lbl, 14.0, bold=False)
+        vw, _ = _measure_size(k_val, 21.0, bold=True)
+        kpi_w_list.append(max(_s(154), max(lw, vw) + _s(36)))
+    kpi_x = x_right - sum(kpi_w_list) - kpi_gap
+    kpi_h = _s(84)
+    for (k_lbl, k_val, k_col), kw in zip(kpi_specs, kpi_w_list):
+        _draw_glass_box(
+            canvas,
+            (kpi_x, y + _s(6), kpi_x + kw, y + _s(6) + kpi_h),
+            radius=_s(18),
+            fill=(255, 255, 255, 18),
+            border=(255, 255, 255, 38),
+            border_width=_s(1),
+            top_highlight=(255, 255, 255, 86),
+        )
+        _ = _draw_text_top(canvas, kpi_x + _s(18), y + _s(18), k_lbl, 14.0, _INK_MUTED)
+        _ = _draw_text_top(canvas, kpi_x + _s(18), y + _s(46), k_val, 21.0, k_col, bold=True)
+        kpi_x += kw + kpi_gap
+
+    y += header_h + _s(24)
+
+    # City comparison rows
+    range_stops: tuple[RGBColor, ...] = ((56, 189, 248), (96, 165, 250), (251, 191, 36), (249, 115, 22))
+    bar_track_x0 = x_left + int(_s(inner_w) * 0.44)
+    bar_track_x1 = x_left + int(_s(inner_w) * 0.78)
+    bar_track_w = max(_s(120), bar_track_x1 - bar_track_x0)
+    bar_h = _s(11)
+
+    for item in items:
+        active_alerts = active_weather_warnings(item, as_of=datetime.now(timezone.utc))
+        _draw_glass_box(
+            canvas,
+            (x_left, y, x_right, y + row_h),
+            radius=_s(22),
+            fill=_GLASS_TILE_BG,
+            border=_GLASS_TILE_BORDER,
+            border_width=_s(1),
+            top_highlight=(255, 255, 255, 76),
+        )
+        if active_alerts:
+            _, _, accent_bar, _, _, _ = _alert_colors(active_alerts[0].level)
+            with cc.alpha_overlay(canvas, (x_left + _s(4), y + _s(14), x_left + _s(12), y + row_h - _s(14))) as (draw_a, ox, oy):
+                draw_a.rounded_rectangle(
+                    (x_left + _s(5) - ox, y + _s(16) - oy, x_left + _s(11) - ox, y + row_h - _s(16) - oy),
+                    radius=_s(3),
+                    fill=(*accent_bar, 245),
+                )
+
+        # Micro weather icon
+        cc.draw_weather_micro_icon(
+            canvas,
+            x_left + _s(54),
+            y + row_h / 2.0,
+            48.0,
+            icon_code=item.now_icon,
+            text=item.now_text,
+        )
+
+        # City name + condition + sub-metrics
+        city_short = item.location_name.split(",")[0].strip() or item.location_name
+        city_label = city_short if len(city_short) <= 10 else f"{city_short[:9]}…"
+        name_w, _ = _draw_text_top(canvas, x_left + _s(96), y + _s(22), city_label, 27.0, _INK_PRIMARY, bold=True)
+        if item.now_text:
+            _ = _draw_text_top(
+                canvas,
+                x_left + _s(96) + name_w + _s(12),
+                y + _s(29),
+                item.now_text[:8],
+                19.0,
+                _INK_SECONDARY,
+            )
+
+        meta_bits: list[str] = []
+        if item.now_feels_like is not None:
+            meta_bits.append(f"体感 {_fmt(round(item.now_feels_like, 1))}°")
+        if item.now_humidity is not None:
+            meta_bits.append(f"湿 {item.now_humidity}%")
+        if item.air_quality and item.air_quality.display_value:
+            cat = item.air_quality.category or ""
+            meta_bits.append(f"AQI {item.air_quality.display_value}{f' {cat}' if cat else ''}")
+        elif item.now_wind_scale:
+            meta_bits.append(f"{item.now_wind_dir or '风'}{item.now_wind_scale}级")
+        if active_alerts:
+            lvl = normalize_warning_level(active_alerts[0].level)
+            meta_bits.append(f"{lvl or '气象'}预警")
+        _ = _draw_text_top(
+            canvas,
+            x_left + _s(96),
+            y + _s(72),
+            " · ".join(meta_bits[:3]) or "实况数据",
+            17.0,
+            _INK_MUTED,
+        )
+
+        # Shared-scale temperature range bar
+        day = item.get_current_daily_forecast()
+        lo_v = float(day.temp_min) if day is not None else float(item.now_temp)
+        hi_v = float(day.temp_max) if day is not None else float(item.now_temp)
+        bar_cy = y + row_h / 2.0
+        bar_y0 = int(round(bar_cy - bar_h / 2.0))
+        with cc.alpha_overlay(canvas, (bar_track_x0, bar_y0, bar_track_x1, bar_y0 + bar_h)) as (draw_bar, ox, oy):
+            draw_bar.rounded_rectangle(
+                (bar_track_x0 - ox, bar_y0 - oy, bar_track_x1 - ox, bar_y0 + bar_h - oy),
+                radius=bar_h // 2,
+                fill=(255, 255, 255, 26),
+            )
+        t_lo = max(0.0, min(1.0, (lo_v - global_min) / temp_span))
+        t_hi = max(t_lo, min(1.0, (hi_v - global_min) / temp_span))
+        seg_x0 = int(round(bar_track_x0 + t_lo * bar_track_w))
+        seg_x1 = max(seg_x0 + bar_h, int(round(bar_track_x0 + t_hi * bar_track_w)))
+        seg_stops = (
+            cc.sample_gradient(range_stops, t_lo),
+            cc.sample_gradient(range_stops, (t_lo + t_hi) / 2.0),
+            cc.sample_gradient(range_stops, t_hi),
+        )
+        _draw_linear_gradient_bar(canvas, (seg_x0, bar_y0, seg_x1, bar_y0 + bar_h), seg_stops)
+
+        t_now = max(0.0, min(1.0, (float(item.now_temp) - global_min) / temp_span))
+        now_dot_x = bar_track_x0 + t_now * bar_track_w
+        cc.draw_glow_dot(canvas, now_dot_x, bar_cy, 5.2, cc.sample_gradient(range_stops, t_now), halo_alpha=125)
+
+        if day is not None:
+            _ = cc.draw_text(
+                canvas,
+                bar_track_x0,
+                bar_y0 + bar_h + _s(12),
+                f"低 {_fmt(day.temp_min)}°",
+                15.0,
+                (125, 211, 252),
+                bold=False,
+                anchor="lt",
+            )
+            _ = cc.draw_text(
+                canvas,
+                bar_track_x1,
+                bar_y0 + bar_h + _s(12),
+                f"高 {_fmt(day.temp_max)}°",
+                15.0,
+                (253, 186, 116),
+                bold=False,
+                anchor="rt",
+            )
+
+        # Right: bold realtime temperature
+        temp_label = f"{_fmt(round(item.now_temp, 1))}°"
+        _ = cc.draw_text(
+            canvas,
+            x_right - _s(26),
+            bar_cy,
+            temp_label,
+            44.0,
+            _INK_PRIMARY,
+            bold=True,
+            anchor="rm",
+        )
+
+        y += row_h + row_gap
+
+    # Footer
+    y += _s(10)
+    with cc.alpha_overlay(canvas, (x_left, y - 2, x_right, y + 4)) as (div_draw, ox, oy):
+        div_draw.line([(x_left - ox, y - oy), (x_right - ox, y - oy)], fill=_DIVIDER, width=max(2, _s(1.1)))
+    stamp = items[0].update_time.strftime("%m-%d %H:%M")
+    sources = sorted({_source_label(str(w.source)) for w in items})
+    footer_meta = f"{stamp} 更新 · 数据源：{' / '.join(sources)} · 圆点为当前实时气温"
+    _ = cc.draw_text(canvas, w_2x / 2.0, y + _s(26), footer_meta, 16.0, _INK_SECONDARY, anchor="mm")
+
+    final_img = canvas.resize((cmp_w, h_2x // _SCALE), Image.Resampling.LANCZOS).convert("RGB")
+    buffer = io.BytesIO()
+    final_img.save(buffer, format="PNG", compress_level=2)
     return buffer.getvalue()

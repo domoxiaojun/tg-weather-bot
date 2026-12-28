@@ -7,13 +7,17 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
 - **QWeather-first Global Fusion**: QWeather supplies core weather, 5-minute precipitation, air quality, and alerts. When enabled, Caiyun globally fills only fields QWeather did not return, including native hourly feels-like temperature; it never replaces valid QWeather values.
 - **Paid-call Protection**: Caiyun's complete `72h/15d/alert` response is cached by normalized coordinates for one hour. Concurrent misses share one request, so one active location consumes at most one Caiyun call per hour in the current single-container deployment.
 - **Hourly Detail**: Shows hourly temperature, provider-reported feels-like temperature when available, precipitation probability/amount, humidity, wind speed, and optional UV index.
-- **Visual Richness**:
-  - Generates **Temperature + Feels-like** and **Probability + Rainfall Amount** trend charts (Matplotlib).
-  - Uses **Emoji Reactions** (bot reacts to your messages).
-  - Beautiful Markdown formatting with Indices (Life Suggestions).
+- **Visual Richness & High-Speed Rendering**:
+  - Pure **Pillow + NumPy** 2× super-sampled frosted-glass rendering pipeline with static backdrop/panel scene caching, shared in-process PNG LRU cache + async single-flight deduplication, and Telegram `file_id` reuse.
+  - Generates **Temperature + Feels-like**, **Probability + Rainfall Amount**, **Minutely Rain**, **Daily Range**, **Tide Curve**, **Typhoon Track Radar**, **Bento Weather Card** (with micro-gauges and embedded **12-hour sparkline strip**), and **Multi-City Comparison Card** (shared global temperature scale).
+  - Uses **Emoji Reactions** (bot reacts to your messages) and QWeather custom emoji icons.
+  - Smart **Outing Window & Quick Tips** insights embedded in realtime views, AI report prompts, and the HTTP/MCP APIs.
+- **Conversational & Multi-City UX**:
+  - Natural Chinese/mixed queries in private chat, Inline, and Guest Mode (e.g., `明天北京会下雨吗`, `上海穿什么`, `北京 vs 上海 深圳`, `对比常用城市`, `深圳天气卡片`).
+  - `/compare` for parallel 2–4 city side-by-side comparison + frosted-glass comparison PNG; `/cities` for one-tap MRU & subscribed city switching.
 - **Proactive Intelligence**:
-  - **Rain Alerts**: Subscribe to locations; the bot checks on a configurable interval (`RAIN_CHECK_INTERVAL_MINUTES`, default 30) and alerts once per rain episode when rain is approaching.
-  - **Inline Mode**: Type `@botname Shanghai` in any chat to share weather cards.
+  - **Rain Alerts**: Subscribe to locations; the bot checks on a configurable interval (`RAIN_CHECK_INTERVAL_MINUTES`, default 30) and alerts once per rain episode when rain is approaching, embedding the rain chart directly inside one Rich message.
+  - **Inline Mode**: Type `@botname Shanghai` or `@botname 北京 vs 上海` in any chat to share weather or multi-city comparison cards.
   - **Interactive**: "Refresh" button to update weather instantly.
 
 ## 🛠 Tech Stack
@@ -90,7 +94,8 @@ Rich output is **enabled by default** (`ENABLE_RICH_MESSAGES=true`) through a th
 - **10.4 callback-only notices**: inline errors and subscription instructions can be shown only to the clicker, without a chat ID. Unsupported servers fall back to callback alerts.
 - **10.4 Rich quotes**: Guest Mode accepts a short city query selected from a Rich message; explicit text after the bot mention takes priority.
 - **Guest Mode** (`ENABLE_GUEST_MODE=true`): mention the bot in a chat it has not joined and it replies once with the same rich weather card via `answerGuestQuery`.
-- **Rain alerts stay Rich even with charts**: cached charts embed as a `photo` block; a first-time upload is sent as a visual lead followed by the full Rich alert card.
+- **Rain alerts stay Rich even with charts**: both first-time uploads (`attach://rain_chart`) and cached `file_id`s embed as a `photo` block inside a single Rich alert card, reusing the uploaded `file_id` across subsequent subscribers for the same location.
+- **Typhoon & Tide charts in one Rich message**: `/typhoon` and `/tide` embed radar track / tide curve charts directly inside the Rich response with PNG LRU + `file_id` caching.
 - **Ephemeral messages** (`ENABLE_EPHEMERAL_MESSAGES=true`): in groups, subscription management replies are visible only to the requesting user, and those commands are registered with `is_ephemeral`.
 - Unsupported servers/proxies are detected once (`EndPointNotFound`) and the capability is disabled for the process — functionality degrades, nothing breaks.
 
@@ -98,7 +103,7 @@ See [the Bot API 10.4 and SDK upgrade record](docs/telegram-bot-api-104-2026-11.
 
 ## 🐳 Docker Compose（本地构建）
 
-GitHub Actions 的 CI 负责单元测试、静态检查、全仓类型检查和 Linux 容器冒烟。`Publish Docker image` 在 `v*` tag 或手动触发时，先调用可复用 CI；只有同一提交的全部验证通过，才发布 `linux/amd64` 与 `linux/arm64` 镜像到 `ghcr.io/domoxiaojun/tg-weather-bot`。普通 `main` 推送和 Pull Request 不会发布镜像。首次部署可在服务器构建，也可使用已发布 tag 镜像，详见[Docker Compose 部署指南](docs/docker-compose.md)。
+GitHub Actions 的 CI 负责单元测试、静态检查、全仓类型检查和 Linux 容器冒烟（含默认 root 与自定义 UID 双模式）。`Publish Docker image` 在推送到 `main`、`v*` tag 或手动触发时，先调用可复用 CI；只有同一提交的全部验证通过，才发布 `linux/amd64` 与 `linux/arm64` 镜像到 `ghcr.io/domoxiaojun/tg-weather-bot`（`main` 推送自动更新 `latest` 与 `sha-*` 标签，Pull Request 仅跑 CI 不发布镜像）。首次部署可在服务器构建，也可使用已发布镜像，详见[Docker Compose 部署指南](docs/docker-compose.md)。
 
 完整步骤见 **[Docker Compose 部署指南](docs/docker-compose.md)**，包括首次安装、JWT、Polling/Webhook、更新重建、备份恢复和排障。以下命令在已准备好 Docker Engine 与 Compose v2 的部署服务器上运行。
 
@@ -123,11 +128,13 @@ Polling 模式无需公开端口，但仓库 Compose 默认仍发布 `WEBHOOK_PO
 - `/start` - Welcome message.
 - `/tq <city>` - Query weather (e.g., `/tq Beijing`, `/tq Beijing 07-05`).
 - `/tq <city> hourly 24` - Hourly temperature, native feels-like when available, and precipitation details.
-- `/chart <city>` - View temperature/rain charts.
-- `/report <city>` - **AI Weather Report** (Requires OpenAI/Gemini Key).
-- `/typhoon [city]` - Active tropical cyclones and whether they reach that location (basin NP only).
-- `/tide [coastal city]` - Nearest tide station's high/low tide table plus the tide curve.
-- `/diag` - Admin-only sanitized runtime diagnostics (`SUPER_ADMIN_ID`).
+- `/chart <city>` - View temperature/rain/daily/minutely charts or the Bento weather card (`card`).
+- `/compare [city1 city2 ...]` - Compare 2–4 cities in parallel (or recent cities when omitted), with one-tap frosted-glass comparison PNG.
+- `/cities` - Manage and switch between recent & subscribed cities in one tap.
+- `/report <city>` - **AI Weather Report** (Requires OpenAI/Gemini Key; cache hits skip draft animation and send immediately).
+- `/typhoon [city]` - Active tropical cyclones, impact assessment, and embedded track radar chart (basin NP only).
+- `/tide [coastal city]` - Nearest tide station's high/low tide table plus the embedded tide curve.
+- `/diag` - Admin-only sanitized runtime diagnostics (`SUPER_ADMIN_ID`), including cache hit rates, fusion hot-cache metrics, and PNG render engine stats.
 - `/rain_sub <city> [level]` / `/rain_unsub <city>` / `/rain_my` - Manage rain alerts. Each subscription
   carries its own sensitivity: 全部降雨 (any measurable rain) / 一般降雨 (default, skips drizzle) /
   仅大雨 (≥8mm/h only, and never on probability alone). `/rain_my` opens a card (rich blocks in private
@@ -151,10 +158,12 @@ WEATHER_API_TOKEN=一段足够长的随机字符串
 
 接口只支持 GET，并要求 `Authorization: Bearer <WEATHER_API_TOKEN>`（也兼容 `X-Weather-API-Key`）。
 
-- `GET /v1/weather?city=潮安`：返回统一天气 JSON、Telegram Rich Blocks，以及不能渲染 Rich Blocks 时的 `fallback_text`（MarkdownV2）。
-- `GET /v1/weather/card.png?city=潮安`：返回可直接交给 `send_photo` 的 PNG 天气卡片。
+- `GET /v1/weather?city=潮安`：返回统一天气 JSON、智能出行建议 `insights`（`outing_window` + `quick_tips`）、Telegram Rich Blocks，以及不能渲染 Rich Blocks 时的 `fallback_text`（MarkdownV2）。
+- `GET /v1/weather/card.png?city=潮安`：返回可直接交给 `send_photo` 的 PNG 天气卡片（含 12h 温度微缩折线与微仪表条）。
 - `GET /v1/weather/report?city=潮安`：返回同一份天气数据生成的 AI 总结；未配置 LLM 时会返回 `available=false`。
 - `GET /v1/weather?city=潮安&include=report,image`：一次返回 AI 总结和 base64 PNG，适合调用方只想请求一次的场景。
+- `GET /v1/weather/compare?cities=北京,上海,深圳`：并行对比 2–4 个城市的实况温度、最暖/最凉摘要、温差、Rich Blocks 与降级文本。
+- `GET /v1/weather/compare.png?cities=北京,上海,深圳`：返回同温标暗色毛玻璃多城对比长图 PNG。
 
 如果两个服务在同一个 Compose 网络，调用地址使用 `http://weather_bot:8080`；如果是两个独立 Compose 项目，需要把它们加入同一个 Docker external network。不要把 API 端口公开到公网；不同主机之间应使用反向代理/TLS 或专用内网通道。这个接口是天气服务 API，不是 Bot-to-Bot Telegram 对话，也不会把 Bot Token 暴露给调用方。
 
@@ -214,16 +223,30 @@ This project is licensed under the [MIT License](LICENSE).
 
 You may use, modify, and distribute the code (including for commercial self-hosting). Running a public paid instance under your own brand is fine; please do not present third-party deployments as the official DomoWeather service.
 
-## 📚 API Notes
+## 📚 Architecture & Documentation
 
-- [天气 API 本地文档索引与双源策略](docs/weather-api-index.md)
+```text
+main.py               # Polling / Webhook 入口
+adapters/             # 和风主源 (qweather.py) 与彩云补全 (caiyun.py)
+core/                 # 配置、Bot 工厂、调度器与 Telegram 交互处理器 (handlers/)
+domain/               # Pydantic 天气模型、地理坐标、订阅状态与类型定义
+services/             # 融合热缓存、出行洞察、Pillow/NumPy 渲染与缓存、LLM、HTTP API、MCP
+utils/                # Redis/LRU 缓存、Rich/MarkdownV2 格式化、原子持久化备份、图标映射
+resources/            # 捆绑圆体字体 (GB2312) 与和风自定义 Emoji 映射
+scripts/              # CJK 容器冒烟、密钥生成、健康检查与 Emoji 工具脚本
+tests/                # 全量离线 unittest 回归测试集
+docs/                 # 部署、HTTP API、MCP、双源策略与协议文档（见 docs/README.md）
+```
+
+- **[完整文档导航](docs/README.md)**
+- [Docker Compose 部署指南](docs/docker-compose.md) · [Webhook 速查](WEBHOOK_GUIDE.md)
 - [外部聊天 Agent 天气调用使用指南](docs/external-weather-api-guide.md)
 - [公网天气 MCP 接入与使用说明（HTTPS + Bearer Token）](docs/mcp-agent-guide.md)
+- [天气 API 本地文档索引与双源策略](docs/weather-api-index.md)
 - [项目命令、API 调用与成本路由](docs/commands-api-mapping.md)
-- [彩云天气当前套餐 API 整理](docs/caiyun-api-reference-2026-07.md)
-- [和风天气完整 API 整理](docs/qweather-api-reference-2026-07.md)
-- [和风天气 2026-07 更新核对](docs/qweather-api-update-2026-07.md)
 - [和风图标 → Telegram 自定义 Emoji](docs/weather-custom-emoji.md)（映射：`resources/weather_custom_emoji.json`，Docker `./data` 卷可覆盖）
-- [Telegram Bot API 10.0–10.3 与 PTB 兼容性核对](docs/telegram-bot-api-update-2026-07.md)
+- [Telegram Bot API 10.5 适配与加固记录](docs/telegram-bot-api-105-2026-12.md)
 - [Telegram Bot API 10.4、SDK 升级与 Gemini 原生流式](docs/telegram-bot-api-104-2026-11.md)
-- [OpenAI SDK 2.48 与 GPT-5.6 Sol 迁移记录](docs/openai-gpt-5p6-upgrade-2026-07.md)
+- [Telegram Bot API 10.0–10.3 与 PTB 兼容性核对](docs/telegram-bot-api-update-2026-07.md)
+- [天气输出与卡片视觉设计](docs/weather-output-design-2026-09.md)
+- [OpenAI SDK 与 GPT-5.6 Sol 迁移记录](docs/openai-gpt-5p6-upgrade-2026-07.md)
