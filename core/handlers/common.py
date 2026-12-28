@@ -279,14 +279,36 @@ _LEADING_POLITE_RE = re.compile(
     r"^(?:请帮我|帮我|麻烦|请问|我想看|想看|查一下|查询一下|查一查|查查|查询|看看|看一下)\s*"
 )
 _LEADING_GO_RE = re.compile(
-    r"^去(?=\S{2,}?(?:要带伞|带伞|会下雨|下不下雨|下雨|有雨|穿什么|怎么穿|穿衣|天气|冷不冷|热不热))"
+    r"^去(?=\S{2,}?(?:要带伞|带伞|会下雨|下不下雨|下雨|有雨|穿什么|怎么穿|穿衣|天气|冷不冷|热不热|会更冷|会更热|降温|升温))"
 )
 _LEADING_TIME_RE = re.compile(
     r"^(今天|今日|明天|明日|后天|后日|大后天|本周末|这周末|周末|未来一周|未来7天|未来七天|这一周|这周|一周)\s*(?:去|的)?\s*"
 )
+_TEMP_OR_TREND_Q_RE = re.compile(
+    r"(?:会不会更冷|会不会更热|会不会降温|会不会升温|会不会变冷|会不会变热|会不会冷|会不会热|"
+    + r"会更冷|会更热|会降温|会升温|会变冷|会变热|会冷|会热|"
+    + r"更冷|更热|变冷|变热|降温|升温|暖和|凉快|冷不冷|热不热|冷|热|温差|温度|气温|"
+    + r"风大不大|刮不刮风|风大|有风|空气质量|空气好不好|空气好|空气)"
+    + r"(?:一点|些|了)?[吗呢呀啊吧？?！!]*$"
+)
 _TRAILING_FILLER_RE = re.compile(
     r"(?:的天气怎么样|天气怎么样|怎么样|的天气情况|天气情况|的天气预报|天气预报|的天气|天气)?[吗呢呀啊吧？?！!。]*$"
 )
+
+
+def strip_bot_mention(text: str, bot_username: str | None) -> tuple[str, bool]:
+    """Strip an explicit ``@bot_username`` mention from ``text`` and report if present."""
+    raw = text.strip()
+    if not raw or not bot_username:
+        return raw, False
+    username = bot_username.lstrip("@")
+    if not username:
+        return raw, False
+    pattern = re.compile(rf"(?<!\w)@{re.escape(username)}\b", flags=re.IGNORECASE)
+    if not pattern.search(raw):
+        return raw, False
+    cleaned = pattern.sub(" ", raw).strip(" \t\n，,:：")
+    return " ".join(cleaned.split()), True
 _COMPARE_SPLIT_RE = re.compile(r"\s+(?:vs\.?|pk|对比|比较)\s+|(?:vs\.?|pk|对比)", re.IGNORECASE)
 _COMPARE_PREFIX_RE = re.compile(r"^(?:对比|比较)\s*")
 
@@ -379,7 +401,7 @@ def parse_natural_query(
                 if len(city) >= 2:
                     return NaturalQuery(kind="weather", location=city, view_type="indices")
 
-            tq_m = re.search(r"(?:冷不冷|热不热|冷|热|温度|气温|空气质量|空气好不好|空气好|空气)[吗呢呀？?！!]*$", rest)
+            tq_m = _TEMP_OR_TREND_Q_RE.search(rest)
             city = rest[: tq_m.start()].strip(" 的") if tq_m else _TRAILING_FILLER_RE.sub("", rest).strip(" 的")
             if len(city) >= 2:
                 if is_today:
@@ -467,12 +489,14 @@ def parse_natural_query(
         if len(city) >= 2:
             return NaturalQuery(kind="weather", location=city, view_type="daily", start_day=0, limit=7)
 
-    # 4. General conversational weather question: "北京明天冷吗" / "上海天气怎么样" / "查一下杭州"
-    temp_q = re.search(r"(?:冷不冷|热不热|冷|热|温度|气温|空气质量|空气好不好|空气好|空气)[吗呢呀？?！!]*$", stripped)
+    # 4. General conversational weather question: "北京明天冷吗" / "潮安明天会更冷吗" / "上海天气怎么样" / "查一下杭州"
+    temp_q = _TEMP_OR_TREND_Q_RE.search(stripped)
     candidate = stripped[: temp_q.start()].strip(" 的") if temp_q else _TRAILING_FILLER_RE.sub("", stripped).strip(" 的")
     if candidate and candidate != raw and len(candidate) >= 2:
         loc, view, start_day, limit = parse_location_and_view(candidate.split(), today)
         if loc and len(loc) >= 2:
+            if view == "daily" and start_day == 0 and limit == 1:
+                view, limit = "default", None
             return NaturalQuery(
                 kind="weather",
                 location=loc,

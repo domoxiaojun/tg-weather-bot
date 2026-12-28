@@ -321,6 +321,32 @@ class DataLayerAndAlgorithmTests(unittest.IsolatedAsyncioTestCase):
             path = request.url.path
             if path.endswith("/geo/v2/city/lookup"):
                 return httpx.Response(200, json={"code": "200", "location": [{"id": "101280701", "name": "珠海", "adm1": "广东省", "lon": "113.57", "lat": "22.27", "tz": "Asia/Shanghai"}]})
+            if "/weather/v1/current/" in path:
+                return httpx.Response(200, json={
+                    "validTime": "2026-07-26T08:00+08:00",
+                    "condition": {"text": "晴", "code": "100"},
+                    "temperature": {"value": 28, "unit": "°C"},
+                    "feelsLike": {"value": 30, "unit": "°C"},
+                    "humidity": 0.7,
+                    "wind": {"direction": {"degree": 180, "compass": "s"}, "speed": {"value": 2.2, "unit": "m/s"}, "scale": 2},
+                })
+            if "/weather/v1/daily/" in path:
+                return httpx.Response(200, json={"days": [
+                    {
+                        "forecastStartTime": "2026-07-25T00:00+08:00",
+                        "temperatureMin": {"value": 24, "unit": "°C"},
+                        "temperatureMax": {"value": 31, "unit": "°C"},
+                        "daytime": {"condition": {"text": "晴", "code": "100"}},
+                        "nighttime": {"condition": {"text": "晴", "code": "150"}},
+                    },
+                    {
+                        "forecastStartTime": "2026-07-26T00:00+08:00",
+                        "temperatureMin": {"value": 25, "unit": "°C"},
+                        "temperatureMax": {"value": 32, "unit": "°C"},
+                        "daytime": {"condition": {"text": "晴", "code": "100"}},
+                        "nighttime": {"condition": {"text": "晴", "code": "150"}},
+                    },
+                ]})
             if path.endswith("/weather/now"):
                 return httpx.Response(200, json={"code": "200", "updateTime": "2026-07-26T08:00+08:00", "now": {"temp": "28", "feelsLike": "30", "text": "晴", "icon": "100", "humidity": "70", "windDir": "南风", "windScale": "2", "windSpeed": "8"}})
             if "/weather/7d" in path or "/weather/15d" in path:

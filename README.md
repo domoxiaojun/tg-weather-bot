@@ -4,7 +4,7 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
 
 ## 🌟 Features
 
-- **QWeather-first Global Fusion**: QWeather supplies core weather, 5-minute precipitation, air quality, and alerts. When enabled, Caiyun globally fills only fields QWeather did not return, including native hourly feels-like temperature; it never replaces valid QWeather values.
+- **QWeather Weather API v1 First + Dual-Source Fusion**: Defaults to QWeather's 1 km global unified `/weather/v1/{current,hourly,daily}` API (`QWEATHER_API_VERSION=v1`, ahead of the 2027-06-01 v7 EOL) with Ed25519 JWT auth — natively supplying hourly feels-like temperature, wind gusts (`windGust`), realtime/hourly UV index, dew point, and up to 240h hourly / 30d daily forecasts (with `v7` fallback switch). When enabled, Caiyun fills only missing fields without replacing valid QWeather values.
 - **Paid-call Protection**: Caiyun's complete `72h/15d/alert` response is cached by normalized coordinates for one hour. Concurrent misses share one request, so one active location consumes at most one Caiyun call per hour in the current single-container deployment.
 - **Hourly Detail**: Shows hourly temperature, provider-reported feels-like temperature when available, precipitation probability/amount, humidity, wind speed, and optional UV index.
 - **Visual Richness & High-Speed Rendering**:
@@ -13,7 +13,7 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
   - Uses **Emoji Reactions** (bot reacts to your messages) and QWeather custom emoji icons.
   - Smart **Outing Window & Quick Tips** insights embedded in realtime views, AI report prompts, and the HTTP/MCP APIs.
 - **Conversational & Multi-City UX**:
-  - Natural Chinese/mixed queries in private chat, Inline, and Guest Mode (e.g., `明天北京会下雨吗`, `上海穿什么`, `北京 vs 上海 深圳`, `对比常用城市`, `深圳天气卡片`).
+  - Natural Chinese/mixed queries in private chat, **group `@bot` mentions**, Inline, and Guest Mode (e.g., `@bot 潮安明天会更冷吗`, `明天北京会下雨吗`, `上海穿什么`, `北京 vs 上海 深圳`, `对比常用城市`, `深圳天气卡片`).
   - `/compare` for parallel 2–4 city side-by-side comparison + frosted-glass comparison PNG; `/cities` for one-tap MRU & subscribed city switching.
 - **Proactive Intelligence**:
   - **Rain Alerts**: Subscribe to locations; the bot checks on a configurable interval (`RAIN_CHECK_INTERVAL_MINUTES`, default 30) and alerts once per rain episode when rain is approaching, embedding the rain chart directly inside one Rich message.
@@ -33,7 +33,7 @@ A powerful, dual-engine Telegram Weather Bot built with Python 3.12+ and optimal
     - Copy `.env.example` to `.env` (keep the example file; do not overwrite an existing configuration).
     - Fill in `BOT_TOKEN`, `QWEATHER_API_KEY`, and the QWeather root `QWEATHER_API_HOST`.
     - Default ranges are `QWEATHER_HOURLY_HOURS=72h` and `QWEATHER_DAILY_DAYS=15d`; confirm permissions and pricing in your own QWeather console.
-    - Optional: set `ENABLE_CAIYUN_API=true` and `CAIYUN_API_TOKEN` to enable global Caiyun fusion. All weather-producing commands and jobs share the same one-hour coordinate cache; the refresh button only forces QWeather. Review [the command/API cost map](docs/commands-api-mapping.md) for the exact routing and cost ceiling.
+    - Optional: set `ENABLE_CAIYUN_API=true` and `CAIYUN_API_TOKEN` to enable Caiyun (`CAIYUN_MODE=fallback` by default: QWeather-only during normal operation with zero Caiyun quota/latency overhead, automatically falling back to Caiyun only if QWeather fails; set `CAIYUN_MODE=fusion` for parallel merge). All Caiyun calls share the same one-hour coordinate cache; the refresh button only forces QWeather. Review [the command/API cost map](docs/commands-api-mapping.md) for the exact routing and cost ceiling.
     - The current Caiyun package does not include minute-level precipitation. QWeather `/v7/minutely/5m` remains the only minute source; hourly Caiyun precipitation is kept as intensity (`mm/h`), not relabeled as an hourly accumulation (`mm`).
 2.  **Run**:
 

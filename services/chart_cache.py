@@ -457,6 +457,8 @@ def chart_cache_key(weather_data: WeatherData, chart_type: str, *, as_of: dateti
             weather_data.now_wind_dir,
             weather_data.now_wind_scale,
             weather_data.now_wind_speed,
+            weather_data.now_wind_gust,
+            weather_data.now_uv_index,
             weather_data.summary,
             str(weather_data.source),
             list(weather_data.attributions),

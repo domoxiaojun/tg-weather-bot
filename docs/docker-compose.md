@@ -59,7 +59,7 @@ ENABLE_CAIYUN_API=false
 WEATHER_API_ENABLED=false
 ```
 
-Host 只填根地址，不加 `/v7`、`/geo/v2` 或接口路径。示例里的占位符必须替换。确认和风凭据有 GeoAPI、实况、逐小时、逐日等所选产品权限；默认请求 `72h` 和 `15d`，免费额度、权限与单价以自己的控制台为准。当前天气接口仍为 v7，天气 v1 的接入方案不等于已经完成迁移。
+Host 只填根地址，不加 `/v7`、`/weather/v1`、`/geo/v2` 或接口路径。示例里的占位符必须替换。确认和风凭据有 GeoAPI、实况、逐小时、逐日等所选产品权限；默认请求 Weather API v1（`QWEATHER_API_VERSION=v1`，支持设 `v7` 回退）的 `72h`（最高 `240h`）和 `15d`，免费额度、权限与单价以自己的控制台为准。
 
 Polling 同样可用于长期部署，不要求公网域名。一个 Bot Token 只运行一个 polling 实例，更新时不要同时启动另一份本地进程或容器。
 
@@ -88,7 +88,7 @@ chmod 600 secrets/qweather_ed25519_private.pem
 
 ### 可选：彩云、AI 与 Telegram 功能
 
-- 彩云：设置 `ENABLE_CAIYUN_API=true` 和 `CAIYUN_API_TOKEN`。综合响应默认缓存一小时；刷新天气只强制更新和风，彩云继续复用缓存。分钟降水仍由和风提供。
+- 彩云：设置 `ENABLE_CAIYUN_API=true` 和 `CAIYUN_API_TOKEN`。默认 `CAIYUN_MODE=fallback`（平时只查和风，仅和风失败时按需切彩云兜底，零额度消耗与等待拖尾）；如需双源合并可设 `CAIYUN_MODE=fusion`。综合响应默认缓存一小时；刷新天气只强制更新和风，彩云继续复用缓存。分钟降水仍由和风提供。
 - AI：设置 `LLM_PROVIDER` 及对应的 `OPENAI_API_KEY` 或 `GEMINI_API_KEY`；基础天气不依赖 AI。已订阅简报但 AI 未配置、取数失败或输出为空/未完成时，向原聊天/话题发送包含地点、目标日期、阶段和简短原因的失败汇报，送达后当天结束，不自动重生成或补普通天气。
 - Inline：在 BotFather 开启 `/setinline`；`/setinlinefeedback` 为 100% 时选择 AI 日报后自动生成，未开启时可点「生成日报」手动触发；天气卡片的「AI日报」按钮也可直接使用。Inline 图表需要配置 `SUPER_ADMIN_ID`，且该用户先私聊 Bot。
 - Guest：在 BotFather 的 Bot Settings 开启 Guest Mode；仅在 `.env` 打开开关不足以获得服务端能力。

@@ -7,7 +7,7 @@ import os
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from typing import cast, final, override
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 import httpx
 from PIL import Image
@@ -24,12 +24,13 @@ from core.handlers.common import (
     parse_natural_query,
     recent_locations,
     remember_location,
+    strip_bot_mention,
 )
 from core.handlers.guest import GuestHandlers
 from core.handlers.inline import InlineHandlers
 from core.handlers.report import ReportHandlers
 from core.handlers.weather import WeatherHandlers
-from core.scheduler import check_rain_alerts
+from core.scheduler import check_rain_alerts, derived_events
 from domain.models import (
     AirQuality,
     DailyForecast,
@@ -66,7 +67,7 @@ from services.weather_insights import find_best_outing_window
 from tests.support import FakeGeo, FakeReports, FakeWeather, TelegramHarness, override_settings
 from utils.cache import CacheManager
 from utils.formatter import format_compare_response
-from utils.rich_formatter import build_compare_blocks, build_quick_tips
+from utils.rich_formatter import build_compare_blocks, build_quick_tips, build_realtime_blocks
 
 
 def _make_city_weather(
@@ -885,6 +886,344 @@ class Wave3EnhancementTests(unittest.IsolatedAsyncioTestCase):
             photos = self.tg.payloads("sendPhoto")
             self.assertEqual(len(photos), 2)
             self.assertEqual(photos[-1]["photo"], "tg-compare-file-id-1")
+
+
+@final
+class QWeatherV1AndMentionTests(unittest.IsolatedAsyncioTestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.tg = TelegramHarness()
+
+    @override
+    async def asyncSetUp(self) -> None:
+        rich.reset()
+        await self.tg.start()
+
+    @override
+    async def asyncTearDown(self) -> None:
+        rich.reset()
+        await self.tg.close()
+
+    def test_conversational_colder_warmer_and_strip_mention(self) -> None:
+        ref = date(2026, 12, 28)
+
+        for phrase in ("潮安明天会更冷吗", "明天潮安会更冷吗", "潮安明天会降温吗", "潮安明天会不会更冷"):
+            q = parse_natural_query(phrase, reference_date=ref)
+            self.assertIsNotNone(q, phrase)
+            assert q is not None
+            self.assertEqual((q.kind, q.location, q.view_type, q.start_day, q.limit), ("weather", "潮安", "daily", 1, 1))
+
+        q_wind = parse_natural_query("北京今天风大不大", reference_date=ref)
+        self.assertIsNotNone(q_wind)
+        assert q_wind is not None
+        self.assertEqual((q_wind.kind, q_wind.location, q_wind.view_type), ("weather", "北京", "default"))
+
+        text, mentioned = strip_bot_mention("@DomoWeather_Bot 潮安明天会更冷吗", "domoweather_bot")
+        self.assertTrue(mentioned)
+        self.assertEqual(text, "潮安明天会更冷吗")
+
+        plain, mentioned2 = strip_bot_mention("大家晚上吃什么", "domoweather_bot")
+        self.assertFalse(mentioned2)
+        self.assertEqual(plain, "大家晚上吃什么")
+
+    async def test_group_mention_and_private_mention_respond_to_natural_query(self) -> None:
+        ca = _make_city_weather("潮安, 广东省", "116.68,23.46", 18.0, 12.0, 21.0)
+        svc = FakeWeather(ca)
+        handlers = WeatherHandlers(BotDependencies(svc, FakeReports()))
+        ctx = self.tg.context(chat_id=-10042, user_id=7)
+
+        # Group message mentioning the bot should respond with tomorrow's daily view.
+        msg_group = self.tg.message("@domoweather_bot 潮安明天会更冷吗", chat_id=-10042, user_id=7)
+        with (
+            patch.object(type(self.tg.bot), "username", new_callable=PropertyMock, return_value="domoweather_bot"),
+            patch.object(handlers, "send_weather", new=AsyncMock()) as send_mock,
+        ):
+            await handlers.handle_group_mention(Update(30, message=msg_group), ctx)
+            send_mock.assert_awaited_once()
+            assert send_mock.await_args is not None
+            call_args = cast(tuple[object, ...], send_mock.await_args.args)
+            call_kwargs = cast(dict[str, object], send_mock.await_args.kwargs)
+            self.assertEqual(call_args[2], "潮安")
+            self.assertEqual(call_kwargs["view_type"], "daily")
+            self.assertEqual(call_kwargs["start_day"], 1)
+            self.assertEqual(call_kwargs["limit"], 1)
+
+            # Ordinary group chatter without @mention is silently ignored.
+            send_mock.reset_mock()
+            msg_chatter = self.tg.message("潮安明天会更冷吗", chat_id=-10042, user_id=7)
+            await handlers.handle_group_mention(Update(31, message=msg_chatter), ctx)
+            send_mock.assert_not_awaited()
+
+            # Private message with @mention prefix also works seamlessly.
+            msg_priv = self.tg.message("@domoweather_bot 潮安明天会更冷吗", chat_id=42, user_id=7)
+            await handlers.handle_private_text(Update(32, message=msg_priv), self.tg.context(chat_id=42, user_id=7))
+            send_mock.assert_awaited_once()
+
+    async def test_inline_skips_single_ascii_keystroke_and_handles_colder_query(self) -> None:
+        ca = _make_city_weather("潮安, 广东省", "116.68,23.46", 18.0, 12.0, 21.0)
+        svc = FakeWeather(ca)
+        inline = InlineHandlers(BotDependencies(svc, FakeReports()))
+
+        await inline.handle_inline_query(self.tg.inline_update("m"), self.tg.context(None))
+        self.assertEqual(svc.locations, [])
+
+        await inline.handle_inline_query(self.tg.inline_update("潮安明天会更冷吗"), self.tg.context(None))
+        self.assertEqual(svc.locations, ["潮安"])
+
+    async def test_qweather_v1_mapping_units_native_hourly_feels_like_gust_and_v7_fallback(self) -> None:
+        seen_paths: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            seen_paths.append(f"{path}?{request.url.query.decode()}")
+            if path.endswith("/geo/v2/city/lookup"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": "200",
+                        "location": [
+                            {"id": "101010100", "name": "北京", "adm1": "北京市", "lon": "116.40", "lat": "39.90", "tz": "Asia/Shanghai"}
+                        ],
+                    },
+                )
+            if "/weather/v1/current/" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "metadata": {"attributions": ["https://developer.qweather.com/attribution.html"]},
+                        "validTime": "2026-12-28T11:45+08:00",
+                        "condition": {"text": "晴", "code": "100"},
+                        "temperature": {"value": 3.81, "unit": "°C"},
+                        "feelsLike": {"value": -1.0, "unit": "°C"},
+                        "humidity": 0.26,
+                        "wind": {"direction": {"degree": 26, "compass": "nne"}, "speed": {"value": 4.14, "unit": "m/s"}, "scale": 3},
+                        "windGust": {"value": 13.5, "unit": "m/s"},
+                        "precipitation": {"amount": {"value": 0, "unit": "mm"}, "intensity": {"value": 0, "unit": "mm/h"}, "type": "none"},
+                        "pressure": {"value": 1026.86, "unit": "hPa"},
+                        "visibility": {"value": 19970, "unit": "m"},
+                        "dewPoint": {"value": -13.82, "unit": "°C"},
+                        "cloudCover": 0.12,
+                        "uvIndex": 7,
+                    },
+                )
+            if "/weather/v1/hourly/" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "metadata": {"attributions": ["https://developer.qweather.com/attribution.html"]},
+                        "hours": [
+                            {
+                                "forecastTime": "2026-12-28T12:00+08:00",
+                                "condition": {"text": "多云", "code": "101"},
+                                "temperature": {"value": 3.12, "unit": "°C"},
+                                "feelsLike": {"value": 0.56, "unit": "°C"},
+                                "humidity": 0.32,
+                                "wind": {"direction": {"degree": 10, "compass": "n"}, "speed": {"value": 5.0, "unit": "m/s"}, "scale": 6},
+                                "windGust": {"value": 15.0, "unit": "m/s"},
+                                "precipitation": {"amount": {"value": 0.4, "unit": "mm"}, "intensity": {"value": 0.4, "unit": "mm/h"}, "type": "rain", "probability": 0.71},
+                                "pressure": {"value": 1026.68, "unit": "hPa"},
+                                "visibility": {"value": 23640, "unit": "m"},
+                                "dewPoint": {"value": -11.97, "unit": "°C"},
+                                "cloudCover": 0.25,
+                                "uvIndex": 6,
+                            }
+                        ],
+                    },
+                )
+            if "/weather/v1/daily/" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "metadata": {"attributions": ["https://developer.qweather.com/attribution.html"]},
+                        "days": [
+                            {
+                                "forecastStartTime": "2026-12-28T00:00+08:00",
+                                "forecastEndTime": "2026-12-29T00:00+08:00",
+                                "astro": {
+                                    "sunrise": "2026-12-28T07:35+08:00",
+                                    "sunset": "2026-12-28T16:56+08:00",
+                                    "moonrise": "2026-12-28T22:06+08:00",
+                                    "moonset": "2026-12-28T10:36+08:00",
+                                    "moonPhase": "waning-gibbous",
+                                },
+                                "temperatureMax": {"value": 5.26, "unit": "°C"},
+                                "temperatureMin": {"value": -4.17, "unit": "°C"},
+                                "temperatureAvg": {"value": -0.4, "unit": "°C"},
+                                "uvIndexMax": 7,
+                                "daytime": {
+                                    "condition": {"text": "晴", "code": "100"},
+                                    "humidity": 0.38,
+                                    "wind": {"direction": {"degree": 24, "compass": "nne"}, "speed": {"value": 2.0, "unit": "m/s"}, "scale": 2},
+                                    "windGustMax": {"value": 10.0, "unit": "m/s"},
+                                    "precipitation": {"amount": {"value": 0.5, "unit": "mm"}, "probability": 0.65, "type": "rain"},
+                                    "cloudCover": 0.1,
+                                },
+                                "nighttime": {
+                                    "condition": {"text": "少云", "code": "102"},
+                                    "humidity": 0.54,
+                                    "wind": {"direction": {"degree": 230, "compass": "sw"}, "speed": {"value": 1.5, "unit": "m/s"}, "scale": 1},
+                                    "windGustMax": {"value": 6.0, "unit": "m/s"},
+                                    "precipitation": {"amount": {"value": 0.2, "unit": "mm"}, "probability": 0.2, "type": "rain"},
+                                    "cloudCover": 0.2,
+                                },
+                            }
+                        ],
+                    },
+                )
+            if path.endswith("/v7/weather/now"):
+                return httpx.Response(
+                    200,
+                    json={"code": "200", "updateTime": "2026-12-28T11:45+08:00", "now": {"temp": "4", "text": "晴", "icon": "100"}},
+                )
+            return httpx.Response(200, json={"code": "204"})
+
+        adapter = QWeatherAdapter()
+        await adapter.client.aclose()
+        adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        local_cache = CacheManager()
+        try:
+            with (
+                patch("utils.cache.cache", local_cache),
+                override_settings(qweather_api_version="v1", qweather_hourly_hours="240h", qweather_daily_days="15d"),
+            ):
+                data = await adapter.get_weather("北京", profile="full")
+            self.assertIsNotNone(data)
+            assert data is not None
+            self.assertTrue(any("/weather/v1/hourly/39.900000/116.400000?hours=240" in p for p in seen_paths))
+            self.assertEqual(data.now_temp, 3.8)
+            self.assertEqual(data.now_feels_like, -1.0)
+            self.assertEqual(data.now_humidity, 26)
+            self.assertEqual(data.now_wind_dir, "东北偏北风")
+            self.assertEqual(data.now_wind_scale, "3")
+            self.assertEqual(data.now_wind_speed, 14.9)
+            self.assertEqual(data.now_wind_gust, 48.6)
+            self.assertEqual(data.now_vis, 20.0)
+            self.assertEqual(data.now_dew, -13.8)
+            self.assertEqual(data.now_uv_index, 7.0)
+            self.assertEqual(data.now_cloud, 12)
+
+            # Hourly: prepended current hour + 12:00 native feels_like & wind_gust & 0..1->% pop.
+            self.assertEqual(len(data.hourly), 2)
+            h12 = data.hourly[1]
+            self.assertEqual(h12.feels_like, 0.6)
+            self.assertEqual(h12.feels_like_source, "qweather")
+            self.assertFalse(h12.feels_like_estimated)
+            self.assertEqual(h12.pop, 71.0)
+            self.assertEqual(h12.wind_speed, 18.0)
+            self.assertEqual(h12.wind_gust, 54.0)
+            self.assertEqual(h12.uv_index, 6.0)
+            self.assertEqual(h12.precip_type, "rain")
+
+            # Daily: moonPhase CN, astro HH:MM, windGustMax km/h, precip sum & max prob.
+            self.assertEqual(len(data.daily), 1)
+            d0 = data.daily[0]
+            self.assertEqual(d0.sunrise, "07:35")
+            self.assertEqual(d0.sunset, "16:56")
+            self.assertEqual(d0.moon_phase, "亏凸月")
+            self.assertEqual(d0.temp_avg, -0.4)
+            self.assertEqual(d0.wind_gust_day, 36.0)
+            self.assertEqual(d0.wind_gust_night, 21.6)
+            self.assertEqual(d0.precip, 0.7)
+            self.assertEqual(d0.precip_probability, 65.0)
+
+            # New fields propagate through insights, Rich card, PNG card, LLM JSON, and derived events.
+            tips = build_quick_tips(data)
+            self.assertTrue(any("阵风" in tip for tip in tips))
+            blocks_json = str(build_realtime_blocks(data))
+            self.assertIn("阵风", blocks_json)
+            card_png = render_weather_card(data)
+            self.assertTrue(card_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            format_fn = cast(object, getattr(LLMService(None), "_format_weather_data"))
+            assert callable(format_fn)
+            llm_payload = as_object(decode_json(cast(str, format_fn(data))))
+            self.assertEqual(as_object(llm_payload["current"])["wind_gust_kmh"], 48.6)
+            self.assertEqual(as_object(llm_payload["current"])["uv_index"], 7.0)
+            self.assertEqual(as_object(llm_payload["risk_signals"])["peak_wind_gust_kmh_12h"], 54.0)
+            ev = derived_events(data)
+            self.assertTrue(any("阵风可达 54km/h" in item[3] for item in ev))
+
+            # Explicit v7 fallback switch continues to hit /v7/weather/now cleanly.
+            seen_paths.clear()
+            with (
+                patch("utils.cache.cache", local_cache),
+                override_settings(qweather_api_version="v7"),
+            ):
+                v7_data = await adapter.get_weather("北京", profile="card")
+            self.assertIsNotNone(v7_data)
+            self.assertTrue(any("/v7/weather/now" in p for p in seen_paths))
+        finally:
+            await adapter.aclose()
+            await local_cache.close()
+
+    async def test_caiyun_fallback_mode_skips_caiyun_when_qweather_succeeds_and_falls_back_on_failure(self) -> None:
+        service = WeatherFusionService()
+        self.addAsyncCleanup(service.aclose)
+
+        qw_sample = _make_city_weather("潮安, 广东省", "116.68,23.46", 18.0, 12.0, 21.0)
+        qw_sample.source = "qweather"
+        cy_sample = _make_city_weather("Current Location", "116.68,23.46", 19.0, 13.0, 22.0)
+        cy_sample.source = "caiyun"
+        cy_sample.summary = "未来两小时不会下雨"
+
+        geo_loc = {
+            "id": "101281503",
+            "name": "潮安",
+            "adm1": "广东省",
+            "lon": "116.68",
+            "lat": "23.46",
+            "tz": "Asia/Shanghai",
+        }
+        qw_mock = AsyncMock(return_value=qw_sample)
+        cy_mock = AsyncMock(return_value=cy_sample)
+
+        with (
+            override_settings(enable_caiyun_api=True, caiyun_api_token="tok", caiyun_mode="fallback"),
+            patch.object(service.qweather, "get_geo_location", new=AsyncMock(return_value=geo_loc)),
+            patch.object(service.qweather, "get_weather", new=qw_mock),
+            patch.object(service.caiyun, "get_weather", new=cy_mock),
+        ):
+            # 1) Normal path: QWeather succeeds -> Caiyun is NEVER called.
+            ok_data = await service.get_fused_weather("潮安", profile="card")
+            self.assertIsNotNone(ok_data)
+            assert ok_data is not None
+            self.assertEqual(ok_data.source, "qweather")
+            qw_mock.assert_awaited_once()
+            cy_mock.assert_not_awaited()
+
+            # 2) Failure path: QWeather fails -> Caiyun is called on demand as fallback.
+            service.clear_fused_cache()
+            qw_mock.reset_mock()
+            qw_mock.side_effect = RuntimeError("qweather outage")
+            fallback_data = await service.get_fused_weather("潮安", profile="card")
+            self.assertIsNotNone(fallback_data)
+            assert fallback_data is not None
+            self.assertEqual(fallback_data.source, "caiyun")
+            self.assertEqual(fallback_data.location_name, "潮安, 广东省")
+            cy_mock.assert_awaited_once()
+
+        # 3) Explicit fusion mode still runs parallel merge.
+        service.clear_fused_cache()
+        qw_mock = AsyncMock(return_value=qw_sample.model_copy(deep=True))
+        cy_mock = AsyncMock(return_value=cy_sample.model_copy(deep=True))
+        with (
+            override_settings(enable_caiyun_api=True, caiyun_api_token="tok", caiyun_mode="fusion"),
+            patch.object(service.qweather, "get_geo_location", new=AsyncMock(return_value=geo_loc)),
+            patch.object(service.qweather, "get_weather", new=qw_mock),
+            patch.object(service.caiyun, "get_weather", new=cy_mock),
+        ):
+            fused = await service.get_fused_weather("潮安", profile="card")
+            self.assertIsNotNone(fused)
+            assert fused is not None
+            self.assertEqual(fused.source, "fusion")
+            cy_mock.assert_awaited_once()
+
+        # 4) Config validator rejects invalid caiyun_mode values.
+        from core.config import Settings
+
+        self.assertEqual(Settings.validate_caiyun_mode(" FALLBACK "), "fallback")
+        self.assertEqual(Settings.validate_caiyun_mode("Fusion"), "fusion")
+        with self.assertRaises(ValueError):
+            _ = Settings.validate_caiyun_mode("invalid")
 
 
 if __name__ == "__main__":

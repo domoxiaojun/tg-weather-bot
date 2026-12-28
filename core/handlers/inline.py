@@ -247,6 +247,19 @@ class InlineHandlers:
             special_location = None
 
             if query is not None:
+                # Skip noisy single-ASCII-letter keystrokes (e.g. "m", "c" while typing pinyin)
+                # that always return 400 from QWeather GeoAPI.
+                if len(query) == 1 and query.isascii() and not location_query:
+                    await self._answer_notice(
+                        update,
+                        context,
+                        title="⌨️ 请继续输入完整城市名",
+                        description="例如：北京、潮安明天会更冷吗、北京 vs 上海",
+                        heading_text="🌤️ DomoWeather 快捷查询",
+                        detail="请继续输入完整城市名，例如：潮安、上海 3、北京 vs 上海",
+                        cache_time=60,
+                    )
+                    return
                 parts = query.split()
                 special_mode, special_location = extract_special_query(parts)
                 if special_mode is None:
@@ -309,6 +322,8 @@ class InlineHandlers:
                         view_type = natural.view_type
                         start_day = natural.start_day
                         days = natural.limit
+                    elif natural is not None and natural.kind in {"card", "chart", "report"} and natural.location:
+                        location_query = natural.location
                     else:
                         parsed_location, view_type, start_day, days = parse_location_and_view(parts)
                         if parsed_location:

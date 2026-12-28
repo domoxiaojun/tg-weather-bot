@@ -70,9 +70,11 @@ class HourlyForecast(BaseModel):
     precip: (float) | None = None
     precip_kind: (PrecipitationKind) | None = None
     precip_source: (WeatherProvider) | None = None
+    precip_type: (str) | None = None
     wind_dir: str = ""
     wind_scale: str = ""
     wind_speed: (float) | None = Field(default=None, description="Wind speed in km/h")
+    wind_gust: (float) | None = Field(default=None, description="Wind gust speed in km/h")
     wind_direction_degrees: (float) | None = None
     humidity: (int) | None = None
     pressure: (float) | None = None
@@ -133,10 +135,12 @@ class DailyForecast(BaseModel):
     wind_dir_day: (str) | None = None
     wind_scale_day: (str) | None = None
     wind_speed_day: (float) | None = None
+    wind_gust_day: (float) | None = None
     wind_direction_day_degrees: (float) | None = None
     wind_dir_night: (str) | None = None
     wind_scale_night: (str) | None = None
     wind_speed_night: (float) | None = None
+    wind_gust_night: (float) | None = None
     wind_direction_night_degrees: (float) | None = None
     aqi: (float) | None = None
     aqi_code: str = ""
@@ -320,14 +324,18 @@ class WeatherData(BaseModel):
     now_wind_dir: str = ""
     now_wind_scale: str = ""
     now_wind_speed: (float) | None = None
+    now_wind_gust: (float) | None = None
     now_wind_direction_degrees: (float) | None = None
     now_humidity: (int) | None = None
     now_precip: (float) | None = None
     now_precip_kind: (PrecipitationKind) | None = None
     now_precip_source: (WeatherProvider) | None = None
+    now_precip_type: (str) | None = None
     now_pressure: (float) | None = None # hPa
-    now_vis: (float) | None = None # km (New)
+    now_vis: (float) | None = None # km
     now_cloud: (int) | None = None
+    now_dew: (float) | None = None
+    now_uv_index: (float) | None = None
     now_radiation: (float) | None = None
 
     # Key Summary (The "Headline")

@@ -690,11 +690,13 @@ def derived_events(weather: WeatherData) -> list[tuple[str, str, str, str]]:
     if scales:
         peak_scale, peak_hour = max(scales, key=lambda item: item[0])
         if peak_scale >= settings.wind_alert_scale_threshold:
+            gusts = [h.wind_gust for h in weather.hourly[:12] if h.wind_gust is not None]
+            gust_detail = f"阵风可达 {max(gusts):.0f}km/h，" if gusts and max(gusts) >= 35.0 else ""
             events.append((
                 f"wind:{day_stamp}",
                 "wind",
                 f"大风提示（{peak_hour.time.strftime('%H:%M')} 起约 {peak_scale} 级）",
-                "注意高空坠物与出行安全",
+                f"{gust_detail}注意高空坠物与出行安全",
             ))
     return events
 

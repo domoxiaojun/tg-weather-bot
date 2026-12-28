@@ -80,8 +80,12 @@ class Settings(BaseSettings):
             )
         return self
     qweather_api_host: str = Field(default="https://api.qweather.com", description="QWeather API root host")
+    qweather_api_version: str = Field(
+        default="v1",
+        description="QWeather core weather API version: 'v1' (1km unified global API) or 'v7' (legacy, EOL 2027-06-01)",
+    )
     qweather_daily_days: str = Field(default="15d", description="QWeather daily forecast range: 3d, 7d, 10d, 15d, 30d")
-    qweather_hourly_hours: str = Field(default="72h", description="QWeather hourly forecast range: 24h, 72h, 168h")
+    qweather_hourly_hours: str = Field(default="72h", description="QWeather hourly forecast range: 24h, 72h, 168h, 240h (240h requires v1)")
     # All 16 Chinese life indices: the renderers already group every type and
     # QWeather is free, so requesting a subset only hid data from users.
     qweather_indices_types: str = Field(
@@ -113,6 +117,10 @@ class Settings(BaseSettings):
             raise ValueError("grid_weather_distance_km must be greater than 0")
         return value
     caiyun_api_token: (str) | None = Field(default=None, description="Caiyun Weather API Token")
+    caiyun_mode: Literal["fallback", "fusion"] = Field(
+        default="fallback",
+        description="Caiyun routing mode when ENABLE_CAIYUN_API=true: 'fallback' (QWeather-only, Caiyun only on QWeather failure) or 'fusion' (parallel merge)",
+    )
     caiyun_cache_ttl_seconds: int = Field(default=3600, description="Caiyun successful response cache TTL")
     caiyun_failure_cooldown_seconds: int = Field(default=60, description="Caiyun temporary failure cooldown")
     caiyun_hourly_steps: int = Field(default=72, description="Caiyun hourly forecast steps")
@@ -561,6 +569,26 @@ class Settings(BaseSettings):
             raise ValueError("Caiyun cache and step settings must be greater than 0")
         return value
 
+    @field_validator("caiyun_mode", mode="before")
+    @classmethod
+    def validate_caiyun_mode(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("caiyun_mode must be 'fallback' or 'fusion'")
+        normalized = value.strip().lower()
+        allowed = {"fallback", "fusion"}
+        if normalized not in allowed:
+            raise ValueError(f"caiyun_mode must be one of: {', '.join(sorted(allowed))}")
+        return normalized
+
+    @field_validator("qweather_api_version")
+    @classmethod
+    def validate_qweather_api_version(cls, value: str) -> str:
+        value = value.strip().lower()
+        allowed = {"v1", "v7"}
+        if value not in allowed:
+            raise ValueError(f"qweather_api_version must be one of: {', '.join(sorted(allowed))}")
+        return value
+
     @field_validator("qweather_daily_days")
     @classmethod
     def validate_qweather_daily_days(cls, value: str) -> str:
@@ -574,7 +602,7 @@ class Settings(BaseSettings):
     @classmethod
     def validate_qweather_hourly_hours(cls, value: str) -> str:
         value = value.strip().lower()
-        allowed = {"24h", "72h", "168h"}
+        allowed = {"24h", "72h", "168h", "240h"}
         if value not in allowed:
             raise ValueError(f"qweather_hourly_hours must be one of: {', '.join(sorted(allowed))}")
         return value

@@ -1,4 +1,4 @@
-from typing import final, cast
+from typing import Literal, final, cast
 from datetime import date, datetime, timezone
 from pydantic import BaseModel
 from collections.abc import Sequence
@@ -22,7 +22,7 @@ def model_field(model: BaseModel, name: str) -> object:
 
 @final
 class WeatherFusionService:
-    """QWeather-first router with globally cached Caiyun enrichment."""
+    """QWeather-first router with optional Caiyun fallback or fusion."""
 
     _FUSED_CACHE_TTL = 60.0
     _FUSED_CACHE_MAX_ITEMS = 128
@@ -33,7 +33,7 @@ class WeatherFusionService:
         # Short-lived in-process hot cache of fused WeatherData objects so
         # rapid view switches (default -> hourly -> daily -> card -> chart)
         # avoid repeated JSON decoding, Pydantic validation, and Caiyun merging.
-        self._fused_cache: dict[tuple[str, str, bool, float], tuple[float, WeatherData]] = {}
+        self._fused_cache: dict[tuple[str, str, str, float], tuple[float, WeatherData]] = {}
         self._fused_hits = 0
         self._fused_superset_hits = 0
         self._fused_misses = 0
@@ -52,12 +52,17 @@ class WeatherFusionService:
             "hit_rate_pct": hit_rate,
         }
 
+    def _caiyun_strategy(self) -> Literal["off", "fallback", "fusion"]:
+        if not (self.caiyun_enabled and settings.caiyun_api_token):
+            return "off"
+        return settings.caiyun_mode
+
     def _fused_cache_get(self, coords: str, profile: WeatherProfile) -> WeatherData | None:
         now = time.monotonic()
-        caiyun_on = bool(self.caiyun_enabled and settings.caiyun_api_token)
+        caiyun_mode = self._caiyun_strategy()
         grid_km = float(settings.grid_weather_distance_km)
 
-        exact_key = (coords, profile, caiyun_on, grid_km)
+        exact_key = (coords, profile, caiyun_mode, grid_km)
         entry = self._fused_cache.get(exact_key)
         if entry is not None:
             if entry[0] > now:
@@ -70,7 +75,7 @@ class WeatherFusionService:
         # Superset reuse: a fresh 'full' snapshot strictly covers every
         # narrower view profile (hourly/daily/rain/indices/card/alert).
         if profile != "full":
-            full_key = (coords, "full", caiyun_on, grid_km)
+            full_key = (coords, "full", caiyun_mode, grid_km)
             full_entry = self._fused_cache.get(full_key)
             if full_entry is not None:
                 if full_entry[0] > now:
@@ -86,9 +91,9 @@ class WeatherFusionService:
 
     def _fused_cache_put(self, coords: str, profile: WeatherProfile, data: WeatherData) -> None:
         now = time.monotonic()
-        caiyun_on = bool(self.caiyun_enabled and settings.caiyun_api_token)
+        caiyun_mode = self._caiyun_strategy()
         grid_km = float(settings.grid_weather_distance_km)
-        key = (coords, profile, caiyun_on, grid_km)
+        key = (coords, profile, caiyun_mode, grid_km)
         _ = self._fused_cache.pop(key, None)
         self._fused_cache[key] = (now + self._FUSED_CACHE_TTL, data.model_copy(deep=True))
         if len(self._fused_cache) > self._FUSED_CACHE_MAX_ITEMS:
@@ -158,11 +163,13 @@ class WeatherFusionService:
         optional_fields = (
             "pop",
             "wind_speed",
+            "wind_gust",
             "wind_direction_degrees",
             "humidity",
             "pressure",
             "cloud",
             "visibility",
+            "uv_index",
             "radiation",
             "aqi",
             "pm2p5",
@@ -260,11 +267,14 @@ class WeatherFusionService:
         optional_fields = (
             "now_feels_like",
             "now_wind_speed",
+            "now_wind_gust",
             "now_wind_direction_degrees",
             "now_humidity",
             "now_pressure",
             "now_vis",
             "now_cloud",
+            "now_dew",
+            "now_uv_index",
             "now_radiation",
         )
         for field in optional_fields:
@@ -416,6 +426,37 @@ class WeatherFusionService:
             if cached_fused is not None:
                 return cached_fused
 
+        caiyun_strategy = self._caiyun_strategy()
+
+        if caiyun_strategy != "fusion":
+            try:
+                qweather_data = await self.qweather.get_weather(
+                    location,
+                    profile=profile,
+                    refresh_qweather=refresh_qweather,
+                    loc_info=loc_info,
+                    resolved=resolved,
+                )
+            except Exception as error:
+                logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
+                qweather_data = None
+            if qweather_data is not None:
+                self._fused_cache_put(coords, profile, qweather_data)
+                return qweather_data
+            if caiyun_strategy == "fallback":
+                try:
+                    caiyun_data = await self.caiyun.get_weather(coords)
+                except Exception as error:
+                    logger.error(f"Fusion: Caiyun fallback failed with {type(error).__name__}")
+                    return None
+                if caiyun_data is not None:
+                    caiyun_data.location_name = resolved.name
+                    caiyun_data.timezone = resolved.timezone
+                    caiyun_data.coords = coords
+                    logger.warning("Fusion: QWeather failed; returning on-demand Caiyun fallback")
+                return caiyun_data
+            return None
+
         qweather_task = asyncio.create_task(
             self.qweather.get_weather(
                 location,
@@ -425,20 +466,7 @@ class WeatherFusionService:
                 resolved=resolved,
             )
         )
-
-        caiyun_task = None
-        if self.caiyun_enabled and settings.caiyun_api_token:
-            caiyun_task = asyncio.create_task(self.caiyun.get_weather(coords))
-
-        if caiyun_task is None:
-            try:
-                result = await qweather_task
-            except Exception as error:
-                logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
-                return None
-            if result is not None:
-                self._fused_cache_put(coords, profile, result)
-            return result
+        caiyun_task = asyncio.create_task(self.caiyun.get_weather(coords))
 
         try:
             qweather_data = await qweather_task
@@ -446,7 +474,7 @@ class WeatherFusionService:
             logger.error(f"Fusion: QWeather failed with {type(error).__name__}")
             qweather_data = None
 
-        caiyun_data: WeatherData | None = None
+        caiyun_data = None
         if qweather_data is None:
             try:
                 caiyun_data = await caiyun_task

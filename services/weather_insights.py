@@ -176,12 +176,25 @@ def build_quick_tips(data: WeatherData) -> list[str]:
     if outing is not None and outing.kind in {"dry_window", "rain_clearing", "cool_window"}:
         tips.append(outing.summary)
 
+    try:
+        wind_scale = int(str(data.now_wind_scale).split("-")[-1]) if data.now_wind_scale else 0
+    except ValueError:
+        wind_scale = 0
+    gust_candidates = [g for g in (data.now_wind_gust, *(h.wind_gust for h in data.hourly[:12])) if g is not None]
+    peak_gust = max(gust_candidates) if gust_candidates else None
+    if peak_gust is not None and peak_gust >= 45.0:
+        tips.append(f"阵风可达 {int(round(peak_gust))}km/h，外出防风")
+
+    uv_high = False
     if day is not None and day.uv_index not in (None, ""):
         try:
-            if float(day.uv_index) >= 6:
-                tips.append("紫外线强注意防晒")
+            uv_high = float(day.uv_index) >= 6
         except (TypeError, ValueError):
-            pass
+            uv_high = False
+    if not uv_high and data.now_uv_index is not None and data.now_uv_index >= 6:
+        uv_high = True
+    if uv_high:
+        tips.append("紫外线强注意防晒")
 
     if day is not None:
         if day.temp_max >= 34:
@@ -194,11 +207,7 @@ def build_quick_tips(data: WeatherData) -> list[str]:
     if data.air_quality is not None and data.air_quality.aqi is not None and data.air_quality.aqi >= 150:
         tips.append("空气欠佳减少户外剧烈运动")
 
-    try:
-        wind_scale = int(str(data.now_wind_scale).split("-")[-1]) if data.now_wind_scale else 0
-    except ValueError:
-        wind_scale = 0
-    if wind_scale >= 5:
+    if wind_scale >= 5 and not (peak_gust is not None and peak_gust >= 45.0):
         tips.append("风力较大外出防风")
 
     if not tips and not data.alerts:

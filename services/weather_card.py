@@ -231,6 +231,15 @@ def _wind_text(data: WeatherData) -> str:
         if part
     )
     speed = f"{format_weather_number(data.now_wind_speed)}km/h" if data.now_wind_speed is not None else ""
+    if (
+        data.now_wind_gust is not None
+        and data.now_wind_gust >= 28.0
+        and data.now_wind_gust >= (data.now_wind_speed or 0.0) + 8.0
+    ):
+        gust_txt = f"阵风 {format_weather_number(data.now_wind_gust)}km/h"
+        if head:
+            return f"{head} · {gust_txt}"
+        return f"{speed} · {gust_txt}" if speed else gust_txt
     if head and speed:
         return f"{head} · {speed}"
     return head or speed
@@ -402,11 +411,14 @@ def _bento_items(data: WeatherData) -> list[_BentoItem]:
             _BentoItem(icon="precip", label="降水", value=format_precip_value(day.precip, day.precip_kind))
         )
 
-    if day is not None and day.uv_index not in (None, ""):
-        uv_val, uv_badge = _uv_badge(day.uv_index)
+    uv_source: str | float | None = (
+        day.uv_index if (day is not None and day.uv_index not in (None, "")) else data.now_uv_index
+    )
+    if uv_source is not None:
+        uv_val, uv_badge = _uv_badge(uv_source)
         uv_gauge: tuple[Literal["humidity", "uv", "sun", "air"], float, bool] | None = None
         try:
-            uv_ratio = max(0.0, min(1.0, float(day.uv_index) / 12.0))
+            uv_ratio = max(0.0, min(1.0, float(uv_source) / 12.0))
             uv_gauge = ("uv", uv_ratio, True)
         except (TypeError, ValueError):
             uv_gauge = None

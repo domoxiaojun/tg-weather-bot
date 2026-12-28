@@ -64,8 +64,38 @@ def profile_for_view(view: str) -> WeatherProfile:
 # when the geocoded city sits this far from the coordinates the user supplied.
 # Grid responses reuse the city field names but omit vis, feelsLike and pop —
 # those simply stay unset rather than being estimated.
-GRID_FALLBACK_HOURS = {"24h": "24h", "72h": "72h", "168h": "72h"}
+GRID_FALLBACK_HOURS = {"24h": "24h", "72h": "72h", "168h": "72h", "240h": "72h"}
 GRID_FALLBACK_DAYS = {"3d": "3d", "7d": "7d", "10d": "7d", "15d": "7d", "30d": "7d"}
+
+_COMPASS_TO_CN: dict[str, str] = {
+    "n": "北风",
+    "nne": "东北偏北风",
+    "ne": "东北风",
+    "ene": "东北偏东风",
+    "e": "东风",
+    "ese": "东南偏东风",
+    "se": "东南风",
+    "sse": "东南偏南风",
+    "s": "南风",
+    "ssw": "西南偏南风",
+    "sw": "西南风",
+    "wsw": "西南偏西风",
+    "w": "西风",
+    "wnw": "西北偏西风",
+    "nw": "西北风",
+    "nnw": "西北偏北风",
+}
+
+_MOON_PHASE_TO_CN: dict[str, str] = {
+    "new-moon": "新月",
+    "waxing-crescent": "蛾眉月",
+    "first-quarter": "上弦月",
+    "waxing-gibbous": "盈凸月",
+    "full-moon": "满月",
+    "waning-gibbous": "亏凸月",
+    "last-quarter": "下弦月",
+    "waning-crescent": "残月",
+}
 
 
 @final
@@ -419,10 +449,207 @@ class QWeatherAdapter(WeatherAdapter):
         )
         return as_object(value) or None
 
-    def _map_daily(self, daily_data: (ObjectMap) | None) -> list[DailyForecast]:
+    @classmethod
+    def _v1_metric(cls, value: object) -> tuple[float | None, str]:
+        if is_object(value):
+            obj = as_object(value)
+            return cls._optional_float(obj.get("value")), text_value(obj.get("unit")).strip().lower()
+        return cls._optional_float(value), ""
+
+    @classmethod
+    def _v1_temp(cls, value: object) -> float | None:
+        num, _ = cls._v1_metric(value)
+        return round(num, 1) if num is not None else None
+
+    @classmethod
+    def _v1_speed_kmh(cls, value: object) -> float | None:
+        num, unit = cls._v1_metric(value)
+        if num is None:
+            return None
+        if unit in {"m/s", "mps", ""}:
+            return round(num * 3.6, 1)
+        return round(num, 1)
+
+    @classmethod
+    def _v1_distance_km(cls, value: object) -> float | None:
+        num, unit = cls._v1_metric(value)
+        if num is None:
+            return None
+        if unit == "m":
+            return round(num / 1000.0, 1)
+        return round(num, 1)
+
+    @classmethod
+    def _v1_pressure_hpa(cls, value: object) -> float | None:
+        num, unit = cls._v1_metric(value)
+        if num is None:
+            return None
+        if unit == "pa":
+            return round(num / 100.0, 1)
+        return round(num, 1)
+
+    @classmethod
+    def _v1_ratio_pct(cls, value: object) -> float | None:
+        num = cls._optional_float(value)
+        if num is None:
+            return None
+        if 0.0 <= num <= 1.0:
+            return round(num * 100.0, 1)
+        return round(max(0.0, min(100.0, num)), 1)
+
+    @classmethod
+    def _v1_ratio_int_pct(cls, value: object) -> int | None:
+        pct = cls._v1_ratio_pct(value)
+        return int(round(pct)) if pct is not None else None
+
+    @classmethod
+    def _v1_hhmm(cls, value: object) -> str | None:
+        raw = optional_text(value)
+        if not raw:
+            return None
+        parsed = cls._parse_datetime(raw)
+        if parsed is not None:
+            return parsed.strftime("%H:%M")
+        return raw
+
+    @staticmethod
+    def _v1_precip_type(value: object) -> str | None:
+        raw = text_value(value).strip().lower()
+        if not raw or raw == "none":
+            return None
+        return raw
+
+    @classmethod
+    def _v1_wind(cls, wind_obj: object) -> tuple[str, str, float | None, float | None]:
+        wind = as_object(wind_obj)
+        direction = as_object(wind.get("direction"))
+        compass = text_value(direction.get("compass")).strip().lower()
+        wind_dir = _COMPASS_TO_CN.get(compass, compass.upper() if compass else "")
+        wind_deg = cls._optional_float(direction.get("degree"))
+        scale_raw = wind.get("scale")
+        wind_scale = str(scale_raw).strip() if scale_raw not in (None, "") else ""
+        wind_speed = cls._v1_speed_kmh(wind.get("speed"))
+        return wind_dir, wind_scale, wind_speed, wind_deg
+
+    @staticmethod
+    def _v1_moon_phase(value: object) -> str | None:
+        raw = text_value(value).strip()
+        if not raw:
+            return None
+        return _MOON_PHASE_TO_CN.get(raw.lower(), raw)
+
+    def _map_daily_v1(self, daily_data: ObjectMap) -> list[DailyForecast]:
         daily_list: list[DailyForecast] = []
+        for d in as_objects(daily_data.get("days")):
+            start_dt = self._parse_datetime(d.get("forecastStartTime"))
+            temp_max = self._v1_temp(d.get("temperatureMax"))
+            temp_min = self._v1_temp(d.get("temperatureMin"))
+            if start_dt is None or temp_min is None or temp_max is None:
+                logger.warning(f"Skipping QWeather v1 daily record missing date/temp: {d.get('forecastStartTime')}")
+                continue
+            forecast_date = start_dt.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+            astro = as_object(d.get("astro"))
+            daytime = as_object(d.get("daytime"))
+            nighttime = as_object(d.get("nighttime"))
+            day_cond = as_object(daytime.get("condition"))
+            night_cond = as_object(nighttime.get("condition"))
+
+            day_dir, day_scale, day_speed, day_deg = self._v1_wind(daytime.get("wind"))
+            night_dir, night_scale, night_speed, night_deg = self._v1_wind(nighttime.get("wind"))
+            day_gust = self._v1_speed_kmh(daytime.get("windGustMax"))
+            night_gust = self._v1_speed_kmh(nighttime.get("windGustMax"))
+
+            day_precip_obj = as_object(daytime.get("precipitation"))
+            night_precip_obj = as_object(nighttime.get("precipitation"))
+            day_amt, _ = self._v1_metric(day_precip_obj.get("amount"))
+            night_amt, _ = self._v1_metric(night_precip_obj.get("amount"))
+            day_prob = self._v1_ratio_pct(day_precip_obj.get("probability"))
+            night_prob = self._v1_ratio_pct(night_precip_obj.get("probability"))
+
+            total_precip: float | None = None
+            if day_amt is not None or night_amt is not None:
+                total_precip = round((day_amt or 0.0) + (night_amt or 0.0), 2)
+            probs = [p for p in (day_prob, night_prob) if p is not None]
+            total_prob = max(probs) if probs else None
+
+            hum_vals = [h for h in (self._v1_ratio_int_pct(daytime.get("humidity")), self._v1_ratio_int_pct(nighttime.get("humidity"))) if h is not None]
+            humidity = int(round(sum(hum_vals) / len(hum_vals))) if hum_vals else None
+            cloud_vals = [c for c in (self._v1_ratio_int_pct(daytime.get("cloudCover")), self._v1_ratio_int_pct(nighttime.get("cloudCover"))) if c is not None]
+            cloud = int(round(sum(cloud_vals) / len(cloud_vals))) if cloud_vals else None
+
+            uv_raw = d.get("uvIndexMax")
+            uv_str = str(uv_raw).strip() if uv_raw not in (None, "") else None
+            temp_avg = self._v1_temp(d.get("temperatureAvg"))
+
+            field_sources: dict[str, Literal["qweather", "caiyun"]] = {
+                "temperature": "qweather",
+                "weather": "qweather",
+            }
+            if temp_avg is not None:
+                field_sources["temp_avg"] = "qweather"
+            if total_prob is not None:
+                field_sources["precip_probability"] = "qweather"
+            if day_amt is not None:
+                field_sources["precip_day"] = "qweather"
+            if night_amt is not None:
+                field_sources["precip_night"] = "qweather"
+            if day_gust is not None:
+                field_sources["wind_gust_day"] = "qweather"
+            if night_gust is not None:
+                field_sources["wind_gust_night"] = "qweather"
+
+            daily_list.append(
+                DailyForecast(
+                    date=forecast_date,
+                    temp_min=temp_min,
+                    temp_max=temp_max,
+                    temp_avg=temp_avg,
+                    temp_avg_scope="full_day" if temp_avg is not None else None,
+                    text_day=text_value(day_cond.get("text")),
+                    icon_day=text_value(day_cond.get("code")),
+                    text_night=text_value(night_cond.get("text")) or text_value(day_cond.get("text")),
+                    icon_night=text_value(night_cond.get("code")) or text_value(day_cond.get("code")),
+                    precip=total_precip,
+                    precip_kind="amount" if total_precip is not None else None,
+                    precip_source="qweather" if total_precip is not None else None,
+                    precip_probability=total_prob,
+                    precip_day=round(day_amt, 2) if day_amt is not None else None,
+                    precip_day_kind="amount" if day_amt is not None else None,
+                    precip_day_window="07–19时" if day_amt is not None else None,
+                    precip_day_probability=day_prob,
+                    precip_night=round(night_amt, 2) if night_amt is not None else None,
+                    precip_night_kind="amount" if night_amt is not None else None,
+                    precip_night_window="19–次日07时" if night_amt is not None else None,
+                    precip_night_probability=night_prob,
+                    humidity=humidity,
+                    uv_index=uv_str,
+                    cloud=cloud,
+                    sunrise=self._v1_hhmm(astro.get("sunrise")),
+                    sunset=self._v1_hhmm(astro.get("sunset")),
+                    moon_phase=self._v1_moon_phase(astro.get("moonPhase")),
+                    moon_rise=self._v1_hhmm(astro.get("moonrise")),
+                    moon_set=self._v1_hhmm(astro.get("moonset")),
+                    wind_dir_day=day_dir or None,
+                    wind_scale_day=day_scale or None,
+                    wind_speed_day=day_speed,
+                    wind_gust_day=day_gust,
+                    wind_direction_day_degrees=day_deg,
+                    wind_dir_night=night_dir or None,
+                    wind_scale_night=night_scale or None,
+                    wind_speed_night=night_speed,
+                    wind_gust_night=night_gust,
+                    wind_direction_night_degrees=night_deg,
+                    field_sources=field_sources,
+                )
+            )
+        return daily_list
+
+    def _map_daily(self, daily_data: (ObjectMap) | None) -> list[DailyForecast]:
         if not daily_data:
-            return daily_list
+            return []
+        if isinstance(daily_data.get("days"), list):
+            return self._map_daily_v1(daily_data)
+        daily_list: list[DailyForecast] = []
 
         for d in as_objects(daily_data.get("daily")):
             try:
@@ -471,11 +698,127 @@ class QWeatherAdapter(WeatherAdapter):
             )
         return daily_list
 
+    def _map_hourly_v1(
+        self,
+        hourly_data: ObjectMap,
+        now_data: ObjectMap | None,
+    ) -> list[HourlyForecast]:
+        hourly_list: list[HourlyForecast] = []
+        for h in as_objects(hourly_data.get("hours")):
+            fx_time = self._parse_datetime(h.get("forecastTime"))
+            temp = self._v1_temp(h.get("temperature"))
+            if fx_time is None or temp is None:
+                logger.warning(f"Skipping QWeather v1 hourly record with missing time/temp: {h.get('forecastTime')}")
+                continue
+            cond = as_object(h.get("condition"))
+            feels_like = self._v1_temp(h.get("feelsLike"))
+            wind_dir, wind_scale, wind_speed, wind_deg = self._v1_wind(h.get("wind"))
+            wind_gust = self._v1_speed_kmh(h.get("windGust"))
+            precip_obj = as_object(h.get("precipitation"))
+            precip_amt, _ = self._v1_metric(precip_obj.get("amount"))
+            precip_prob = self._v1_ratio_pct(precip_obj.get("probability"))
+            precip_type = self._v1_precip_type(precip_obj.get("type"))
+            uv_index = self._optional_float(h.get("uvIndex"))
+            visibility = self._v1_distance_km(h.get("visibility"))
+            dew = self._v1_temp(h.get("dewPoint"))
+            pressure = self._v1_pressure_hpa(h.get("pressure"))
+
+            field_sources: dict[str, Literal["qweather", "caiyun"]] = {
+                "temperature": "qweather",
+                "weather": "qweather",
+            }
+            if feels_like is not None:
+                field_sources["feels_like"] = "qweather"
+            if wind_gust is not None:
+                field_sources["wind_gust"] = "qweather"
+            if uv_index is not None:
+                field_sources["uv_index"] = "qweather"
+
+            hourly_list.append(
+                HourlyForecast(
+                    time=fx_time,
+                    temp=temp,
+                    feels_like=feels_like,
+                    feels_like_estimated=False,
+                    feels_like_source="qweather" if feels_like is not None else None,
+                    text=text_value(cond.get("text")),
+                    icon=text_value(cond.get("code")),
+                    pop=precip_prob,
+                    precip=round(precip_amt, 2) if precip_amt is not None else None,
+                    precip_kind="amount" if precip_amt is not None else None,
+                    precip_source="qweather" if precip_amt is not None else None,
+                    precip_type=precip_type,
+                    wind_dir=wind_dir,
+                    wind_scale=wind_scale,
+                    wind_speed=wind_speed,
+                    wind_gust=wind_gust,
+                    wind_direction_degrees=wind_deg,
+                    humidity=self._v1_ratio_int_pct(h.get("humidity")),
+                    pressure=pressure,
+                    cloud=self._v1_ratio_int_pct(h.get("cloudCover")),
+                    dew=dew,
+                    uv_index=uv_index,
+                    visibility=visibility,
+                    field_sources=field_sources,
+                )
+            )
+
+        if hourly_list and now_data and "temperature" in now_data:
+            try:
+                current_obs_time = self._parse_datetime(now_data.get("validTime"))
+                current_temp = self._v1_temp(now_data.get("temperature"))
+                if current_obs_time and current_temp is not None:
+                    current_hour_time = current_obs_time.replace(minute=0, second=0, microsecond=0)
+                    if hourly_list[0].time > current_hour_time:
+                        cond = as_object(now_data.get("condition"))
+                        feels = self._v1_temp(now_data.get("feelsLike"))
+                        w_dir, w_scale, w_speed, w_deg = self._v1_wind(now_data.get("wind"))
+                        p_obj = as_object(now_data.get("precipitation"))
+                        p_amt, _ = self._v1_metric(p_obj.get("amount"))
+                        hourly_list.insert(
+                            0,
+                            HourlyForecast(
+                                time=current_hour_time,
+                                temp=current_temp,
+                                feels_like=feels,
+                                feels_like_estimated=False,
+                                feels_like_source="qweather" if feels is not None else None,
+                                text=text_value(cond.get("text")),
+                                icon=text_value(cond.get("code")),
+                                pop=None,
+                                precip=round(p_amt, 2) if p_amt is not None else None,
+                                precip_kind="amount" if p_amt is not None else None,
+                                precip_source="qweather" if p_amt is not None else None,
+                                precip_type=self._v1_precip_type(p_obj.get("type")),
+                                wind_dir=w_dir,
+                                wind_scale=w_scale,
+                                wind_speed=w_speed,
+                                wind_gust=self._v1_speed_kmh(now_data.get("windGust")),
+                                wind_direction_degrees=w_deg,
+                                humidity=self._v1_ratio_int_pct(now_data.get("humidity")),
+                                pressure=self._v1_pressure_hpa(now_data.get("pressure")),
+                                cloud=self._v1_ratio_int_pct(now_data.get("cloudCover")),
+                                dew=self._v1_temp(now_data.get("dewPoint")),
+                                uv_index=self._optional_float(now_data.get("uvIndex")),
+                                visibility=self._v1_distance_km(now_data.get("visibility")),
+                                field_sources={
+                                    "temperature": "qweather",
+                                    "weather": "qweather",
+                                    **({"feels_like": "qweather"} if feels is not None else {}),
+                                },
+                            ),
+                        )
+            except Exception as e:
+                logger.warning(f"Failed to prepend QWeather v1 current hour data: {e}")
+        return hourly_list
+
     def _map_hourly(
         self,
         hourly_data: (ObjectMap) | None,
         now_data: ObjectMap,
     ) -> list[HourlyForecast]:
+        if hourly_data and isinstance(hourly_data.get("hours"), list):
+            return self._map_hourly_v1(hourly_data, now_data)
         hourly_list: list[HourlyForecast] = []
         if hourly_data:
             for h in as_objects(hourly_data.get("hourly")):
@@ -1105,9 +1448,21 @@ class QWeatherAdapter(WeatherAdapter):
 
         seconds_until_midnight = self._seconds_until_local_midnight(resolved_location.get("tz"))
         components = profile_components[profile]
+        use_v1 = settings.qweather_api_version == "v1"
+        v1_daily_days = max(1, min(30, int(settings.qweather_daily_days.rstrip("d"))))
+        v1_hourly_hours = max(1, min(240, int(settings.qweather_hourly_hours.rstrip("h"))))
+        v7_hourly_hours = "168h" if settings.qweather_hourly_hours == "240h" else settings.qweather_hourly_hours
 
         requests: dict[str, Coroutine[object, object, ObjectMap | None]] = {}
-        if grid_location:
+        if use_v1:
+            requests["now"] = self._cached_request(
+                f"qw:v1:current:{cache_coord}",
+                f"/weather/v1/current/{lat}/{lon}",
+                {"lang": "zh", "localTime": "true"},
+                ttl=600,
+                force_refresh=refresh_qweather,
+            )
+        elif grid_location:
             requests["now"] = self._cached_request(
                 f"qw:grid-now:{cache_coord}",
                 "/v7/grid-weather/now",
@@ -1176,7 +1531,15 @@ class QWeatherAdapter(WeatherAdapter):
                 force_refresh=refresh_qweather,
             )
         if "daily" in components:
-            if grid_location:
+            if use_v1:
+                requests["daily"] = self._cached_request(
+                    f"qw:v1:daily:{v1_daily_days}:{cache_coord}",
+                    f"/weather/v1/daily/{lat}/{lon}",
+                    {"days": v1_daily_days, "lang": "zh", "localTime": "true"},
+                    ttl=21600,
+                    force_refresh=refresh_qweather,
+                )
+            elif grid_location:
                 grid_days = GRID_FALLBACK_DAYS.get(settings.qweather_daily_days, "7d")
                 requests["daily"] = self._cached_request(
                     f"qw:grid-daily:{grid_days}:{cache_coord}",
@@ -1194,7 +1557,15 @@ class QWeatherAdapter(WeatherAdapter):
                     force_refresh=refresh_qweather,
                 )
         if "hourly" in components:
-            if grid_location:
+            if use_v1:
+                requests["hourly"] = self._cached_request(
+                    f"qw:v1:hourly:{v1_hourly_hours}:{cache_coord}",
+                    f"/weather/v1/hourly/{lat}/{lon}",
+                    {"hours": v1_hourly_hours, "lang": "zh", "localTime": "true"},
+                    ttl=3600,
+                    force_refresh=refresh_qweather,
+                )
+            elif grid_location:
                 grid_hours = GRID_FALLBACK_HOURS.get(settings.qweather_hourly_hours, "72h")
                 # 1h TTL: QWeather refreshes hourly forecasts every hour, and a
                 # 6h-stale forecast made rain alerts judge hours already past.
@@ -1207,8 +1578,8 @@ class QWeatherAdapter(WeatherAdapter):
                 )
             else:
                 requests["hourly"] = self._cached_request(
-                    f"qw:hourly:{settings.qweather_hourly_hours}:{loc_id}",
-                    f"/v7/weather/{settings.qweather_hourly_hours}",
+                    f"qw:hourly:{v7_hourly_hours}:{loc_id}",
+                    f"/v7/weather/{v7_hourly_hours}",
                     {"location": loc_id},
                     ttl=3600,
                     force_refresh=refresh_qweather,
@@ -1264,7 +1635,8 @@ class QWeatherAdapter(WeatherAdapter):
                 payloads[key] = value
 
         now_data = payloads.get("now")
-        if not now_data or not isinstance(now_data.get("now"), dict):
+        is_v1_now = bool(now_data and "temperature" in now_data)
+        if not now_data or (not is_v1_now and not isinstance(now_data.get("now"), dict)):
             return None
 
         minutely_data = payloads.get("minutely")
@@ -1277,7 +1649,6 @@ class QWeatherAdapter(WeatherAdapter):
         indices_data = payloads.get("indices")
         history_data = payloads.get("history")
 
-        now_weather = as_object(now_data["now"])
         daily_list = self._map_daily(daily_data)
         hourly_list = self._map_hourly(hourly_data, now_data)
         minutely_list = self._map_minutely(minutely_data)
@@ -1317,23 +1688,66 @@ class QWeatherAdapter(WeatherAdapter):
                 if forecast_air.pm2p5 is not None:
                     day.field_sources["pm2p5"] = "qweather"
 
-        now_temp = self._optional_float(now_weather.get("temp"))
-        if now_temp is None:
-            logger.warning(f"QWeather current response missing temperature for {loc_id}")
-            return None
+        now_wind_gust: float | None = None
+        now_wind_deg: float | None = None
+        now_dew: float | None = None
+        now_uv_index: float | None = None
+        now_precip_type: str | None = None
+        if is_v1_now:
+            now_temp = self._v1_temp(now_data.get("temperature"))
+            if now_temp is None:
+                logger.warning(f"QWeather v1 current response missing temperature for {loc_id}")
+                return None
+            cond = as_object(now_data.get("condition"))
+            now_text = text_value(cond.get("text"))
+            now_icon = text_value(cond.get("code"))
+            now_feels_like = self._v1_temp(now_data.get("feelsLike"))
+            now_wind_dir, now_wind_scale, now_wind_speed, now_wind_deg = self._v1_wind(now_data.get("wind"))
+            now_wind_gust = self._v1_speed_kmh(now_data.get("windGust"))
+            now_humidity = self._v1_ratio_int_pct(now_data.get("humidity"))
+            precip_obj = as_object(now_data.get("precipitation"))
+            raw_precip, _ = self._v1_metric(precip_obj.get("amount"))
+            now_precip = round(raw_precip, 2) if raw_precip is not None else None
+            now_precip_type = self._v1_precip_type(precip_obj.get("type"))
+            now_pressure = self._v1_pressure_hpa(now_data.get("pressure"))
+            now_vis = self._v1_distance_km(now_data.get("visibility"))
+            now_cloud = self._v1_ratio_int_pct(now_data.get("cloudCover"))
+            now_dew = self._v1_temp(now_data.get("dewPoint"))
+            now_uv_index = self._optional_float(now_data.get("uvIndex"))
+            update_time = (
+                self._parse_datetime(now_data.get("validTime"))
+                or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
+            )
+        else:
+            now_weather = as_object(now_data["now"])
+            now_temp = self._optional_float(now_weather.get("temp"))
+            if now_temp is None:
+                logger.warning(f"QWeather current response missing temperature for {loc_id}")
+                return None
+            now_text = text_value(now_weather.get("text"))
+            now_icon = text_value(now_weather.get("icon"))
+            now_feels_like = self._optional_float(now_weather.get("feelsLike"))
+            now_wind_dir = text_value(now_weather.get("windDir"))
+            now_wind_scale = text_value(now_weather.get("windScale"))
+            now_wind_speed = self._optional_float(now_weather.get("windSpeed"))
+            now_humidity = self._optional_int(now_weather.get("humidity"))
+            now_precip = self._optional_float(now_weather.get("precip"))
+            now_pressure = self._optional_float(now_weather.get("pressure"))
+            now_vis = self._optional_float(now_weather.get("vis"))
+            now_cloud = self._optional_int(now_weather.get("cloud"))
+            now_dew = self._optional_float(now_weather.get("dew"))
+            update_time = (
+                self._parse_datetime(now_data.get("updateTime"))
+                or self._parse_datetime(now_weather.get("obsTime"))
+                or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
+            )
 
-        now_precip = self._optional_float(now_weather.get("precip"))
         minutely_summary = minutely_data.get("summary") if minutely_data else ""
-        summary = f"当前 {now_weather.get('text', '')}，温度 {now_temp}°C。"
+        summary = f"当前 {now_text}，温度 {now_temp:g}°C。"
         if minutely_summary:
             summary = f"{summary}\n{minutely_summary}"
 
         is_raining = (now_precip or 0) > 0 or any(item.precip > 0 for item in minutely_list[:6])
-        update_time = (
-            self._parse_datetime(now_data.get("updateTime"))
-            or self._parse_datetime(now_weather.get("obsTime"))
-            or datetime.now(self._zone_or_none(resolved.timezone) or self._zone_or_none(settings.timezone))
-        )
 
         attributions: list[str] = []
         for payload in payloads.values():
@@ -1350,6 +1764,15 @@ class QWeatherAdapter(WeatherAdapter):
                 if text and text not in attributions:
                     attributions.append(text)
 
+        field_sources: dict[str, Literal["qweather", "caiyun"]] = {
+            "now_temp": "qweather",
+            "now_text": "qweather",
+        }
+        if now_wind_gust is not None:
+            field_sources["now_wind_gust"] = "qweather"
+        if now_uv_index is not None:
+            field_sources["now_uv_index"] = "qweather"
+
         return WeatherData(
             source="qweather",
             timezone=resolved.timezone,
@@ -1357,25 +1780,27 @@ class QWeatherAdapter(WeatherAdapter):
             location_name=loc_name,
             coords=coords,
             now_temp=now_temp,
-            now_feels_like=self._optional_float(now_weather.get("feelsLike")),
-            now_text=text_value(now_weather.get("text")),
-            now_icon=text_value(now_weather.get("icon")),
-            now_wind_dir=text_value(now_weather.get("windDir")),
-            now_wind_scale=text_value(now_weather.get("windScale")),
-            now_wind_speed=self._optional_float(now_weather.get("windSpeed")),
-            now_humidity=self._optional_int(now_weather.get("humidity")),
+            now_feels_like=now_feels_like,
+            now_text=now_text,
+            now_icon=now_icon,
+            now_wind_dir=now_wind_dir,
+            now_wind_scale=now_wind_scale,
+            now_wind_speed=now_wind_speed,
+            now_wind_gust=now_wind_gust,
+            now_wind_direction_degrees=now_wind_deg,
+            now_humidity=now_humidity,
             now_precip=now_precip,
             now_precip_kind="amount" if now_precip is not None else None,
             now_precip_source="qweather" if now_precip is not None else None,
-            now_pressure=self._optional_float(now_weather.get("pressure")),
-            now_vis=self._optional_float(now_weather.get("vis")),
-            now_cloud=self._optional_int(now_weather.get("cloud")),
+            now_precip_type=now_precip_type,
+            now_pressure=now_pressure,
+            now_vis=now_vis,
+            now_cloud=now_cloud,
+            now_dew=now_dew,
+            now_uv_index=now_uv_index,
             summary=summary,
             provider_summaries={"qweather": summary},
-            field_sources={
-                "now_temp": "qweather",
-                "now_text": "qweather",
-            },
+            field_sources=field_sources,
             daily=daily_list,
             hourly=hourly_list,
             minutely=minutely_list,

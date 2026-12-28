@@ -794,6 +794,12 @@ class LLMService:
             (hour.uv_index for hour in hourly_next_6h if hour.uv_index is not None),
             default=0,
         )
+        gust_values = [
+            gust
+            for gust in (data.now_wind_gust, *(hour.wind_gust for hour in data.hourly[:12]))
+            if gust is not None
+        ]
+        peak_wind_gust_12h = round(max(gust_values), 1) if gust_values else None
 
         selected_day = data.get_current_daily_forecast()
         today = (
@@ -832,7 +838,13 @@ class LLMService:
             "next_6h_max_precip_intensity_mm_per_hour": max_hourly_intensity,
             "next_6h_max_pop_pct": max_hourly_pop,
             "heat_signal": heat_signal,
-            "high_uv_signal": (uv_value is not None and uv_value >= 5) or max_hourly_uv >= 5,
+            "high_uv_signal": (
+                (uv_value is not None and uv_value >= 5)
+                or max_hourly_uv >= 5
+                or (data.now_uv_index is not None and data.now_uv_index >= 5)
+            ),
+            "peak_wind_gust_kmh_12h": peak_wind_gust_12h,
+            "strong_wind_gust_signal": bool(peak_wind_gust_12h is not None and peak_wind_gust_12h >= 45.0),
             "current_weather_text": data.now_text,
             "today_weather_text": today_text,
             "selected_daily_forecast_date": (
@@ -893,6 +905,7 @@ class LLMService:
                 "wind_direction": data.now_wind_dir or data.now_wind_direction_degrees,
                 "wind_scale": data.now_wind_scale or None,
                 "wind_speed_kmh": self._round_number(data.now_wind_speed),
+                "wind_gust_kmh": self._round_number(data.now_wind_gust),
                 "humidity_pct": data.now_humidity,
                 "precip_value": self._round_number(data.now_precip, 2),
                 "precip_kind": data.now_precip_kind,
@@ -902,6 +915,8 @@ class LLMService:
                 "pressure_hpa": data.now_pressure,
                 "visibility_km": self._round_number(data.now_vis),
                 "cloud_pct": data.now_cloud,
+                "dew_point_c": self._round_number(data.now_dew),
+                "uv_index": self._round_number(data.now_uv_index),
                 "radiation_w_m2": self._round_number(data.now_radiation),
             },
             "risk_signals": self._build_risk_signals(data),
@@ -963,6 +978,7 @@ class LLMService:
                     "wind_direction": hour.wind_dir or hour.wind_direction_degrees,
                     "wind_scale": hour.wind_scale or None,
                     "wind_speed_kmh": self._round_number(hour.wind_speed),
+                    "wind_gust_kmh": self._round_number(hour.wind_gust),
                     "pressure_hpa": self._round_number(hour.pressure),
                     "cloud_pct": hour.cloud,
                     "visibility_km": self._round_number(hour.visibility),
@@ -1007,9 +1023,11 @@ class LLMService:
                     "day_wind_direction": day.wind_dir_day or day.wind_direction_day_degrees,
                     "day_wind_scale": day.wind_scale_day,
                     "day_wind_speed_kmh": self._round_number(day.wind_speed_day),
+                    "day_wind_gust_kmh": self._round_number(day.wind_gust_day),
                     "night_wind_direction": day.wind_dir_night or day.wind_direction_night_degrees,
                     "night_wind_scale": day.wind_scale_night,
                     "night_wind_speed_kmh": self._round_number(day.wind_speed_night),
+                    "night_wind_gust_kmh": self._round_number(day.wind_gust_night),
                 }
                 for day in daily_forecasts
             ],

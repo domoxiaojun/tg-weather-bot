@@ -1,6 +1,6 @@
 # 项目命令、API 调用与成本路由
 
-更新日期：2026-12-27
+更新日期：2026-12-28
 
 ## 1. 当前统一调用链
 
@@ -13,11 +13,11 @@ WeatherFusionService.get_fused_weather(location, profile=..., refresh_qweather=.
 执行顺序：
 
 1. 和风 GeoAPI 解析城市；成功结果永久缓存，并对首次并发查询去重。调用 `get_geo_candidates` 时同步回填单点 Geo 缓存，消除同名确认后重复 RTT。
-2. 进程内 60 秒融合热缓存（LRU 128 项，按 `(coords, profile, caiyun_enabled, grid_distance_km)` 隔离，返回深拷贝）：当 `full` 超集在 60 秒内命中时，切子视图（`card`/`hourly`/`daily`/`rain`/`indices`/`alert`）直接零反序列化复用；`refresh_qweather=True` 自动失效该坐标全部档位。
-3. 坐标确定后，和风 profile 请求和彩云综合缓存查询并行执行（均启用 HTTP/2 长连接池）。
-4. 和风作为主源；彩云只填充和风返回值为 `None` 的原生字段。
+2. 进程内 60 秒融合热缓存（LRU 128 项，按 `(coords, profile, caiyun_strategy, grid_distance_km)` 隔离，返回深拷贝）：当 `full` 超集在 60 秒内命中时，切子视图（`card`/`hourly`/`daily`/`rain`/`indices`/`alert`）直接零反序列化复用；`refresh_qweather=True` 自动失效该坐标全部档位。
+3. 坐标确定后，默认走「和风优先」模式（`CAIYUN_MODE=fallback`）：只请求和风 profile（默认使用全新 `/weather/v1/{current,hourly,daily}/{lat}/{lon}` 1km 统一接口，支持最长 240h 逐小时与原生逐小时体感/阵风/实时 UV；`QWEATHER_API_VERSION=v7` 可回退旧版），不消耗彩云额度与等待预算；仅在和风失败/超时时才按需调用彩云兜底。
+4. 若显式配置 `CAIYUN_MODE=fusion`，则和风与彩云综合缓存查询并行执行（均启用 HTTP/2 长连接池），彩云只填充和风返回值为 `None` 的原生字段，永不覆盖和风有效值。
 5. 和风分钟降水永不被彩云覆盖；当前彩云套餐没有分钟权限。
-6. 彩云失败时返回和风；和风天气失败但 Geo 成功时允许彩云兜底。
+6. 彩云失败时返回和风；和风天气失败但 Geo 成功（或用户输入经纬度）时允许彩云兜底。
 
 ## 2. 和风 profile
 
@@ -35,9 +35,11 @@ WeatherFusionService.get_fused_weather(location, profile=..., refresh_qweather=.
 
 和风现有缓存周期：Geo 长期、分钟 5 分钟、实况 10 分钟、预警 30 分钟、当前/小时空气质量 1 小时、小时天气 6 小时、逐日/日空气质量 12 小时、指数到当天结束。
 
-## 3. 彩云全局融合
+## 3. 彩云策略（默认故障兜底 / 可选并行融合）
 
-启用 `ENABLE_CAIYUN_API=true` 且配置 Token 后，每个天气 profile 都查询同一个缓存 key。缓存未命中时只调用一次：
+启用 `ENABLE_CAIYUN_API=true` 且配置 Token 后：
+- `CAIYUN_MODE=fallback`（默认）：平时完全不请求彩云，仅当和风天气请求失败时才触发下方单次查询并进入 1 小时缓存。
+- `CAIYUN_MODE=fusion`：与和风并行查询同一个缓存 key，缓存未命中时只调用一次：
 
 ```text
 GET /v2.6/{token}/{lon},{lat}/weather

@@ -362,6 +362,13 @@ def _core_stats_rows(data: WeatherData) -> list[Sequence[RichText]]:
     wind = _plain_wind(
         data.now_wind_dir, data.now_wind_direction_degrees, data.now_wind_scale, data.now_wind_speed
     )
+    if (
+        wind
+        and data.now_wind_gust is not None
+        and data.now_wind_gust >= 28.0
+        and data.now_wind_gust >= (data.now_wind_speed or 0.0) + 8.0
+    ):
+        wind = f"{wind}（阵风 {format_weather_number(data.now_wind_gust)}km/h）"
     if wind:
         rows.append([ui_label_rich("wind", "风况"), wind])
 
@@ -378,7 +385,14 @@ def _core_stats_rows(data: WeatherData) -> list[Sequence[RichText]]:
         rows.append([ui_label_rich("rain", "降水"), " · ".join(precip_bits)])
 
     if day is not None and day.uv_index not in (None, ""):
-        rows.append([ui_label_rich("sun", "紫外线"), uv_level_text(day.uv_index)])
+        uv_text = uv_level_text(day.uv_index)
+        if data.now_uv_index is not None:
+            now_uv_num = format_weather_number(data.now_uv_index, 0)
+            if not uv_text.startswith(f"{now_uv_num} "):
+                uv_text = f"{uv_text}（实时 {now_uv_num}）"
+        rows.append([ui_label_rich("sun", "紫外线"), uv_text])
+    elif data.now_uv_index is not None:
+        rows.append([ui_label_rich("sun", "实时紫外线"), uv_level_text(data.now_uv_index)])
 
     if day is not None and (day.sunrise or day.sunset):
         # 日出 = 100 晴（昼）, 日落 = 150 晴（夜）— the icon pair reads as the
@@ -408,17 +422,23 @@ def _extra_stats_details(data: WeatherData, *, include_air: bool) -> list[RichBl
         rows.append([ui_label_rich("fog", "能见度"), f"{format_weather_number(data.now_vis)}km"])
     if data.now_pressure is not None:
         rows.append([ui_label_rich("cloud", "气压"), f"{format_weather_number(data.now_pressure)}hPa"])
+    if data.now_dew is not None:
+        rows.append([ui_label_rich("fog", "露点"), f"{format_weather_number(data.now_dew)}°C"])
 
     if day is not None:
         day_wind = _plain_wind(
             day.wind_dir_day, day.wind_direction_day_degrees, day.wind_scale_day, day.wind_speed_day
         )
+        if day_wind and day.wind_gust_day is not None and day.wind_gust_day >= 28.0:
+            day_wind = f"{day_wind} 阵风{format_weather_number(day.wind_gust_day)}km/h"
         night_wind = _plain_wind(
             day.wind_dir_night,
             day.wind_direction_night_degrees,
             day.wind_scale_night,
             day.wind_speed_night,
         )
+        if night_wind and day.wind_gust_night is not None and day.wind_gust_night >= 28.0:
+            night_wind = f"{night_wind} 阵风{format_weather_number(day.wind_gust_night)}km/h"
         if day_wind or night_wind:
             rows.append([
                 ui_label_rich("wind", "昼/夜风"),

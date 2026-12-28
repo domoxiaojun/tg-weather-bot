@@ -331,6 +331,13 @@ def create_app() -> BotApplication:
             weather.handle_private_text,
         )
     )
+    # 群聊中被显式 @bot 提及时同样支持城市名与自然口语提问
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP),
+            weather.handle_group_mention,
+        )
+    )
     # 私聊打错命令兜底（真命令已被上面的 CommandHandler 消费，不会到这里）
     app.add_handler(
         MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, weather.handle_unknown_command)

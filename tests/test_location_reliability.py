@@ -21,7 +21,7 @@ from utils.cache import CacheManager
 class LocationTests(unittest.IsolatedAsyncioTestCase):
     async def test_grid_and_city_queries_use_identical_coordinates_for_both_sources(self) -> None:
         for query, expected in (("100.123456,30.654321", "100.123456,30.654321"), ("示例城市", "100.000000,30.000000")):
-            with self.subTest(query=query), override_settings(enable_caiyun_api=True, caiyun_api_token="test", qweather_auth_mode="api_key", grid_weather_distance_km=5.0):
+            with self.subTest(query=query), override_settings(enable_caiyun_api=True, caiyun_mode="fusion", caiyun_api_token="test", qweather_auth_mode="api_key", grid_weather_distance_km=5.0):
                 service = WeatherFusionService()
                 await service.qweather.client.aclose()
                 await service.caiyun.client.aclose()
@@ -31,10 +31,16 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
                     path = request.url.path
                     if path.endswith("city/lookup"):
                         result: ObjectMap = {"code": "200", "location": [{"id": "101", "name": "示例城市", "lon": "100", "lat": "30", "tz": "Asia/Shanghai"}]}
+                    elif "/weather/v1/current/" in path:
+                        result = {
+                            "validTime": "2026-11-04T08:00:00+08:00",
+                            "condition": {"text": "晴", "code": "100"},
+                            "temperature": {"value": 20.0, "unit": "°C"},
+                        }
                     elif path.endswith("/now"):
                         result = {"code": "200", "updateTime": "2026-11-04T08:00:00+08:00", "now": {"temp": "20", "text": "晴", "icon": "100"}}
                     else:
-                        result = {"code": "200", "daily": [], "indexes": [], "alerts": []}
+                        result = {"code": "200", "days": [], "daily": [], "indexes": [], "alerts": []}
                     return httpx.Response(200, json=result)
                 def caiyun(request: httpx.Request) -> httpx.Response:
                     requests.append(request)
@@ -53,12 +59,9 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
                     air = next(r for r in requests if "/airquality/" in r.url.path)
                     lon, lat = expected.split(",")
                     self.assertTrue(air.url.path.endswith(f"/{lat}/{lon}"))
-                    if "," in query:
-                        now = next(r for r in requests if "/grid-weather/now" in r.url.path)
-                        self.assertEqual(now.url.params["location"], expected)
-                    else:
-                        now = next(r for r in requests if "/v7/weather/now" in r.url.path)
-                        self.assertEqual(now.url.params["location"], "101")
+                    # Weather API v1 unifies city and grid coordinates under /weather/v1/current/{lat}/{lon}.
+                    now = next(r for r in requests if "/weather/v1/current/" in r.url.path)
+                    self.assertTrue(now.url.path.endswith(f"/{lat}/{lon}"))
                 finally:
                     await service.aclose()
                     await cache.close()
@@ -69,7 +72,7 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
         response: ObjectMap = {}
 
         async def component(_cache_key: str, endpoint: str, *_args: object, **_kwargs: object) -> ObjectMap | None:
-            if endpoint.endswith("/now"):
+            if endpoint.endswith("/now") or "/weather/v1/current/" in endpoint:
                 return {"now": {"temp": "20", "text": "晴", "icon": "100"}}
             if endpoint.startswith("/weatheralert/"):
                 return response or None

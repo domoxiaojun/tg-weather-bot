@@ -9,6 +9,7 @@ from core.handlers.common import (
     parse_weather_request,
     recent_locations,
     remember_location,
+    strip_bot_mention,
 )
 from domain.locations import parse_coordinates
 from domain.models import TropicalStorm, WeatherData
@@ -721,17 +722,23 @@ class WeatherHandlers:
             fallback_caption=f"🌊 {forecast.station.name} 潮位曲线",
         )
 
-    async def handle_private_text(self, update: Update, context: BotContext):
-        """私聊里直接发城市名或自然口语即可直达天气、卡片、图表、日报与多城对比。"""
+    async def _dispatch_text_query(
+        self,
+        update: Update,
+        context: BotContext,
+        text: str,
+        *,
+        from_mention: bool = False,
+    ) -> None:
+        """Route conversational Chinese/mixed weather text (shared by private chat & group @mentions)."""
         message = update.effective_message
-        if message is None or not message.text:
+        if message is None:
             return
-        text = message.text.strip()
-        # 太长/多行/明显句号或感叹句闲聊安静忽略；保留以问号结尾的简短天气提问。
-        if not text or len(text) > 48 or "\n" in text or any(ch in text for ch in "。！!"):
+        cleaned = text.strip()
+        if not cleaned or len(cleaned) > 64 or "\n" in cleaned or any(ch in cleaned for ch in "。！!"):
             return
 
-        natural = parse_natural_query(text)
+        natural = parse_natural_query(cleaned)
         if natural is not None:
             if natural.kind == "cities":
                 await self.cities(update, context)
@@ -783,10 +790,59 @@ class WeatherHandlers:
                 )
                 return
 
-        if any(ch in text for ch in "？?"):
+        if any(ch in cleaned for ch in "？?"):
+            if from_mention:
+                _ = await send_text(
+                    update,
+                    context,
+                    "没太听懂这句天气提问 😅\n可以试试：<code>潮安明天会更冷吗</code>、<code>北京 vs 上海</code>、<code>深圳天气卡片</code>",
+                    parse_mode=ParseMode.HTML,
+                )
             return
-        context.args = text.split()
+        context.args = cleaned.split()
         await self.handle_weather_request(update, context)
+
+    async def handle_private_text(self, update: Update, context: BotContext):
+        """私聊里直接发城市名、@机器人 或自然口语即可直达天气、卡片、图表、日报与多城对比。"""
+        message = update.effective_message
+        if message is None or not message.text:
+            return
+        cleaned, mentioned = strip_bot_mention(message.text, context.bot.username)
+        if not cleaned:
+            if mentioned:
+                _ = await send_text(
+                    update,
+                    context,
+                    "直接发城市名或自然提问即可，例如：<code>潮安明天会更冷吗</code>、<code>北京 vs 上海</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+        await self._dispatch_text_query(update, context, cleaned, from_mention=mentioned)
+
+    async def handle_group_mention(self, update: Update, context: BotContext):
+        """群聊中被显式 @机器人 提及时响应城市查询与自然口语，普通群聊消息零打扰。"""
+        message = update.effective_message
+        if message is None or not message.text:
+            return
+        cleaned, mentioned = strip_bot_mention(message.text, context.bot.username)
+        if not mentioned:
+            return
+        if not cleaned and message.reply_to_message is not None:
+            replied_text = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+            if replied_text and len(replied_text) <= 48:
+                cleaned = replied_text
+        if not cleaned:
+            _ = await send_text(
+                update,
+                context,
+                "🌤️ 在 @我 后直接输入城市或提问即可，例如：\n"
+                + "• <code>潮安明天会更冷吗</code>\n"
+                + "• <code>北京 vs 上海</code>\n"
+                + "• <code>深圳天气卡片</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await self._dispatch_text_query(update, context, cleaned, from_mention=True)
 
     async def cities(self, update: Update, context: BotContext) -> None:
         """/cities - 常用城市与已订阅城市一键切换和对比面板。"""
@@ -1062,7 +1118,7 @@ class WeatherHandlers:
                 + f"命中率 {render_stats['png_hit_rate_pct']}% · 均耗 {render_stats['avg_render_ms']}ms）"
             ),
             f"• LLM：{escape(llm_label)}",
-            f"• 彩云融合：<code>{'ON' if settings.enable_caiyun_api and settings.caiyun_api_token else 'OFF'}</code>",
+            f"• 彩云策略：<code>{escape(f'ON ({settings.caiyun_mode})' if settings.enable_caiyun_api and settings.caiyun_api_token else 'OFF')}</code>",
             f"• Bot API 降级能力：{escape(', '.join(unsupported))}",
             f"• 订阅总会话数：<code>{len(context.application.chat_data)}</code>",
         ]
@@ -1075,7 +1131,7 @@ class WeatherHandlers:
         if qw_metrics:
             lines.insert(
                 4,
-                f"• QWeather 上游：<code>{qw_metrics.get('success', 0)}/{qw_metrics.get('requests', 0)}</code>"
+                f"• QWeather 上游 ({escape(settings.qweather_api_version)})：<code>{qw_metrics.get('success', 0)}/{qw_metrics.get('requests', 0)}</code>"
                 + f"（平均延迟 {qw_metrics.get('avg_ms', 0.0)}ms）",
             )
         jobs = as_object(snapshot.get("jobs"))

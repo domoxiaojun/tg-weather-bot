@@ -249,8 +249,17 @@ def format_realtime_weather(
         data.now_wind_scale,
         data.now_wind_speed,
     )
+    if (
+        wind_parts
+        and data.now_wind_gust is not None
+        and data.now_wind_gust >= 28.0
+        and data.now_wind_gust >= (data.now_wind_speed or 0.0) + 8.0
+    ):
+        wind_parts.append(f"\\(阵风 {escape_v2(format_weather_number(data.now_wind_gust))}km/h\\)")
     if wind_parts:
         lines.append(f"{ui_icon_md('wind')} 风况: {' '.join(wind_parts)}")
+    if data.now_uv_index is not None:
+        lines.append(f"{ui_icon_md('sun')} 实时紫外线: {escape_v2(format_weather_number(data.now_uv_index, 0))}")
 
     moisture_parts: list[str] = []
     if data.now_humidity is not None:
